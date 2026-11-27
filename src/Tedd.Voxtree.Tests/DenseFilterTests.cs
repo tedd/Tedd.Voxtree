@@ -5,6 +5,39 @@ namespace Tedd.Voxtree.Tests;
 public class DenseFilterTests
 {
     [Fact]
+    public void ExactCollectionAcrossWholePlanesPreservesOffsetsAndRawBits()
+    {
+        const int levels = 4, side = 1 << levels;
+        const uint needle = 0x7fc00031;
+        var source = TestData.XorShift(levels);
+        source[0] = needle;
+        source[side * side] = needle;
+        source[2 * side * side + 19] = needle;
+        var box = new VoxelBox(1, 0, 0, 3, side, side);
+        var tree = new Octree(levels, source);
+        Assert.Equal(2, tree.Data.Span[1] & 3);
+        Span<VoxelHit> hits = stackalloc VoxelHit[2];
+        Assert.True(tree.Query(box, VoxelFilter.EqualTo(needle), hits, out var count));
+        Assert.Equal(2, count);
+        Assert.Equal((1, 0, 0, needle), (hits[0].X, hits[0].Y, hits[0].Z, hits[0].Value));
+        Assert.Equal((2, 1, 3, needle), (hits[1].X, hits[1].Y, hits[1].Z, hits[1].Value));
+        Assert.False(tree.Query(box, VoxelFilter.EqualTo(needle), hits[..1], out count));
+        Assert.Equal(1, count);
+
+        var floats = Array.ConvertAll(source, value => BitConverter.Int32BitsToSingle((int)value));
+        var generic = new Octree<float>(levels, floats);
+        Assert.Equal(2, generic.Data.Span[1] & 3);
+        Span<VoxelHit<float>> typedHits = stackalloc VoxelHit<float>[2];
+        var filter = VoxelFilter<float>.EqualTo(BitConverter.Int32BitsToSingle((int)needle));
+        Assert.True(generic.Query(box, filter, typedHits, out count));
+        Assert.Equal(2, count);
+        Assert.Equal((2, 1, 3), (typedHits[1].X, typedHits[1].Y, typedHits[1].Z));
+        Assert.Equal(needle, (uint)BitConverter.SingleToInt32Bits(typedHits[1].Value));
+        Assert.False(generic.Query(box, filter, Span<VoxelHit<float>>.Empty, out count));
+        Assert.Equal(0, count);
+    }
+
+    [Fact]
     public void DenseQueryPreservesRawValuesOrderAndTruncationAcrossRows()
     {
         const int side = 16;

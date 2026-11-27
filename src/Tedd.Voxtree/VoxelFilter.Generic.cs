@@ -14,6 +14,13 @@ public readonly struct VoxelFilter<T> where T : unmanaged
 
     internal bool MatchesAll => !_negate && IsZero(_mask);
 
+    internal bool TryGetExactValue(out T value)
+    {
+        value = _expected;
+        var mask = AllBitsSet();
+        return !_negate && BitwiseEquals(_mask, mask, mask);
+    }
+
     internal VoxelFilter(T mask, T expected, bool negate)
     {
         VoxelType<T>.Validate();

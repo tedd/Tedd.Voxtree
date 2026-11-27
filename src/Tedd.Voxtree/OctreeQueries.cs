@@ -275,6 +275,26 @@ internal static class OctreeQueries
             }
             return;
         }
+        if (BitConverter.IsLittleEndian && state.Kind == QueryKind.Collect &&
+            box.MinY == 0 && box.MinZ == 0 && box.MaxY == side && box.MaxZ == side &&
+            state.Filter.TryGetExactValue(out var expected))
+        {
+            var start = box.MinX * side * side;
+            var values = MemoryMarshal.Cast<byte, uint>(data[OctreeCodec.HeaderSize..]).Slice(start, box.Count);
+            while (values.IndexOf(expected) is var match && match >= 0)
+            {
+                if (state.Count == state.Hits.Length)
+                {
+                    state.Truncated = true;
+                    return;
+                }
+                var index = start + match;
+                state.Hits[state.Count++] = new VoxelHit(index / (side * side), index / side % side, index % side, expected);
+                start = index + 1;
+                values = values[(match + 1)..];
+            }
+            return;
+        }
         for (var x = box.MinX; x < box.MaxX && !state.Done; x++)
         for (var y = box.MinY; y < box.MaxY && !state.Done; y++)
         {

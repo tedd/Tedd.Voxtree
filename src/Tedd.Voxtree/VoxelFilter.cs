@@ -13,6 +13,12 @@ public readonly struct VoxelFilter
 
     internal bool MatchesAll => !_negate && _mask == 0;
 
+    internal bool TryGetExactValue(out uint value)
+    {
+        value = _expected;
+        return !_negate && _mask == uint.MaxValue;
+    }
+
     private VoxelFilter(uint mask, uint expected, bool negate)
     {
         _mask = mask; _expected = expected & mask; _negate = negate;

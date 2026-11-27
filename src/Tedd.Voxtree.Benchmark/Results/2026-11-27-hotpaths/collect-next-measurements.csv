@@ -1,0 +1,7 @@
+scenario,baseline_ns,candidate_ns,speedup,min_pair_speedup,max_pair_speedup,paired_thread_cycles_speedup,baseline_thread_bytes,candidate_thread_bytes,baseline_flagged,candidate_flagged
+collect-absent-v1,5952.2217,1924.3286,3.1014,2.9735,3.2293,3.0939,0.0,0.0,1,1
+collect-absent-v2,7060.0342,1979.5105,3.5931,3.2085,3.9776,3.6244,0.0,0.0,1,1
+collect-frequent-v1,189.2651,233.3069,0.8993,0.7811,1.0176,0.8983,0.0,0.0,1,0
+collect-frequent-v2,524.3454,562.1231,0.9312,0.9141,0.9483,0.9265,0.0,0.0,1,1
+collect-rare-v1,5986.2549,2014.9048,2.9707,2.9216,3.0198,3.0248,0.0,0.0,0,1
+collect-rare-v2,61696.6797,2138.4277,28.0599,3.5535,52.5663,28.4631,0.0,0.0,2,2
