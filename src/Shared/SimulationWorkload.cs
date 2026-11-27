@@ -16,19 +16,29 @@ public sealed class SimulationWorkload
     private readonly int[] _order;
     private readonly uint[] _initial;
     private readonly int _side;
+    private int _heatRadius;
     public SimulationKind Kind { get; }
-    public int Count => _order.Length;
+    public int Count { get; }
 
     public SimulationWorkload(int levels, SimulationKind kind, SimulationAccess access, int seed = 1729)
     {
         if (levels < 1 || levels > 6) throw new ArgumentOutOfRangeException(nameof(levels));
         Kind = kind;
         _side = 1 << levels;
-        _first = HotOctreeChunk.Empty(levels, 2);
-        _second = HotOctreeChunk.Empty(levels, 2);
+        var channels = kind == SimulationKind.Heat ? 1 : 2;
+        _first = HotOctreeChunk.Empty(levels, channels);
+        _second = HotOctreeChunk.Empty(levels, channels);
         _current = _first;
         _next = _second;
-        _order = new int[kind == SimulationKind.Water ? _side * _side : _side * _side * _side];
+        Count = kind == SimulationKind.Water ? _side * _side : _side * _side * _side;
+        if (kind == SimulationKind.Heat)
+        {
+            _order = [];
+            _initial = [];
+            Reset();
+            return;
+        }
+        _order = new int[Count];
         _initial = new uint[_order.Length];
         for (var i = 0; i < _order.Length; i++)
         {
@@ -62,6 +72,13 @@ public sealed class SimulationWorkload
         _next = _second;
         _first.GetChannelSpan(0).Clear();
         _second.GetChannelSpan(0).Clear();
+        if (Kind == SimulationKind.Heat)
+        {
+            _heatRadius = 0;
+            var center = _side / 2;
+            _first.GetChannelSpan(0)[(center * _side + center) * _side + center] = 1_000_000u;
+            return;
+        }
         for (var i = 0; i < _initial.Length; i++)
         {
             Decode(i, out var x, out var y, out var z);
@@ -71,6 +88,12 @@ public sealed class SimulationWorkload
 
     public void Step()
     {
+        if (Kind == SimulationKind.Heat)
+        {
+            StepHeat();
+            (_current, _next) = (_next, _current);
+            return;
+        }
         foreach (var i in _order)
         {
             Decode(i, out var x, out var y, out var z);
@@ -90,11 +113,47 @@ public sealed class SimulationWorkload
         (_current, _next) = (_next, _current);
     }
 
+    private void StepHeat()
+    {
+        // Heat uses the channel buffers as linear storage. A six-neighbor update
+        // can extend support by at most one cell. Both alternating buffers remain
+        // zero outside that support, so the skipped cells need no clearing.
+        var source = _current.GetChannelSpan(0);
+        var destination = _next.GetChannelSpan(0);
+        var side = _side;
+        var plane = side * side;
+        var center = side / 2;
+        var radius = _heatRadius = Math.Min(_heatRadius + 1, 3 * center);
+        for (var x = Math.Max(0, center - radius); x < Math.Min(side, center + radius + 1); x++)
+        {
+            var yzRadius = radius - Math.Abs(x - center);
+            for (var y = Math.Max(0, center - yzRadius); y < Math.Min(side, center + yzRadius + 1); y++)
+            {
+                var zRadius = yzRadius - Math.Abs(y - center);
+                var startZ = Math.Max(0, center - zRadius);
+                var endZ = Math.Min(side, center + zRadius + 1);
+                var index = x * plane + y * side + startZ;
+                for (var z = startZ; z < endZ; z++, index++)
+                {
+                    long value = source[index];
+                    var next = value;
+                    if (x > 0) next += (source[index - plane] - value) / 8;
+                    if (x + 1 < side) next += (source[index + plane] - value) / 8;
+                    if (y > 0) next += (source[index - side] - value) / 8;
+                    if (y + 1 < side) next += (source[index + side] - value) / 8;
+                    if (z > 0) next += (source[index - 1] - value) / 8;
+                    if (z + 1 < side) next += (source[index + 1] - value) / 8;
+                    destination[index] = checked((uint)next);
+                }
+            }
+        }
+    }
+
     private long Flux(int x, int y, int z, int nx, int ny, int nz, uint value)
     {
         var neighbor = _current[0, nx, ny, nz];
         if (Kind != SimulationKind.Water)
-            return ((long)neighbor - value) / (Kind == SimulationKind.Heat ? 8 : 16);
+            return ((long)neighbor - value) / 16;
         var head = (long)value + _current[1, x, y, z];
         var otherHead = (long)neighbor + _current[1, nx, ny, nz];
         var difference = (otherHead - head) / 8;
@@ -116,6 +175,7 @@ public sealed class SimulationWorkload
 
     public uint[] Snapshot()
     {
+        if (Kind == SimulationKind.Heat) return _current.GetChannelSpan(0).ToArray();
         var result = new uint[Count];
         for (var i = 0; i < result.Length; i++)
         {

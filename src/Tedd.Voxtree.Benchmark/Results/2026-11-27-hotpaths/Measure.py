@@ -27,7 +27,7 @@ def dotnetlab(*arguments):
         raise SystemExit("DotNetLab CLI must be on PATH.")
     return json.loads(subprocess.check_output([command, *map(str, arguments)], text=True))
 
-def prepare(root, variant, env, integration):
+def prepare(root, variant, env, integration, simulation_revision=None):
     stage = root / variant
     if stage.exists():
         raise SystemExit(f"Choose a new stage name or scratch directory: {stage}")
@@ -50,9 +50,9 @@ def prepare(root, variant, env, integration):
         # Use the identical DotNetLab measurement code with an independent scenario set.
         fixture = (HERE/"Integration.cs.txt").read_text() + fixture[fixture.index("var host=new HarnessHost"):]
         shared = "src/Shared/SimulationWorkload.cs"
-        if variant == "baseline":
+        if simulation_revision or variant == "baseline":
             (harness/"SimulationWorkload.cs").write_bytes(subprocess.check_output(
-                ["git","-C",str(REPO),"show",BASELINE+":"+shared]))
+                ["git","-C",str(REPO),"show",(simulation_revision or BASELINE)+":"+shared]))
         else:
             shutil.copyfile(REPO/shared,harness/"SimulationWorkload.cs")
     (harness/"Program.cs").write_text(fixture, encoding="utf-8")
@@ -88,7 +88,9 @@ def prepare(root, variant, env, integration):
     write_json(stage/"manifest.json",{"variant":variant,"baseline_commit":BASELINE,
                "source_files":manifest,"source_sha256":hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest(),
                "library_sha256":sha(output/"Tedd.Voxtree.dll"),"harness_sha256":sha(output/"ScratchBench.dll"),
-               "fixture_sha256":sha(harness/"Program.cs"),"dotnetlab_version":dotnetlab("version")["installed_version"]})
+               "fixture_sha256":sha(harness/"Program.cs"),
+               "simulation_sha256":sha(harness/"SimulationWorkload.cs") if integration else None,
+               "dotnetlab_version":dotnetlab("version")["installed_version"]})
 
 def measure(root, variant, label, seed, selection, env):
     session = root/label
@@ -118,6 +120,7 @@ if __name__ == "__main__":
     prep=sub.add_parser("prepare")
     prep.add_argument("variant", help="'baseline' uses the revision embedded in this driver; other names snapshot the working tree")
     prep.add_argument("--integration",action="store_true",help="Use the simulation and variable-query fixture.")
+    prep.add_argument("--simulation-revision",help="Take only the shared simulation source from this Git revision.")
     measurement=sub.add_parser("measure")
     measurement.add_argument("variant")
     measurement.add_argument("label")
@@ -128,5 +131,5 @@ if __name__ == "__main__":
     root.mkdir(parents=True,exist_ok=True)
     env=os.environ.copy()
     env.update(DOTNET_CLI_HOME=str(root),DOTNET_CLI_TELEMETRY_OPTOUT="1",DOTNET_NOLOGO="1",DOTNET_CLI_USE_MSBUILD_SERVER="0")
-    if args.command=="prepare": prepare(root,args.variant,env,args.integration)
+    if args.command=="prepare": prepare(root,args.variant,env,args.integration,args.simulation_revision)
     else: measure(root,args.variant,args.label,args.seed,[args.selection] if args.selection else [],env)

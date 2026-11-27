@@ -1,0 +1,13 @@
+session,scenario,batches,operations_per_batch,median_ns,mean_ns,median_thread_cycles,thread_bytes_op,quality,warnings
+A1,heat-eight-steps,15,2,7549500,11758046.6667,25397490.0,0,unstable,high_variability
+A1,water-eight-steps,15,8,2886275,2295170,9789407.5,0,unstable,"iteration_too_short,high_variability,measurement_drift"
+B1,heat-eight-steps,15,128,97642.1875,148708.2812,329919.53125,0,unstable,high_variability
+B1,water-eight-steps,15,8,2908800,2405550,9867565.0,0,unstable,"iteration_too_short,high_variability,measurement_drift"
+A2,heat-eight-steps,15,2,7880750,8514050,26733520.0,0,unstable,high_variability
+A2,water-eight-steps,15,64,282551.5625,291940,955803.75,0,stable_live_observation,
+B2,heat-eight-steps,15,512,25867.3828,25961.7969,87581.2109375,0,stable_live_observation,
+B2,water-eight-steps,15,128,181178.125,212424.2708,613875.3125,0,unstable,high_variability
+A3,heat-eight-steps,15,2,9449050,9459390,32012700.0,0,stable_live_observation,
+A3,water-eight-steps,15,4,3241600,3732581.6667,11006650.0,0,unstable,"iteration_too_short,high_variability,measurement_drift"
+B3,heat-eight-steps,15,128,99435.1562,100530.5208,336982.5,0,stable_live_observation,
+B3,water-eight-steps,15,8,184425,1322772.5,626322.5,0,unstable,"iteration_too_short,high_variability,measurement_drift"
