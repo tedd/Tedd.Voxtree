@@ -1,0 +1,146 @@
+using System.Diagnostics;
+using Tedd.DotNetLab.Contracts;
+using Tedd.DotNetLab.Harness;
+using Tedd.Voxtree;
+
+if (OperatingSystem.IsWindows() && ((long)Process.GetCurrentProcess().ProcessorAffinity & 4L) != 0)
+    Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)4;
+
+const int levels = 5, side = 32, center = 16;
+int Index(int x, int y, int z) => (x * side + y) * side + z;
+var rng = new Random(20261127);
+var data = new uint[side * side * side];
+for (int i = 0; i < data.Length; i++) data[i] = (uint)rng.NextInt64(0, 1L << 32) | 256u;
+data[Index(center, center, center)] = 43;
+data[Index(center, center, center + 1)] = 42;
+var uniform = new uint[data.Length]; Array.Fill(uniform, 33u);
+var tree = new Octree(levels, data); var generic = new Octree<uint>(levels, data);
+if ((tree.Data.Span[1] & 3) != 2 || (generic.Data.Span[1] & 3) != 2) throw new Exception("Dense storage required");
+var box = new VoxelBox(0,0,0,side,side,side);
+var chunk = OctreeChunk.FromUniform(levels, new uint[]{33});
+var genericChunk = OctreeChunk<uint>.FromUniform(levels, new uint[]{33});
+var world = new WorldEntity(side, 1); world.SetChunk(0,0,0,chunk);
+var registry = new ScenarioRegistry(); var ids = new List<string>();
+void Register(string id, Func<long> operation, long expected)
+{
+    if (operation() != expected) throw new Exception($"Setup oracle failed for {id}: expected {expected}, actual {operation()}");
+    ids.Add(id); registry.Register(new Scenario(id,operation,expected));
+}
+Register("nearest-v1",()=>tree.TryFindNearest(center,center,center,32,VoxelFilter.EqualTo(42),out var hit) ? Index(hit.X,hit.Y,hit.Z):-1,Index(center,center,center+1));
+Register("nearest-v2",()=>generic.TryFindNearest(center,center,center,32,VoxelFilter<uint>.EqualTo(42),out var hit) ? Index(hit.X,hit.Y,hit.Z):-1,Index(center,center,center+1));
+Register("nearest-absent-v1",()=>tree.TryFindNearest(center,center,center,32,VoxelFilter.EqualTo(99),out _)?1:0,0);
+Register("nearest-absent-v2",()=>generic.TryFindNearest(center,center,center,32,VoxelFilter<uint>.EqualTo(99),out _)?1:0,0);
+Register("edit-uniform-v1",()=>{using var e=new DeferredOctreeChunk(chunk); e[0,4,5,6]=321; return e.Repackage().GetChannel(0).Get(4,5,6);},321);
+Register("edit-uniform-v2",()=>{using var e=new DeferredOctreeChunk<uint>(genericChunk); e[0,4,5,6]=321; return e.Repackage().GetChannel(0).Get(4,5,6);},321);
+Register("size-random-v1",()=>Octree.GetRequiredSize(data,levels),2+4*data.Length);
+Register("build-random-v1",()=>new Octree(levels,data).EncodedLength,2+4*data.Length);
+Register("size-random-v2",()=>Octree<uint>.GetRequiredSize(data,levels),3+4*data.Length);
+Register("build-random-v2",()=>new Octree<uint>(levels,data).EncodedLength,3+4*data.Length);
+Register("size-uniform-v1",()=>Octree.GetRequiredSize(uniform,levels),Octree.GetUniformSize(33,levels));
+Register("build-uniform-v1",()=>new Octree(levels,uniform).EncodedLength,Octree.GetUniformSize(33,levels));
+Register("count-masked-v1",()=>tree.CountMatches(box,VoxelFilter.Masked(15,7)),data.Count(v=>(v&15)==7));
+Register("count-masked-v2",()=>generic.CountMatches(box,VoxelFilter<uint>.Masked(15,7)),data.Count(v=>(v&15)==7));
+Register("any-absent-v1",()=>tree.Any(box,VoxelFilter.EqualTo(99))?1:0,0);
+Register("any-absent-v2",()=>generic.Any(box,VoxelFilter<uint>.EqualTo(99))?1:0,0);
+Register("chunk-read",()=>chunk.GetChannel(0).Get(4,5,6),33);
+Register("world-read",()=>world.TryGetChunk(0,0,0,out var c)?c!.GetChannel(0).Get(4,5,6):0,33);
+void Layout<T>(string label, Func<int,T> value) where T:unmanaged
+{
+    var linear=Enumerable.Range(0,1<<18).Select(value).ToArray();
+    var morton=new T[linear.Length]; var result=new T[linear.Length];
+    for(int x=0;x<64;x++) for(int y=0;y<64;y++) for(int z=0;z<64;z++)
+        morton[DenseVoxel.GetIndex(x,y,z,6,DenseVoxelLayout.Morton)]=linear[(x*64+y)*64+z];
+    long Run(T[] source,T[] expected,DenseVoxelLayout a,DenseVoxelLayout b,bool check)
+    {
+        DenseVoxel<T>.Convert(source,result,6,a,b);
+        if(check && !result.SequenceEqual(expected)) throw new Exception("Layout validation failed");
+        return EqualityComparer<T>.Default.Equals(result[193],expected[193])?1:0;
+    }
+    Run(linear,morton,DenseVoxelLayout.Linear,DenseVoxelLayout.Morton,true);
+    Run(morton,linear,DenseVoxelLayout.Morton,DenseVoxelLayout.Linear,true);
+    Register("to-morton-"+label,()=>Run(linear,morton,DenseVoxelLayout.Linear,DenseVoxelLayout.Morton,false),1);
+    Register("to-linear-"+label,()=>Run(morton,linear,DenseVoxelLayout.Morton,DenseVoxelLayout.Linear,false),1);
+}
+Layout<uint>("uint",i=>(uint)i); Layout<byte>("byte",i=>(byte)i); Layout<ulong>("ulong",i=>(ulong)i);
+var trimWorld = new WorldEntity(2,1){MaxResidentBytes=long.MaxValue};
+var smallChunk=OctreeChunk.Empty(1,1);
+for(int i=0;i<1024;i++) trimWorld.SetChunk(i,0,0,smallChunk);
+Register("trim-resident",()=>trimWorld.TrimToMemoryTarget(),0);
+var hitBuffer=new VoxelHit[8]; var hitBuffer2=new VoxelHit<uint>[8];
+long Q1(VoxelFilter f) => (tree.Query(box,f,hitBuffer,out var written)?100:0)+written;
+long Q2(VoxelFilter<uint> f) => (generic.Query(box,f,hitBuffer2,out var written)?100:0)+written;
+Register("collect-rare-v1",()=>Q1(VoxelFilter.EqualTo(42)),101);
+Register("collect-rare-v2",()=>Q2(VoxelFilter<uint>.EqualTo(42)),101);
+Register("collect-absent-v1",()=>Q1(VoxelFilter.EqualTo(99)),100);
+Register("collect-absent-v2",()=>Q2(VoxelFilter<uint>.EqualTo(99)),100);
+Register("collect-frequent-v1",()=>Q1(VoxelFilter.Masked(1,0)),8);
+Register("collect-frequent-v2",()=>Q2(VoxelFilter<uint>.Masked(1,0)),8);
+var storage=new ChunkStorageOptions(Path.Combine(args[1],"chunk-files")){Compression=ChunkCompression.Direct};
+var bigData=Enumerable.Range(0,1<<18).Select(_=>(uint)rng.NextInt64(0,1L<<32)).ToArray();
+var diskTree=OctreeChunk.FromDense(6,1,bigData);
+var diskWorld=new WorldEntity(64,1,storage);
+diskWorld.SetChunk(0,0,0,diskTree);
+Register("direct-save",()=>diskWorld.TrySaveChunk(0,0,0)?1:0,1);
+Register("direct-load",()=>diskWorld.LoadChunkFromStorage(0,0,0).GetChannel(0).Get(4,5,6),bigData[(4*64+5)*64+6]);
+long expectedMixed=0;
+for(int i=0;i<64;i++) expectedMixed+=data[Index(i&31,(i*3)&31,(i*7)&31)];
+expectedMixed+=42+data.Count(v=>(v&15)==7)+321;
+Register("mixed-replay",()=>{
+    long total=0;
+    for(int i=0;i<64;i++) total+=tree.Get(i&31,(i*3)&31,(i*7)&31);
+    if(tree.TryFindNearest(center,center,center,32,VoxelFilter.EqualTo(42),out var nearest)) total+=nearest.Value;
+    total+=tree.CountMatches(box,VoxelFilter.Masked(15,7));
+    using var e=new DeferredOctreeChunk(chunk);e[0,4,5,6]=321;
+    return total+e.Repackage().GetChannel(0).Get(4,5,6);
+},expectedMixed);
+
+var compressed=new uint[data.Length];
+for(int i=0;i<compressed.Length;i++) compressed[i]=(uint)((i/4)%5);
+var compressedTree=new Octree(levels,compressed);
+var compressedGeneric=new Octree<uint>(levels,compressed);
+if((compressedTree.Data.Span[1]&3)!=0||(compressedGeneric.Data.Span[1]&3)!=0) throw new Exception("Compressed fixture required");
+Register("count-all-tree-v1",()=>compressedTree.CountMatches(box,VoxelFilter.Any),compressed.Length);
+Register("count-all-tree-v2",()=>compressedGeneric.CountMatches(box,VoxelFilter<uint>.Any),compressed.Length);
+var host=new HarnessHost(registry,args[1]);
+var target=host.Target;
+Console.WriteLine(Wire.Serialize(target));
+var grant=Wire.Deserialize<Grant>(Console.ReadLine()!);
+var runner=new ScenarioRunner(registry,target,Path.GetFullPath(args[1]));
+var policy=new LiveBenchmarkPolicy(TargetIterationMilliseconds:12,MeasurementIterations:15,MaximumWarmupIterations:22,MaximumOperationsPerIteration:4000000,MaximumTotalOperations:200000000);
+
+var randomOrder=new Random(int.Parse(args[2]));
+foreach(var id in ids.OrderBy(_=>randomOrder.Next())) {
+    if(args.Length>3&&!args[3].Split(',').Contains(id)) continue;
+    var request=new RunRequest("experiment-"+id,"run-"+id,"block-"+id,id,"baseline",1,0,true,true,target.Epoch,target,grant,DateTimeOffset.UtcNow.AddSeconds(100));
+    var session=await runner.BenchmarkAsync(request,policy,CancellationToken.None);
+    if(!session.Correct||!session.Quiescent||session.Failure!=null) throw new Exception(id+" "+session.Failure);
+    var summary=Tedd.DotNetLab.Analysis.Statistics.LiveBenchmarkStatistics.Summarize(session,policy);
+    File.WriteAllText(Path.Combine(args[1],id+".json"),Wire.Serialize(new {summary,policy,session}));
+    Console.WriteLine($"{id} {summary.MedianNanoseconds:F2} ns {summary.Quality}");
+}
+
+
+sealed class Scenario(string id, Func<long> operation,long expected): ISynchronousScenario
+{
+    long result;
+    public ScenarioDescriptor Describe()=>new(id,"1","seed-20261127-v1",ResetLevel.LogicalState,ThreadAffinity.Any,false,id,["baseline"]);
+    public void Prepare(ScenarioContext context)
+    {
+        // Prime this exact public call before pilot calibration and tiered compilation.
+        var watch = Stopwatch.StartNew();
+        do
+        {
+            for (int i = 0; i < 8; i++)
+                if (operation() != expected) throw new InvalidOperationException(id);
+        } while (watch.ElapsedMilliseconds < 500);
+    }
+    public void Reset(ResetContext context)=>result=0;
+    public long ExecuteBatch(int operationCount) {
+        long total=0;
+        for(int i=0;i<operationCount;i++) total+=operation();
+        result=total-expected*operationCount;
+        return operationCount;
+    }
+    public ValidationResult Validate()=>new(result==0);
+    public void Cleanup() {}
+}

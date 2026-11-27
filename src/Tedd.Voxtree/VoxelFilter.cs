@@ -11,6 +11,8 @@ public readonly struct VoxelFilter
     private readonly uint _expected;
     private readonly bool _negate;
 
+    internal bool MatchesAll => !_negate && _mask == 0;
+
     private VoxelFilter(uint mask, uint expected, bool negate)
     {
         _mask = mask; _expected = expected & mask; _negate = negate;
@@ -29,6 +31,8 @@ public readonly struct VoxelFilter
     /// <summary>Tests a value.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Matches(uint value) => ((value & _mask) == _expected) != _negate;
+
+    internal VoxelFilter<uint> AsGeneric() => new(_mask, _expected, _negate);
 
 #if NET10_0_OR_GREATER
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

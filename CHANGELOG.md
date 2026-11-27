@@ -2,6 +2,16 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 2026-11-27
+
+### Performance
+
+- Dense nearest and collection queries skip rows that cannot contribute results.
+- The encoder can select dense storage early for eligible four-byte voxel values.
+- Small edits to uniform chunks rebuild only the affected octree branches.
+- Linear and Morton layout conversion, hot chunk access, direct chunk I/O, and
+  in-budget world trimming perform less work.
+
 ## 2026-10-21
 
 ### Maintenance

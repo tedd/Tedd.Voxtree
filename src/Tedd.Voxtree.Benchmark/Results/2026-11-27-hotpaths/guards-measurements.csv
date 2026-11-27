@@ -1,0 +1,5 @@
+scenario,baseline_ns,candidate_ns,speedup,min_pair_speedup,max_pair_speedup,paired_thread_cycles_speedup,baseline_thread_bytes,candidate_thread_bytes,baseline_flagged,candidate_flagged
+any-absent-v1,2715.7776,2344.0063,1.1585,0.8396,2.8848,1.1531,0.0,0.0,4,4
+any-absent-v2,3993.1152,4012.1582,1.0055,0.6045,1.16,0.9943,0.0,0.0,4,3
+count-masked-v1,5856.2012,3664.0625,1.5165,0.9838,1.9496,1.6989,0.0,0.0,4,3
+count-masked-v2,15592.5537,9842.5537,1.0711,0.9479,2.1288,1.0484,0.0,0.0,3,4

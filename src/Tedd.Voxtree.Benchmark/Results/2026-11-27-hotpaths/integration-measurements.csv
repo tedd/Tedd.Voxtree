@@ -1,0 +1,8 @@
+scenario,baseline_ns,candidate_ns,speedup,min_pair_speedup,max_pair_speedup,paired_thread_cycles_speedup,baseline_thread_bytes,candidate_thread_bytes,baseline_flagged,candidate_flagged
+builder-30bit-build,786553.125,62303.9062,12.6988,12.6245,61.4426,24.4653,131222.48333333334,131142.93541666667,3,3
+builder-30bit-size,688318.75,9005.957,75.889,74.6634,83.0713,76.0224,0,0,3,3
+builder-noisy-prefix-build,139992.9688,150200.7812,0.9379,0.6327,1.1795,0.9991,472,472,3,3
+builder-noisy-prefix-size,51742.9688,52600.3906,0.9837,0.4742,1.0018,1.0032,0,0,3,2
+heat-eight-steps,10583450,9336700,1.1414,1.0362,1.1464,1.1128,0,0,2,3
+nearest-random-64,405296.875,52081.6406,7.7418,5.0682,8.1095,7.5136,0,0,3,3
+water-eight-steps,565934.375,412645.3125,1.3792,1.3715,1.5918,1.3844,0,0,2,3

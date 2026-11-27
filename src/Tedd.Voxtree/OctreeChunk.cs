@@ -163,8 +163,11 @@ public sealed class OctreeChunk
         var channels = (ReadOnlyMemory<byte>[])_channels.Clone();
         for (var channel = 0; channel < channels.Length; channel++)
             if (patches[channel] is { } data) channels[channel] = data;
-        return new OctreeChunk(Levels, channels, sideChannels: _sideChannels.Clone());
+        return WithOwnedChannels(channels);
     }
+
+    internal OctreeChunk WithOwnedChannels(ReadOnlyMemory<byte>[] channels) =>
+        new(Levels, channels, sideChannels: _sideChannels.Clone());
     /// <summary>Rebuilds only one changed dense channel and returns a new snapshot sharing the other encodings.</summary>
     public OctreeChunk WithDenseChannel(int channel, ReadOnlySpan<uint> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear)
     {
@@ -172,7 +175,7 @@ public sealed class OctreeChunk
         var encoded = OctreeCodec.BuildOwned(values, Levels, layout);
         var channels = (ReadOnlyMemory<byte>[])_channels.Clone();
         channels[channel] = encoded;
-        return new OctreeChunk(Levels, channels, sideChannels: _sideChannels.Clone());
+        return WithOwnedChannels(channels);
     }
     /// <summary>Extracts all channels into consecutive dense block slices in the selected order.</summary>
     public void CopyBlockTo(int x, int y, int z, int levels, Span<uint> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear)

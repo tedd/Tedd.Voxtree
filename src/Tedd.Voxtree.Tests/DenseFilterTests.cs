@@ -5,6 +5,42 @@ namespace Tedd.Voxtree.Tests;
 public class DenseFilterTests
 {
     [Fact]
+    public void DenseQueryPreservesRawValuesOrderAndTruncationAcrossRows()
+    {
+        const int side = 16;
+        var values = Enumerable.Range(0, side * side * side).Select(i => 0x80000000u + (uint)i).ToArray();
+        const uint nan = 0x7fc00001;
+        var box = new VoxelBox(1, 2, 3, 15, 14, 13);
+        var matches = new[] { (1, 2, 3), (1, 2, 12), (9, 4, 5), (14, 13, 12) };
+        foreach (var (x, y, z) in matches)
+            values[(x * side + y) * side + z] = nan;
+        values[0] = nan;
+        var plain = new Octree(4, values);
+        var generic = new Octree<float>(4, MemoryMarshal.Cast<uint, float>(values.AsSpan()));
+        Assert.Equal(2, plain.Data.Span[1] & 3);
+        Assert.Equal(2, generic.Data.Span[1] & 3);
+        var expected = BitConverter.Int32BitsToSingle((int)nan);
+        for (var capacity = 0; capacity <= matches.Length + 1; capacity++)
+        {
+            var hits = new VoxelHit[capacity];
+            var floats = new VoxelHit<float>[capacity];
+            Assert.Equal(capacity >= matches.Length, plain.Query(box, VoxelFilter.EqualTo(nan), hits, out var written));
+            Assert.Equal(capacity >= matches.Length, generic.Query(box, VoxelFilter<float>.EqualTo(expected), floats, out var genericWritten));
+            Assert.Equal(Math.Min(capacity, matches.Length), written);
+            Assert.Equal(written, genericWritten);
+            for (var i = 0; i < written; i++)
+            {
+                Assert.Equal(matches[i], (hits[i].X, hits[i].Y, hits[i].Z));
+                Assert.Equal(matches[i], (floats[i].X, floats[i].Y, floats[i].Z));
+                Assert.Equal(nan, hits[i].Value);
+                Assert.Equal((int)nan, BitConverter.SingleToInt32Bits(floats[i].Value));
+            }
+        }
+        Assert.True(plain.Query(box, VoxelFilter.EqualTo(0), Span<VoxelHit>.Empty, out var noHits));
+        Assert.Equal(0, noHits);
+    }
+
+    [Fact]
     public void DenseQueriesMatchScalarRawBitsAcrossWidthsAndTails()
     {
         Check<byte>();

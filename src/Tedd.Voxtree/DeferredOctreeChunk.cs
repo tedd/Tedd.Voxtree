@@ -146,7 +146,7 @@ public sealed class DeferredOctreeChunk : IDisposable
         }
         else if (_edits is not null || _partial is not null)
         {
-            var snapshot = _snapshot;
+            var channels = new ReadOnlyMemory<byte>[ChannelCount];
             var count = OctreeCodec.GetVoxelCount(Levels);
             uint[]? buffer = null;
             try
@@ -155,19 +155,30 @@ public sealed class DeferredOctreeChunk : IDisposable
                 {
                     if (_partial?.DenseChannels[channel] is { } materialized)
                     {
-                        snapshot = snapshot.WithDenseChannel(channel,
-                            materialized.AsSpan(0, count), DenseVoxelLayout.Morton);
+                        channels[channel] = OctreeCodec.BuildOwned(
+                            materialized.AsSpan(0, count), Levels, DenseVoxelLayout.Morton);
                         continue;
                     }
                     var edits = _edits ?? _partial?.Edits;
-                    if (edits is null || !edits.HasChannel(channel)) continue;
+                    var original = _snapshot.GetChannelData(channel);
+                    if (edits is null || !edits.HasChannel(channel))
+                    {
+                        channels[channel] = original;
+                        continue;
+                    }
+                    var source = original.Span;
+                    if (edits.TryEncodeUniformChannel(source, OctreeCodec.HeaderSize, Levels, channel) is { } sparse)
+                    {
+                        channels[channel] = sparse;
+                        continue;
+                    }
                     buffer ??= ArrayPool<uint>.Shared.Rent(count);
                     var dense = buffer.AsSpan(0, count);
                     _snapshot.GetChannel(channel).CopyBlockTo(0, 0, 0, Levels, dense, DenseVoxelLayout.Morton);
                     ApplyEdits(edits, channel, dense);
-                    snapshot = snapshot.WithDenseChannel(channel, dense, DenseVoxelLayout.Morton);
+                    channels[channel] = OctreeCodec.BuildOwned(dense, Levels, DenseVoxelLayout.Morton);
                 }
-                _snapshot = snapshot;
+                _snapshot = _snapshot.WithOwnedChannels(channels);
                 ReleasePendingState();
             }
             finally

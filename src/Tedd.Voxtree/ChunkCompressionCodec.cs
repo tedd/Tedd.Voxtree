@@ -7,23 +7,21 @@ internal static class ChunkCompressionCodec
     internal static byte[] Compress(ReadOnlySpan<byte> source, ChunkCompression compression,
         CompressionLevel level)
     {
-        if (compression == ChunkCompression.Direct) return source.ToArray();
         using var output = new MemoryStream();
         using (var encoder = CreateEncoder(output, compression, level)) encoder.Write(source);
         return output.ToArray();
     }
 
-    internal static byte[] Decompress(byte[] source, int offset, int length, int expectedLength,
+    internal static ReadOnlyMemory<byte> Decompress(byte[] source, int offset, int length, int expectedLength,
         ChunkCompression compression)
     {
-        var output = new byte[expectedLength];
         if (compression == ChunkCompression.Direct)
         {
             if (length != expectedLength) throw new InvalidDataException("Direct chunk payload has an invalid length.");
-            Buffer.BlockCopy(source, offset, output, 0, length);
-            return output;
+            return source.AsMemory(offset, length);
         }
 
+        var output = new byte[expectedLength];
         using var input = new MemoryStream(source, offset, length, writable: false, publiclyVisible: true);
         using var decoder = CreateDecoder(input, compression);
         var written = 0;

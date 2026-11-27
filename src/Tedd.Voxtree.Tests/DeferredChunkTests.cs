@@ -5,6 +5,89 @@ namespace Tedd.Voxtree.Tests;
 public sealed class DeferredChunkTests
 {
     [Fact]
+    public void SparseEditsOnUniformChannelsMatchCanonicalEncoding()
+    {
+        const int levels = 5, side = 1 << levels, count = side * side * side;
+        var dense = Enumerable.Repeat(uint.MaxValue, count * 2).ToArray();
+        var source = OctreeChunk.FromDense(levels, 2, dense);
+        using var owner = new DeferredOctreeChunk(source);
+        // Replace all eight siblings, exercising collapse in an otherwise mixed branch.
+        for (var x = 7; x >= 6; x--)
+        for (var y = 13; y >= 12; y--)
+        for (var z = 21; z >= 20; z--)
+            owner[0, x, y, z] = dense[(x * side + y) * side + z] = 127;
+        owner[0, 31, 0, 17] = dense[(31 * side) * side + 17] = 16384;
+        owner[1, 31, 0, 17] = 0;
+        owner[1, 31, 0, 17] = uint.MaxValue;
+        owner[1, 1, 3, 7] = dense[count + (side + 3) * side + 7] = 128;
+        var snapshot = owner.Repackage();
+        var expected = OctreeChunk.FromDense(levels, 2, dense);
+        for (var channel = 0; channel < 2; channel++)
+            Assert.Equal(expected.GetChannelData(channel).ToArray(), snapshot.GetChannelData(channel).ToArray());
+        Assert.Equal(uint.MaxValue, source.GetChannel(0).Get(7, 13, 21));
+    }
+
+    [Fact]
+    public void GenericSparseRepackagingPreservesFloatBitPatternsAndUnchangedChannels()
+    {
+        const int levels = 5, count = 1 << (levels * 3);
+        var background = BitConverter.Int32BitsToSingle(unchecked((int)0xffc00001));
+        var dense = Enumerable.Repeat(background, count * 2).ToArray();
+        var source = OctreeChunk<float>.FromDense(levels, 2, dense);
+        using var owner = new DeferredOctreeChunk<float>(source);
+        var random = new Random(1937);
+        for (var i = 0; i < 64; i++)
+        {
+            var key = random.Next(count);
+            var value = BitConverter.Int32BitsToSingle(i % 2 == 0 ? unchecked((int)0xffc00002) : int.MinValue);
+            owner[1, key >> 10, (key >> 5) & 31, key & 31] = dense[count + key] = value;
+        }
+        var snapshot = owner.Repackage();
+        Assert.True(source.GetChannelData(0).Equals(snapshot.GetChannelData(0)));
+        Assert.Equal(OctreeChunk<float>.FromDense(levels, 2, dense).GetChannelData(1).ToArray(),
+            snapshot.GetChannelData(1).ToArray());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(8)]
+    [InlineData(16)]
+    public void GenericUniformSparseRepackagingMatchesDenseBytesAcrossWidths(int width)
+    {
+        switch (width)
+        {
+            case 1: Check(byte.MaxValue, (byte)128); break;
+            case 2: Check(ushort.MaxValue, (ushort)16384); break;
+            case 8: Check(ulong.MaxValue, 1UL << 63); break;
+            case 16: Check(new WideCell(ulong.MaxValue, ulong.MaxValue), new WideCell(127, 1UL << 63)); break;
+            default: throw new ArgumentOutOfRangeException(nameof(width));
+        }
+
+        static void Check<T>(T background, T replacement) where T : unmanaged
+        {
+            const int levels = 4, side = 1 << levels;
+            var dense = Enumerable.Repeat(background, side * side * side).ToArray();
+            var source = OctreeChunk<T>.FromDense(levels, 1, dense);
+            using var owner = new DeferredOctreeChunk<T>(source);
+            owner[0, 15, 0, 1] = replacement;
+            owner[0, 15, 0, 1] = background;
+            Assert.Equal(source.GetChannelData(0).ToArray(), owner.Repackage().GetChannelData(0).ToArray());
+
+            // Exactly 64 distinct edits collapse through two levels at an asymmetric position.
+            for (var x = 11; x >= 8; x--)
+            for (var y = 3; y >= 0; y--)
+            for (var z = 7; z >= 4; z--)
+                owner[0, x, y, z] = dense[(x * side + y) * side + z] = replacement;
+            var expected = OctreeChunk<T>.FromDense(levels, 1, dense);
+            Assert.Equal(expected.GetChannelData(0).ToArray(), owner.Repackage().GetChannelData(0).ToArray());
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct WideCell(ulong Low, ulong High);
+
+    [Fact]
     public void SingleVoxelLeafIsPatchedWithoutSparseEditsOrReencoding()
     {
         var values = Enumerable.Repeat(7u, 512).ToArray();

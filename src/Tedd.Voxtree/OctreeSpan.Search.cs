@@ -10,6 +10,7 @@ public readonly ref partial struct OctreeSpan
     public bool Any(VoxelBox box, VoxelFilter filter)
     {
         OctreeQueries.Validate(this, box);
+        if (filter.MatchesAll) return !box.IsEmpty;
         // Tiny support footprints do not amortize the general visitor's octant setup.
         if (_storageKind == StorageKind.Tree && box.Count <= 4)
         {
@@ -28,6 +29,7 @@ public readonly ref partial struct OctreeSpan
     public int CountMatches(VoxelBox box, VoxelFilter filter)
     {
         OctreeQueries.Validate(this, box);
+        if (filter.MatchesAll) return box.Count;
         var state = new OctreeQueries.State(OctreeQueries.QueryKind.Count, box, filter);
         OctreeQueries.Run(this, ref state);
         return state.Count;

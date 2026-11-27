@@ -8,7 +8,7 @@ namespace Tedd.Voxtree;
 /// Version-2 codec over one exact-width primitive storage type. Public voxel structs
 /// are reinterpreted only at the boundary by <see cref="VoxelCodec{T}"/>.
 /// </summary>
-internal static class GenericOctreeCodec<TStorage>
+internal static partial class GenericOctreeCodec<TStorage>
     where TStorage : unmanaged, IEquatable<TStorage>
 {
     internal const byte Magic = 0x4f; // 'O'
@@ -102,6 +102,8 @@ internal static class GenericOctreeCodec<TStorage>
         ValidateSource(source, levels);
         DenseVoxel.Validate(layout);
         var denseLength = GetDenseSize(source.Length);
+        if (ValueSize == sizeof(uint) && OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
+            return BuildPlan.Dense(denseLength);
         var writer = new OctreeWriter(Span<byte>.Empty, measureOnly: true, denseLength);
 
         if (!BuildRoot(source, levels, layout, ref writer, out var root))
@@ -144,6 +146,14 @@ internal static class GenericOctreeCodec<TStorage>
             return false;
 
         var denseLength = GetDenseSize(source.Length);
+        if (ValueSize == sizeof(uint) && destination.Length >= denseLength &&
+            OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
+        {
+            WriteDense(source, destination[HeaderSize..denseLength], levels, layout);
+            WriteHeader(destination, levels, StorageKind.Dense);
+            bytesWritten = denseLength;
+            return true;
+        }
         var writer = new OctreeWriter(destination[..Math.Min(destination.Length, denseLength)], measureOnly: false);
         var treeCompleted = BuildRoot(source, levels, layout, ref writer, out var root);
 

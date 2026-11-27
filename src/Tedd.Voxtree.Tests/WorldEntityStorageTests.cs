@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 
 namespace Tedd.Voxtree.Tests;
@@ -46,6 +47,37 @@ public sealed class WorldEntityStorageTests
             Assert.Equal(71u, world.Get(0, -67, 94, -77));
             Assert.True(world.TryGetChunkResidencyInfo(coordinate, out var resident));
             Assert.False(resident.IsDirty);
+        }
+        finally { DeleteDirectory(directory); }
+    }
+
+    [Fact]
+    public void DirectChunkFilesPreserveTheIeeeChecksumForAllPacketTails()
+    {
+        var directory = NewDirectory();
+        try
+        {
+            var options = DirectStorage(directory);
+            var world = new WorldEntity(2, 1, options);
+            var coordinate = new ChunkCoordinate(0, 0, 0);
+            for (var tail = 0; tail < 8; tail++)
+            {
+                var chunk = UniformChunk(1, 123);
+                var side = chunk.CreateSideChannel(1, 256 + tail);
+                for (var index = 0; index < side.Length; index++) side[index] = (byte)index;
+                world.SetChunk(coordinate, chunk);
+                world.SaveChunk(coordinate);
+
+                var file = File.ReadAllBytes(options.GetChunkPath(coordinate));
+                var crc = uint.MaxValue;
+                foreach (var value in file.AsSpan(file[7]))
+                {
+                    crc ^= value;
+                    for (var bit = 0; bit < 8; bit++)
+                        crc = (crc & 1) == 0 ? crc >> 1 : (crc >> 1) ^ 0xedb88320u;
+                }
+                Assert.Equal(~crc, BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(40)));
+            }
         }
         finally { DeleteDirectory(directory); }
     }

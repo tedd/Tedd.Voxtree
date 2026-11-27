@@ -140,12 +140,15 @@ internal static class ChunkFile
     internal static void Save(ChunkStorageOptions options, ChunkAddress address,
         ReadOnlySpan<byte> packet)
     {
-        ValidateCompression(options.Compression, storedValue: false);
+        var compression = options.Compression;
+        ValidateCompression(compression, storedValue: false);
         var coordinate = address.Coordinate;
-        var payload = ChunkCompressionCodec.Compress(packet, options.Compression, options.CompressionLevel);
+        ReadOnlySpan<byte> payload = compression == ChunkCompression.Direct
+            ? packet
+            : ChunkCompressionCodec.Compress(packet, compression, options.CompressionLevel);
         var file = new byte[checked(HeaderSize + payload.Length)];
         file[0] = (byte)'T'; file[1] = (byte)'V'; file[2] = (byte)'C'; file[3] = (byte)'F';
-        file[4] = Version; file[5] = (byte)options.Compression;
+        file[4] = Version; file[5] = (byte)compression;
         file[6] = 0; file[7] = HeaderSize;
         BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(8), packet.Length);
         BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(12), payload.Length);
@@ -154,11 +157,11 @@ internal static class ChunkFile
         BinaryPrimitives.WriteInt64LittleEndian(file.AsSpan(32), coordinate.Z);
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(40), ComputeCrc32(packet));
         BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(44), address.LodLevel);
-        payload.CopyTo(file, HeaderSize);
+        payload.CopyTo(file.AsSpan(HeaderSize));
         WriteAtomically(GetPath(options, address), file);
     }
 
-    internal static byte[] Load(ChunkStorageOptions options, ChunkAddress address, int maximumPacketLength)
+    internal static ReadOnlyMemory<byte> Load(ChunkStorageOptions options, ChunkAddress address, int maximumPacketLength)
     {
         var coordinate = address.Coordinate;
         var path = GetPath(options, address);
@@ -194,7 +197,7 @@ internal static class ChunkFile
 
         var packet = ChunkCompressionCodec.Decompress(file, headerSize, payloadLength,
             packetLength, compression);
-        if (ComputeCrc32(packet) != BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(40)))
+        if (ComputeCrc32(packet.Span) != BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(40)))
             throw new InvalidDataException("Chunk-file checksum mismatch.");
         return packet;
     }
@@ -235,19 +238,37 @@ internal static class ChunkFile
     private static uint ComputeCrc32(ReadOnlySpan<byte> data)
     {
         var crc = uint.MaxValue;
-        foreach (var value in data) crc = (crc >> 8) ^ Crc32Table[(byte)(crc ^ value)];
+        // Each table accounts for one byte and the zero bytes that follow it.
+        // Eight independent lookups replace eight dependent checksum updates.
+        var tables = Crc32Table;
+        while (data.Length >= 8)
+        {
+            var low = BinaryPrimitives.ReadUInt32LittleEndian(data) ^ crc;
+            var high = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+            crc = tables[7 * 256 + (byte)low] ^ tables[6 * 256 + (byte)(low >> 8)] ^
+                  tables[5 * 256 + (byte)(low >> 16)] ^ tables[4 * 256 + (byte)(low >> 24)] ^
+                  tables[3 * 256 + (byte)high] ^ tables[2 * 256 + (byte)(high >> 8)] ^
+                  tables[256 + (byte)(high >> 16)] ^ tables[(byte)(high >> 24)];
+            data = data[8..];
+        }
+        foreach (var value in data) crc = (crc >> 8) ^ tables[(byte)(crc ^ value)];
         return ~crc;
     }
 
     private static uint[] CreateCrc32Table()
     {
-        var table = new uint[256];
-        for (uint index = 0; index < table.Length; index++)
+        var table = new uint[8 * 256];
+        for (uint index = 0; index < 256; index++)
         {
             var value = index;
             for (var bit = 0; bit < 8; bit++)
                 value = (value >> 1) ^ (0xedb88320u & (uint)-(int)(value & 1));
             table[index] = value;
+        }
+        for (var index = 256; index < table.Length; index++)
+        {
+            var previous = table[index - 256];
+            table[index] = (previous >> 8) ^ table[(byte)previous];
         }
         return table;
     }

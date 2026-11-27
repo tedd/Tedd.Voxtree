@@ -29,6 +29,7 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
     public bool Any(VoxelBox box, VoxelFilter<T> filter)
     {
         GenericOctreeQueries<T>.Validate(this, box);
+        if (filter.MatchesAll) return !box.IsEmpty;
         if (_storageKind == StorageKind.Tree && box.Count <= 4)
         {
             for (var x = box.MinX; x < box.MaxX; x++)
@@ -46,6 +47,7 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
     public int CountMatches(VoxelBox box, VoxelFilter<T> filter)
     {
         GenericOctreeQueries<T>.Validate(this, box);
+        if (filter.MatchesAll) return box.Count;
         var state = new GenericOctreeQueries<T>.State(GenericOctreeQueries<T>.QueryKind.Count, box, filter);
         GenericOctreeQueries<T>.Run(this, ref state);
         return state.Count;

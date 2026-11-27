@@ -12,7 +12,9 @@ public readonly struct VoxelFilter<T> where T : unmanaged
     private readonly T _expected;
     private readonly bool _negate;
 
-    private VoxelFilter(T mask, T expected, bool negate)
+    internal bool MatchesAll => !_negate && IsZero(_mask);
+
+    internal VoxelFilter(T mask, T expected, bool negate)
     {
         VoxelType<T>.Validate();
         _mask = mask;

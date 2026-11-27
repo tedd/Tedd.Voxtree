@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -114,6 +115,8 @@ internal static class OctreeCodec
         ValidateSource(source, levels);
         DenseVoxel.Validate(layout);
         var denseLength = GetDenseSize(source.Length);
+        if (ProvesDense32(source))
+            return BuildPlan.Dense(denseLength);
 
         var writer = new OctreeWriter(Span<byte>.Empty, measureOnly: true, denseLength);
         if (!BuildRoot(source, levels, layout, ref writer, out var root))
@@ -165,6 +168,13 @@ internal static class OctreeCodec
             return false;
 
         var denseLength = GetDenseSize(source.Length);
+        if (destination.Length >= denseLength && ProvesDense32(source))
+        {
+            WriteDense(source, destination[HeaderSize..denseLength], levels, layout);
+            WriteHeader(destination, levels, StorageKind.Dense);
+            bytesWritten = denseLength;
+            return true;
+        }
         var speculativeLength = Math.Min(destination.Length, denseLength);
         var writer = new OctreeWriter(destination[..speculativeLength], measureOnly: false);
         var treeCompleted = BuildRoot(source, levels, layout, ref writer, out var root);
@@ -197,6 +207,57 @@ internal static class OctreeCodec
         WriteHeader(destination, levels, root.IsUniform ? StorageKind.Uniform : StorageKind.Tree);
         bytesWritten = writer.Position;
         return true;
+    }
+
+    internal static bool ProvesDense32(ReadOnlySpan<uint> source)
+    {
+        // Adjacent pairs are siblings in both input layouts. If they differ,
+        // both terminal varints must be written, regardless of their ancestors.
+        const uint fourByteMinimum = 1u << 21;
+        const uint fiveByteMinimum = 1u << 28;
+        if (source.Length < 512 || source[0] == source[1] ||
+            Math.Min(source[0], source[1]) < fourByteMinimum)
+            return false;
+        int middle = source.Length / 2;
+        if (source[middle] == source[middle + 1] ||
+            Math.Min(source[middle], source[middle + 1]) < fourByteMinimum)
+            return false;
+
+        long minimumBytes = 0;
+#if NET10_0_OR_GREATER
+        if (Vector.IsHardwareAccelerated)
+        {
+            var packed = MemoryMarshal.Cast<uint, Vector<ulong>>(source);
+            var lowMask = new Vector<ulong>(uint.MaxValue);
+            var fourBytes = new Vector<ulong>(fourByteMinimum);
+            var fiveBytes = new Vector<ulong>(fiveByteMinimum);
+            var countFour = Vector<ulong>.Zero;
+            var countFive = Vector<ulong>.Zero;
+            foreach (var pairVector in packed)
+            {
+                var first = pairVector & lowMask;
+                var second = pairVector >>> 32;
+                var minimum = Vector.Min(first, second);
+                var different = ~Vector.Equals(first, second);
+                // Subtracting a true comparison mask increments the lane.
+                countFour -= different & Vector.GreaterThanOrEqual(minimum, fourBytes);
+                countFive -= different & Vector.GreaterThanOrEqual(minimum, fiveBytes);
+            }
+            minimumBytes = (long)(8 * Vector.Sum(countFour) + 2 * Vector.Sum(countFive));
+            return minimumBytes >= (long)source.Length * sizeof(uint);
+        }
+#endif
+        for (int i = 0; i < source.Length; i += 2)
+        {
+            uint a = source[i], b = source[i + 1];
+            if (a != b)
+            {
+                var minimum = Math.Min(a, b);
+                if (minimum >= fourByteMinimum) minimumBytes += 8;
+                if (minimum >= fiveByteMinimum) minimumBytes += 2;
+            }
+        }
+        return minimumBytes >= (long)source.Length * sizeof(uint);
     }
 
     internal static bool TryReadHeader(

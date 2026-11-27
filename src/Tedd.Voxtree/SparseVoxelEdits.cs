@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.Voxtree;
 
@@ -35,6 +36,24 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
     internal bool HasValue(int channel, int index) =>
         (_present![channel * _wordsPerChannel + (index >> 6)] & (1UL << (index & 63))) != 0;
     internal T Value(int channel, int index) => _values[channel]![index];
+
+    internal byte[]? TryEncodeUniformChannel(ReadOnlySpan<byte> source, int headerSize, int levels, int channel)
+    {
+        // Keep sorting and stack usage bounded. Dense rebuilding handles small volumes
+        // and larger overlays where most branches may need to be visited anyway.
+        if (OctreeCodec.GetStorageKindUnchecked(source) != StorageKind.Uniform ||
+            levels < 3 || Count > 64 || Count > OctreeCodec.GetVoxelCount(levels) / 64)
+            return null;
+        return Unsafe.SizeOf<T>() switch
+        {
+            1 => GenericOctreeCodec<byte>.BuildSparse(source, headerSize, levels, this, channel),
+            2 => GenericOctreeCodec<ushort>.BuildSparse(source, headerSize, levels, this, channel),
+            4 => GenericOctreeCodec<uint>.BuildSparse(source, headerSize, levels, this, channel),
+            8 => GenericOctreeCodec<ulong>.BuildSparse(source, headerSize, levels, this, channel),
+            16 => GenericOctreeCodec<VoxelUInt128>.BuildSparse(source, headerSize, levels, this, channel),
+            _ => throw new NotSupportedException()
+        };
+    }
 
     private int Find(int key) => _shortKeys is not null
         ? _shortKeys.AsSpan(0, Count).IndexOf((ushort)key)

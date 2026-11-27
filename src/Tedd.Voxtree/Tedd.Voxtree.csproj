@@ -18,7 +18,7 @@
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard</PackageTags>
-    <PackageReleaseNotes>Maintenance release revalidating the existing implementation across supported targets. Runtime behavior, public APIs, and serialized formats are unchanged.</PackageReleaseNotes>
+    <PackageReleaseNotes>Speeds up dense nearest and collection queries, encoding, sparse edits to uniform chunks, layout conversion, hot chunk access, direct chunk storage, and world memory trimming.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

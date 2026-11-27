@@ -97,30 +97,63 @@ public static class DenseVoxel
     internal static void ConvertLayout<T>(ReadOnlySpan<T> source, Span<T> destination, int levels,
         DenseVoxelLayout sourceLayout) where T : unmanaged
     {
-        var side = 1 << levels;
-        // Interleave each coordinate once, rather than encoding all three axes per voxel.
-        // At MaxLevels this uses only 2 KiB of stack space.
-        Span<int> axis = stackalloc int[side];
-        for (var i = 0; i < side; i++)
-            axis[i] = (int)global::Tedd.MortonEncoding.Encode((uint)i, 0u, 0u);
-        var linear = 0;
-        if (sourceLayout == DenseVoxelLayout.Linear)
+        if (levels == 0)
         {
-            for (var x = 0; x < side; x++)
-            for (var y = 0; y < side; y++)
-            {
-                var xy = axis[x] | (axis[y] << 1);
-                for (var z = 0; z < side; z++)
-                    destination[xy | (axis[z] << 2)] = source[linear++];
-            }
+            destination[0] = source[0];
             return;
         }
-        for (var x = 0; x < side; x++)
-        for (var y = 0; y < side; y++)
+
+        var side = 1 << levels;
+        var plane = side * side;
+        // The eight voxels of an aligned 2x2x2 cube are consecutive in Morton order.
+        // Interleave only its origin. Its low three bits select X, Y and Z respectively.
+        Span<int> axis = stackalloc int[side / 2];
+        for (var i = 0; i < axis.Length; i++)
+            axis[i] = (int)global::Tedd.MortonEncoding.Encode((uint)(2 * i), 0u, 0u);
+
+        for (var x = 0; x < side; x += 2)
+        for (var y = 0; y < side; y += 2)
         {
-            var xy = axis[x] | (axis[y] << 1);
-            for (var z = 0; z < side; z++)
-                destination[linear++] = source[xy | (axis[z] << 2)];
+            var xy = axis[x >> 1] | (axis[y >> 1] << 1);
+            var start = x * plane + y * side;
+            if (sourceLayout == DenseVoxelLayout.Linear)
+            {
+                var row00 = source.Slice(start, side);
+                var row10 = source.Slice(start + plane, side);
+                var row01 = source.Slice(start + side, side);
+                var row11 = source.Slice(start + plane + side, side);
+                for (var z = 0; z < side; z += 2)
+                {
+                    var cube = destination.Slice(xy | (axis[z >> 1] << 2), 8);
+                    cube[0] = row00[z];
+                    cube[1] = row10[z];
+                    cube[2] = row01[z];
+                    cube[3] = row11[z];
+                    cube[4] = row00[z + 1];
+                    cube[5] = row10[z + 1];
+                    cube[6] = row01[z + 1];
+                    cube[7] = row11[z + 1];
+                }
+            }
+            else
+            {
+                var row00 = destination.Slice(start, side);
+                var row10 = destination.Slice(start + plane, side);
+                var row01 = destination.Slice(start + side, side);
+                var row11 = destination.Slice(start + plane + side, side);
+                for (var z = 0; z < side; z += 2)
+                {
+                    var cube = source.Slice(xy | (axis[z >> 1] << 2), 8);
+                    row00[z] = cube[0];
+                    row10[z] = cube[1];
+                    row01[z] = cube[2];
+                    row11[z] = cube[3];
+                    row00[z + 1] = cube[4];
+                    row10[z + 1] = cube[5];
+                    row01[z + 1] = cube[6];
+                    row11[z + 1] = cube[7];
+                }
+            }
         }
     }
 }

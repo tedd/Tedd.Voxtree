@@ -115,7 +115,7 @@ public sealed partial class WorldEntity
     {
         ValidateChunkAddress(address);
         var storage = RequireStorage();
-        byte[] packet;
+        ReadOnlyMemory<byte> packet;
         try { packet = ChunkFile.Load(storage, address, GetMaximumPacketLength()); }
         catch (FileNotFoundException) { chunk = null; return false; }
         catch (DirectoryNotFoundException) { chunk = null; return false; }
@@ -185,7 +185,7 @@ public sealed partial class WorldEntity
 
     private int TrimToMemoryTargetCore(ChunkAddress? excluded)
     {
-        if (!_maxResidentBytes.HasValue) return 0;
+        if (!_maxResidentBytes.HasValue || _chunks.EstimatedBytes <= _maxResidentBytes.Value) return 0;
         var removed = 0;
         foreach (var candidate in _chunks.GetEvictionCandidates(excluded))
         {
@@ -207,11 +207,16 @@ public sealed partial class WorldEntity
 
     private void SaveChunkCore(ChunkAddress address, OctreeChunk chunk)
     {
-        if (chunk.SideChannelSerializedLength > RequireStorage().MaximumSideChannelBytes)
+        var storage = RequireStorage();
+        if (chunk.SideChannelSerializedLength > storage.MaximumSideChannelBytes)
             throw new InvalidOperationException("The chunk exceeds the configured side-channel storage limit.");
-        var packet = new byte[chunk.SerializedLength];
-        chunk.CopyEncodedTo(packet);
-        ChunkFile.Save(RequireStorage(), address, packet);
+        if (!chunk.TryGetSerializedData(out var packet))
+        {
+            var buffer = new byte[chunk.SerializedLength];
+            chunk.CopyEncodedTo(buffer);
+            packet = buffer;
+        }
+        ChunkFile.Save(storage, address, packet.Span);
         _chunks.MarkClean(address, chunk);
     }
 

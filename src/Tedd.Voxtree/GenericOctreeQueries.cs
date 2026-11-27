@@ -303,6 +303,13 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
                 side, box, state.Filter);
             return;
         }
+        if (BitConverter.IsLittleEndian && state.Kind == QueryKind.Nearest)
+        {
+            var values = MemoryMarshal.Cast<byte, T>(data[GenericOctreeCodec<TStorage>.HeaderSize..]);
+            state.Found = DenseNearestSearch.TryFind(values, side, box, state.X, state.Y, state.Z,
+                state.BestDistance, state.Filter, out state.Nearest);
+            return;
+        }
         if (BitConverter.IsLittleEndian && state.Kind == QueryKind.Any)
         {
             var values = MemoryMarshal.Cast<byte, T>(data[GenericOctreeCodec<TStorage>.HeaderSize..]);
@@ -327,6 +334,24 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
                 if (state.Kind == QueryKind.Copy)
                 {
                     state.CopyRow(x, y, box.MinZ, row);
+                    continue;
+                }
+                if (state.Kind == QueryKind.Collect)
+                {
+                    // Most rows of a sparse result have no hits. The span search can skip
+                    // those rows a vector at a time without constructing voxel boxes.
+                    if (!state.Filter.AnyIn(row)) continue;
+                    for (var i = 0; i < row.Length; i++)
+                    {
+                        var value = row[i];
+                        if (!state.Filter.Matches(value)) continue;
+                        if (state.Count == state.Hits.Length)
+                        {
+                            state.Truncated = true;
+                            return;
+                        }
+                        state.Hits[state.Count++] = new VoxelHit<T>(x, y, box.MinZ + i, value);
+                    }
                     continue;
                 }
             }

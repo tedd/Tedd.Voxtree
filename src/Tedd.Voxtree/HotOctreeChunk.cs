@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.Voxtree;
 
@@ -11,12 +12,15 @@ namespace Tedd.Voxtree;
 public sealed class HotOctreeChunk
 {
     private uint[]? _values;
+    private readonly int _channelStride;
     private OctreeChunk? _committed;
 
     private HotOctreeChunk(int levels, int channelCount, uint[] values,
         OctreeChunk? sourceChunk, bool sourceWasKnownEmpty)
     {
         Levels = levels;
+        SideLength = 1 << levels;
+        _channelStride = OctreeCodec.GetVoxelCount(levels);
         ChannelCount = channelCount;
         _values = values;
         SourceChunk = sourceChunk;
@@ -26,7 +30,7 @@ public sealed class HotOctreeChunk
     /// <summary>The chunk depth.</summary>
     public int Levels { get; }
     /// <summary>The chunk side length.</summary>
-    public int SideLength => 1 << Levels;
+    public int SideLength { get; }
     /// <summary>The channel count.</summary>
     public int ChannelCount { get; }
     /// <summary>The fixed dense storage order.</summary>
@@ -80,8 +84,17 @@ public sealed class HotOctreeChunk
     /// <summary>Reads or writes a chunk-local voxel.</summary>
     public uint this[int channel, int x, int y, int z]
     {
-        get => GetChannelSpan(channel)[DenseVoxel.CheckedIndex(x, y, z, SideLength, DenseVoxelLayout.Morton)];
-        set => GetChannelSpan(channel)[DenseVoxel.CheckedIndex(x, y, z, SideLength, DenseVoxelLayout.Morton)] = value;
+        get => GetVoxel(channel, x, y, z);
+        set => GetVoxel(channel, x, y, z) = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ref uint GetVoxel(int channel, int x, int y, int z)
+    {
+        var values = GetValues();
+        if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
+        var index = DenseVoxel.CheckedIndex(x, y, z, SideLength, DenseVoxelLayout.Morton);
+        return ref values[channel * _channelStride + index];
     }
 
     /// <summary>Returns the mutable Morton-ordered slice for one channel.</summary>
@@ -89,8 +102,7 @@ public sealed class HotOctreeChunk
     {
         var values = GetValues();
         if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
-        var count = OctreeCodec.GetVoxelCount(Levels);
-        return values.AsSpan(channel * count, count);
+        return values.AsSpan(channel * _channelStride, _channelStride);
     }
 
     /// <summary>Returns a mutable multi-channel Morton-order view.</summary>
