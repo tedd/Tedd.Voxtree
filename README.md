@@ -931,4 +931,4 @@ See [CHANGELOG.md](CHANGELOG.md) for the release summary.
 
 ## License
 
-Tedd.Voxtree is licensed under the GNU Lesser General Public License version 2.1. See [LICENSE](LICENSE).
+Tedd.Voxtree is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
