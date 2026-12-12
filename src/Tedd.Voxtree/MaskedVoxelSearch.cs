@@ -22,6 +22,22 @@ internal static class MaskedVoxelSearch<T> where T : unmanaged, IBinaryInteger<T
         {
             var masks = Vector256.Create(mask);
             var targets = Vector256.Create(expected);
+            if (typeof(T) == typeof(uint) && values.Length >= 128)
+            {
+                // Each true lane is all ones. Subtracting it counts one match,
+                // and even an all-match span fits in a 32-bit accumulator.
+                var even = Vector256<T>.Zero;
+                var odd = Vector256<T>.Zero;
+                nuint width = (nuint)Vector256<T>.Count;
+                nuint offset = 0;
+                for (; offset <= (nuint)values.Length - 2 * width; offset += 2 * width)
+                {
+                    even -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset) & masks, targets);
+                    odd -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset + width) & masks, targets);
+                }
+                i = (int)offset;
+                count = (int)Vector256.Sum((even + odd).AsUInt32());
+            }
             for (; i <= values.Length - Vector256<T>.Count; i += Vector256<T>.Count)
             {
                 var matches = Vector256.Equals(Vector256.LoadUnsafe(ref start, (nuint)i) & masks, targets);

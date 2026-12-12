@@ -5,6 +5,29 @@ namespace Tedd.Voxtree.Tests;
 public class DenseFilterTests
 {
     [Fact]
+    public void MaskedCountsIncludeBothVectorGroupsAndTheLastPlane()
+    {
+        const int levels = 4, side = 1 << levels;
+        var data = TestData.XorShift(levels);
+        const uint mask = 0x80000001;
+        for (var i = 0; i < data.Length; i++)
+        {
+            data[i] &= ~mask;
+            if (i % 16 < 8 || i % 31 == 0) data[i] |= mask;
+        }
+
+        var tree = new Octree(levels, data);
+        Assert.Equal(2, tree.Data.Span[1] & 3);
+        var filter = VoxelFilter.Masked(mask, mask);
+        for (var x = 0; x < side; x++)
+        {
+            var box = new VoxelBox(x, 0, 0, side, side, side);
+            var expected = data.Skip(x * side * side).Count(v => (v & mask) == mask);
+            Assert.Equal(expected, tree.CountMatches(box, filter));
+        }
+    }
+
+    [Fact]
     public void ExactCollectionAcrossWholePlanesPreservesOffsetsAndRawBits()
     {
         const int levels = 4, side = 1 << levels;
