@@ -42,6 +42,9 @@ public sealed partial class Octree
         Build(values);
     }
 
+    /// <summary>Creates and builds an owned tree from a dense buffer in the selected order.</summary>
+    public Octree(int levels, ReadOnlySpan<uint> values, DenseVoxelLayout layout)
+        : this(levels) => Build(values, layout);
 
     /// <summary>Compiles an immutable point-lookup snapshot with direct 32-bit child indexes.</summary>
     /// <remarks>

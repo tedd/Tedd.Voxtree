@@ -4,6 +4,33 @@ public class DenseLayoutTests
 {
     private static readonly DenseVoxelLayout[] Layouts = Enum.GetValues<DenseVoxelLayout>().Distinct().ToArray();
 
+    [Fact]
+    public void OmittedLayoutKeepsXYZAndExplicitXZYMakesYContiguous()
+    {
+        const int xyz = 1 * 16 + 2 * 4 + 3;
+        const int xzy = 1 * 16 + 3 * 4 + 2;
+        Assert.Equal(xyz, DenseVoxel.GetIndex(1, 2, 3, 2));
+        Assert.Equal(xyz, DenseVoxel<byte>.GetIndex(1, 2, 3, 2));
+        Assert.Equal(xzy, DenseVoxel.GetIndex(1, 2, 3, 2, DenseVoxelLayout.LinearXZY));
+        Assert.Equal(xzy + 1, DenseVoxel<byte>.GetIndex(1, 3, 3, 2, DenseVoxelLayout.LinearXZY));
+
+        var values = new uint[64];
+        values[xyz] = 11;
+        values[xzy] = 37;
+        var bytes = Array.ConvertAll(values, v => (byte)v);
+        Assert.Equal(11u, new Octree(2, values).Get(1, 2, 3));
+        Assert.Equal((byte)11, new Octree<byte>(2, bytes).Get(1, 2, 3));
+        var tree = new Octree(2, values, DenseVoxelLayout.LinearXZY);
+        var typed = new Octree<byte>(2, bytes, DenseVoxelLayout.LinearXZY);
+        Assert.Equal(37u, tree.Get(1, 2, 3));
+        Assert.Equal((byte)37, typed.Get(1, 2, 3));
+        var output = new uint[64];
+        tree.CopyTo(output);
+        Assert.Equal(37u, output[xyz]);
+        tree.CopyBlockTo(0, 0, 0, 2, output, DenseVoxelLayout.LinearXZY);
+        Assert.Equal(values, output);
+    }
+
     // Independent coordinate oracle. The first axis has the largest stride.
     private static int Offset(DenseVoxelLayout layout, int x, int y, int z, int side)
     {

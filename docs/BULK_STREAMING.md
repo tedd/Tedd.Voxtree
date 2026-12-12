@@ -23,7 +23,10 @@ the application can map them to signed/global coordinates using a world origin.
 
 ## Linear and Morton indexing
 
-Linear storage is X/Y/Z-major: `(x * side + y) * side + z`; Z changes fastest.
+`DenseVoxelLayout.Linear` and `LinearXYZ` both select the default index
+`(x * side + y) * side + z`, with Z fastest. All six axis orders are available.
+The final letter names the contiguous axis. Choose `LinearXZY` for vertical
+Y columns or `LinearYXZ` for horizontal XZ layers with contiguous Z rows.
 Morton storage uses the actual [Tedd.MortonEncoding NuGet package](https://www.nuget.org/packages/Tedd.MortonEncoding/1.0.1):
 `Tedd.MortonEncoding.Encode((uint)x, (uint)y, (uint)z)`. X occupies bit 0, Y bit 1,
 and Z bit 2 in each interleaved group. Thus `(1,0,0)` maps to 1 and `(0,0,1)` to 4.
@@ -47,7 +50,7 @@ uint value = morton[index]; // 42
 
 `Convert` writes only the required prefix. Equal layouts allow overlapping spans;
 different layouts reject overlap. `GetIndex` checks depth, layout, and coordinates.
-Single-channel builders accept both orders and produce the same encoded format:
+Single-channel builders accept all seven orders and produce the same encoded format.
 
 ```csharp
 var tree = new Octree(levels);

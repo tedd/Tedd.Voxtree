@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
-    <Version>2.0.19</Version>
+    <Version>3.0.0</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
     <Description>Compact span-backed voxel octrees with allocation-free queries, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>
@@ -18,7 +18,7 @@
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard</PackageTags>
-    <PackageReleaseNotes>Speeds up owned Morton builds for 8³, 16³ and 32³ one-byte channels, including FromDense and WithDenseChannel. Snapshot publication uses bounded pooled scratch space and preserves the encoded format.</PackageReleaseNotes>
+    <PackageReleaseNotes>Supports all six linear axis orders and Morton for dense buffers. Choose LinearXZY for contiguous Y columns or use typed indexing in hot loops. The default remains XYZ with Z fastest. Existing serialized trees remain compatible. LinearXYZ aliases Linear when enumerating DenseVoxelLayout.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

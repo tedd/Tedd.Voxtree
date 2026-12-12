@@ -74,8 +74,22 @@ jobs:
             throw "No Version element found in $projectPath."
           }
           $baseVersion = [version]$versionNode.InnerText
-          # A workflow rerun retains its version; every new run advances the patch.
-          $packageVersion = '{0}.{1}.{2}' -f $baseVersion.Major, $baseVersion.Minor, ($baseVersion.Build + [int]$env:GITHUB_RUN_NUMBER)
+          # Start each release line at its declared version. Reuse the commit's
+          # release tag on reruns and advance the patch only after publication.
+          $line = $baseVersion.ToString(2)
+          $tags = git tag --list "v$line.*" --sort=-version:refname
+          if ($LASTEXITCODE) { throw 'Cannot read release tags.' }
+          $stable = @($tags | Where-Object { $_ -match "^v$([regex]::Escape($line))\.\d+$" })
+          $current = git tag --points-at HEAD
+          if ($LASTEXITCODE) { throw 'Cannot read tags for this commit.' }
+          $existing = $stable | Where-Object { $_ -in $current } | Select-Object -First 1
+          $packageVersion = $baseVersion.ToString(3)
+          if ($existing) {
+            $packageVersion = $existing.Substring(1)
+          } elseif ($stable.Count) {
+            $latest = [version]$stable[0].Substring(1)
+            $packageVersion = "$line.$([Math]::Max($baseVersion.Build, $latest.Build + 1))"
+          }
           $versionNode.InnerText = $packageVersion
           $project.Save((Resolve-Path -LiteralPath $projectPath))
           "version=$packageVersion" >> $env:GITHUB_OUTPUT

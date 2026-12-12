@@ -70,8 +70,8 @@ public static class DenseVoxel
         if ((uint)layout > (uint)DenseVoxelLayout.LinearZYX)
             throw new ArgumentOutOfRangeException(nameof(layout));
     }
-    /// <summary>Calculates a checked dense-block index, using the Morton package when requested.</summary>
-    public static int GetIndex(int x, int y, int z, int levels, DenseVoxelLayout layout)
+    /// <summary>Calculates a checked dense-block index. The default order is XYZ, with Z fastest.</summary>
+    public static int GetIndex(int x, int y, int z, int levels, DenseVoxelLayout layout = DenseVoxelLayout.Linear)
     {
         OctreeCodec.ValidateLevels(levels);
         return CheckedIndex(x, y, z, 1 << levels, layout);

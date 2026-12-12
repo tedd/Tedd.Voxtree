@@ -33,19 +33,17 @@ performance must be measured on the deployment hardware.
 dotnet add package Tedd.Voxtree
 ```
 
-Or use a floating reference for the current 2.x release line, then pin the
-resolved version through the package lock file or your normal dependency update
-process:
+To reference version 3.0.0, add this entry to your project.
 
 ```xml
-<PackageReference Include="Tedd.Voxtree" Version="2.*" />
+<PackageReference Include="Tedd.Voxtree" Version="3.0.0" />
 ```
 
 ## Supported capabilities
 
 | Layer | Types and capabilities |
 | --- | --- |
-| Dense buffers | Linear X/Y/Z-major and Morton order; checked indexing, conversion, channel-major views, and aligned or rectangular extraction |
+| Dense buffers | Six linear axis orders and Morton order, checked and typed indexing, conversion, channel-major views, and aligned or rectangular extraction |
 | Single channel | Owned `Octree`/`Octree<T>` and zero-copy `OctreeSpan`/`OctreeSpan<T>`; owned, caller-buffer, and dense builds; validation and versioned serialization |
 | Spatial queries | Point lookup, filters, `Any`, match counts, bounded hit enumeration, rectangular decode, aligned block decode, and nearest-match search |
 | Multi-channel chunks | Immutable `OctreeChunk`/`OctreeChunk<T>` snapshots, selective channel rebuilds, full chunk packets, and borrowed channel encodings |
@@ -209,9 +207,23 @@ Both store a complete horizontal layer together. For vertical column scans,
 | `LinearZYX` | `(z * s + y) * s + x` |
 | `Morton` | Interleaved bits with X in the lowest bit |
 
-`Build`, `CopyTo` and `CopyBlockTo` accept all seven orders. Buffer order leaves
+Dense constructors, `Build`, `CopyTo` and `CopyBlockTo` accept all seven orders. Buffer order leaves
 the serialized tree and the meaning of `Get(x, y, z)` unchanged. Use
 `DenseVoxel.Convert` to reorder one channel in caller-provided storage.
+
+For a buffer of vertical columns, select XZY when indexing and building.
+Omitting the layout on output produces XYZ data.
+
+```csharp
+var columns = new byte[4 * 4 * 4];
+columns[DenseVoxel.GetIndex(1, 2, 3, 2, DenseVoxelLayout.LinearXZY)] = 42;
+var terrain = new Octree<byte>(2, columns, DenseVoxelLayout.LinearXZY);
+var xyz = new byte[columns.Length];
+terrain.CopyTo(xyz);
+byte cell = xyz[DenseVoxel.GetIndex(1, 2, 3, 2)]; // 42
+```
+
+To convert between XYZ and Morton order, pass both layouts explicitly.
 
 ```csharp
 const int levels = 5;
@@ -836,7 +848,7 @@ Source values and encoded build destinations must not overlap. Encoded input and
 - If the tree form would not beat direct storage, the encoder selects a dense payload. Consequently, `GetMaximumSize(levels)` is `2 + (4 * Count)` bytes and the encoded representation never exceeds that bound.
 - Offsets are stored inside the encoding; there are no process-local pointers. Encoded data may be copied or persisted as bytes.
 - Dense payloads are persisted in little-endian `UInt32` order; access remains portable across machine endianness.
-- The encoding carries a format version. Package version `2.0.0` and byte-format `Octree.FormatVersion == 1` are distinct version domains.
+- The encoding carries a format version independent of the package version. `Octree.FormatVersion` is 1 and `Octree<T>.FormatVersion` is 2.
 - Consumers must treat `Data` and external backing storage as immutable while a tree is being read. Mutating encoded bytes invalidates the view and can corrupt subsequent lookups.
 
 The package 2.0 encoding contract is not compatible with the archived package
@@ -970,6 +982,14 @@ Use `-f net11.0` for preview-runtime measurements or `-f net8.0` to exercise the
 portable .NET Standard asset. The test project runs on all three hosts. Spatial
 benchmarks can be selected with `--filter '*Spatial*'`. BenchmarkDotNet
 `0.16.0-preview.1` supplies .NET 11 support.
+
+## Upgrading from 2.x
+
+The default XYZ order, Morton order and serialized formats are unchanged.
+Existing buffers and saved trees need no conversion. If you enumerate
+`DenseVoxelLayout`, use `Enum.GetValues<DenseVoxelLayout>().Distinct()` for
+seven distinct orders because `LinearXYZ` aliases `Linear`. Update switches
+that assume every layout other than `Linear` is Morton.
 
 ## Migrating from version 1
 

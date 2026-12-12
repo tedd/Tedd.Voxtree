@@ -31,6 +31,10 @@ public sealed partial class Octree<T> where T : unmanaged
     /// <summary>Creates and builds an owned tree.</summary>
     public Octree(int levels, ReadOnlySpan<T> values) : this(levels) => Build(values);
 
+    /// <summary>Creates and builds an owned tree from a dense buffer in the selected order.</summary>
+    public Octree(int levels, ReadOnlySpan<T> values, DenseVoxelLayout layout)
+        : this(levels) => Build(values, layout);
+
     /// <summary>Creates an owned tree filled with one value without allocating a dense source.</summary>
     public Octree(int levels, T value) : this(levels) => BuildUniform(value);
 
