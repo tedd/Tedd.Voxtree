@@ -923,19 +923,36 @@ h1 em {
 .benchmark-grid thead {
   background: var(--soft);
 }
+.benchmark-grid td {
+  white-space: nowrap;
+}
 .benchmark-grid td:last-child {
   color: var(--aqua-dark);
   font-weight: 700;
 }
 .benchmark-notes {
   margin: 2rem 0 0;
-  max-width: 85ch;
+  max-width: 95ch;
   color: var(--muted);
 }
-.benchmark-notes + .section-intro {
+.benchmark-batch {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
+  gap: 2rem;
   margin-top: 3rem;
   padding-top: 3rem;
   border-top: 1px solid var(--line);
+}
+.benchmark-batch h3 {
+  margin: 0;
+  font: 700 1.6rem var(--display);
+}
+.benchmark-batch p {
+  max-width: 65ch;
+  margin-bottom: 0;
+}
+.benchmark-batch .benchmark-grid {
+  align-self: start;
 }
 .benchmark-notes a {
   text-decoration: underline;
@@ -1113,6 +1130,9 @@ footer a:hover {
 }
 
 @media (max-width: 680px) {
+  .benchmark-grid table {
+    font-size: clamp(0.8rem, 3.6vw, 1rem);
+  }
   .site-header .brand {
     font-size: 0.66rem;
   }

@@ -91,7 +91,7 @@
           <ul class="hero-checks">
             <li>.NET Standard 2.1</li>
             <li>.NET 10</li>
-            <li>.NET 11 preview</li>
+            <li>.NET 11</li>
             <li>Apache-2.0</li>
           </ul>
         </div>
@@ -335,8 +335,9 @@
             <p>
               Build into <code>Span&lt;byte&gt;</code> and query borrowed bytes through
               <code>OctreeSpan&lt;T&gt;</code>. Valid caller-buffer builds and spatial
-              queries allocate no managed heap memory; owned builds allocate one
-              final array.
+              queries allocate no managed heap memory. Owned builds retain one
+              array per channel. Morton builds for 8³, 16³ and 32³ byte channels
+              can also rent a temporary buffer.
             </p>
           </article>
           <article class="feature-card reveal">
@@ -414,110 +415,137 @@
           </article>
         </div>
       </section>
-
       <section class="benchmarks section-shell" id="benchmarks" aria-labelledby="benchmark-title">
         <div class="section-intro reveal">
           <div>
-            <p class="eyebrow">Fluid snapshots · .NET 11</p>
-            <h2 id="benchmark-title">Seven chunks in 0.943 ms.</h2>
+            <p class="eyebrow">Benchmarks · Tedd.Voxtree 2.0.39</p>
+            <h2 id="benchmark-title">Voxtree vs. flat arrays</h2>
           </div>
           <p>
-            Snapshot time fell from 1.361 to 0.943 ms per batch, a 30.7% reduction.
-            For each 32³ chunk, the benchmark reads nine byte channels in Morton
-            order and republishes two after a one-cell edit. Seven stay shared.
-            Timing excludes the fluid solver.
-          </p>
-        </div>
-        <p class="benchmark-notes">
-          <a href="https://github.com/tedd/Tedd.Voxtree/blob/d88ad7cb6ea4c53b0110ca03df70841f6ff0ff09/src/Tedd.Voxtree.Benchmark/Tests/FluidChannelBatch.cs">Snapshot workload</a>
-          on a Ryzen 9 5950X, Windows x64 and .NET 11.0.1.
-          DotNetLab geometric means across 12 randomized pairs of fresh processes,
-          60 batches per process after warmup. Both builds allocated 66.5 KiB per batch.
-          <a href="https://github.com/tedd/Tedd.Voxtree/compare/052dc2a4c0a914987d0be5e152dac7573dfabb20...d88ad7cb6ea4c53b0110ca03df70841f6ff0ff09">Compare builds</a>.
-        </p>
-        <div class="section-intro reveal">
-          <div>
-            <p class="eyebrow">Dense voxel benchmarks</p>
-            <h2>Scan 32,768 voxels in 1.42 µs.</h2>
-          </div>
-          <p>
-            A masked <code>Octree.CountMatches</code> query took 48% less time
-            on a full 32³ cube. Skipping the last voxel of every row breaks the
-            scan into short spans, so those strided queries saw little change.
+            Counting matches in a full 32³ cube took 1.39 µs with
+            <code>Octree</code> and 17.52 µs with a simple <code>uint[]</code>
+            loop. For short rows of seven voxels, the array loop was faster.
           </p>
         </div>
         <div class="benchmark-grid">
           <table>
-            <caption>Octree · Mean time per query</caption>
+            <caption>Octree · Masked count</caption>
             <thead>
               <tr>
                 <th scope="col">Region</th>
-                <th scope="col">Before</th>
-                <th scope="col">After</th>
+                <th scope="col">Array</th>
+                <th scope="col">Voxtree</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <th scope="row">8³</th>
-                <td>68.72 ns</td>
-                <td>50.61 ns</td>
+                <td>235.2 ns</td>
+                <td>48.4 ns</td>
               </tr>
               <tr>
                 <th scope="row">32³</th>
-                <td>2.716 µs</td>
-                <td>1.418 µs</td>
+                <td>17.52 µs</td>
+                <td>1.39 µs</td>
               </tr>
               <tr>
                 <th scope="row">8 × 8 × 7</th>
-                <td>557.66 ns</td>
-                <td>569.36 ns</td>
+                <td>497.3 ns</td>
+                <td>822.9 ns</td>
               </tr>
               <tr>
                 <th scope="row">32 × 32 × 31</th>
-                <td>9.083 µs</td>
-                <td>9.012 µs</td>
+                <td>43.16 µs</td>
+                <td>13.19 µs</td>
               </tr>
             </tbody>
           </table>
           <table>
-            <caption>Octree&lt;uint&gt; · Mean time per query</caption>
+            <caption>Octree&lt;uint&gt; · Masked count</caption>
             <thead>
               <tr>
                 <th scope="col">Region</th>
-                <th scope="col">Before</th>
-                <th scope="col">After</th>
+                <th scope="col">Array</th>
+                <th scope="col">Voxtree</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <th scope="row">8³</th>
-                <td>69.61 ns</td>
-                <td>52.24 ns</td>
+                <td>240.9 ns</td>
+                <td>46.9 ns</td>
               </tr>
               <tr>
                 <th scope="row">32³</th>
-                <td>2.583 µs</td>
-                <td>1.457 µs</td>
+                <td>16.31 µs</td>
+                <td>1.37 µs</td>
               </tr>
               <tr>
                 <th scope="row">8 × 8 × 7</th>
-                <td>367.02 ns</td>
-                <td>367.23 ns</td>
+                <td>501.0 ns</td>
+                <td>590.0 ns</td>
               </tr>
               <tr>
                 <th scope="row">32 × 32 × 31</th>
-                <td>9.284 µs</td>
-                <td>9.163 µs</td>
+                <td>43.04 µs</td>
+                <td>15.53 µs</td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="benchmark-notes">
-          <a href="https://github.com/tedd/Tedd.Voxtree/blob/ce0da18bc63120c1e3a3631018dd345e0d4f3dea/src/Tedd.Voxtree.Benchmark/Tests/AccessQueries.cs">BenchmarkDotNet workload</a>
-          on a Ryzen 9 5950X with AVX2, Windows 11 and .NET 10.0.16.
-          Each query counts random 32-bit values matching <code>(value &amp; 15) == 7</code>.
-          Neither build allocated managed memory per query.
-          <a href="https://github.com/tedd/Tedd.Voxtree/compare/616a0928b5e231d3cf852aff84ebc2abd4fc2568...ce0da18bc63120c1e3a3631018dd345e0d4f3dea">Compare 616a092 and ce0da18</a>.
+          Each query counts pseudorandom <code>uint</code> values matching <code>(value &amp; 15) == 7</code>.
+          The array loop scans the full cube sequentially or skips the last voxel
+          of each row. Voxtree calls <code>CountMatches</code> on the same data
+          in dense storage. Each table pairs one API with a separate run of the
+          array loop. Median managed allocation was 0 B per query.
+        </p>
+        <div class="benchmark-batch">
+          <div>
+            <h3>Fluid snapshots for seven 32³ chunks</h3>
+            <p>
+              Flat arrays completed the batch faster. Voxtree allocated less
+              memory. Both read nine byte channels per chunk into reusable
+              Morton-order buffers and update the liquid and gas values at one
+              surface cell. Both snapshots reuse the seven empty channels.
+            </p>
+            <p>
+              The array version copies each changed channel into a new
+              <code>byte[]</code>. Voxtree encodes each with
+              <code>WithDenseChannel</code>. Timing excludes the fluid solver.
+            </p>
+          </div>
+          <div class="benchmark-grid">
+            <table>
+              <caption>Read, edit and publish · Per batch</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Metric</th>
+                  <th scope="col">Array</th>
+                  <th scope="col">Voxtree</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Elapsed time</th>
+                  <td>0.103 ms</td>
+                  <td>0.921 ms</td>
+                </tr>
+                <tr>
+                  <th scope="row">Managed allocation</th>
+                  <td>449.0 KiB</td>
+                  <td>66.5 KiB</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p class="benchmark-notes">
+          DotNetLab 1.2.0 on a Ryzen 9 5950X, Windows x64, .NET 11.0.1 Release.
+          Each row reports medians of per-operation measurements from 12
+          randomized pairs in one process, with four warmup batches per run.
+          <a href="https://github.com/tedd/Tedd.Voxtree/blob/main/site/benchmarks/ArrayCube.cs">Benchmark source</a>
+          · <a href="benchmarks/array-cube.csv" download>Download results (CSV)</a>
         </p>
       </section>
 
