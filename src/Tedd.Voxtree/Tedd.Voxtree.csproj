@@ -18,7 +18,7 @@
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard</PackageTags>
-    <PackageReleaseNotes>Speeds up dense nearest and collection queries, encoding, sparse edits to uniform chunks, layout conversion, hot chunk access, direct chunk storage, and world memory trimming.</PackageReleaseNotes>
+    <PackageReleaseNotes>Speeds up masked CountMatches queries over contiguous dense 32-bit voxel data on .NET 10 and later with hardware-accelerated 256-bit vectors.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

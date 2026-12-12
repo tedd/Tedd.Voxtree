@@ -2,6 +2,14 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 2026-12-12
+
+### Performance
+
+- Masked `CountMatches` queries over dense 32-bit voxels now accumulate
+  matches in pairs of 256-bit vectors on .NET 10 and later. The optimization
+  applies to contiguous spans of at least 128 values on supported hardware.
+
 ## 2026-11-27
 
 ### Performance

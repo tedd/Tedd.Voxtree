@@ -39,6 +39,7 @@
         <a href="#layout">Memory layout</a>
         <a href="#model">Types</a>
         <a href="#capabilities">Capabilities</a>
+        <a href="#benchmarks">Benchmarks</a>
         <a href="https://github.com/tedd/Tedd.Voxtree">Documentation</a>
         <a class="nav-cta" href="https://www.nuget.org/packages/Tedd.Voxtree"
           >NuGet</a
@@ -412,6 +413,93 @@
             </p>
           </article>
         </div>
+      </section>
+
+      <section class="benchmarks section-shell" id="benchmarks" aria-labelledby="benchmark-title">
+        <div class="section-intro reveal">
+          <div>
+            <p class="eyebrow">Dense voxel benchmarks</p>
+            <h2 id="benchmark-title">Scan 32,768 voxels in 1.42 µs.</h2>
+          </div>
+          <p>
+            A masked <code>Octree.CountMatches</code> query took 48% less time
+            on a full 32³ cube. Skipping the last voxel of every row breaks the
+            scan into short spans, so those strided queries saw little change.
+          </p>
+        </div>
+        <div class="benchmark-grid">
+          <table>
+            <caption>Octree · Mean time per query</caption>
+            <thead>
+              <tr>
+                <th scope="col">Region</th>
+                <th scope="col">Before</th>
+                <th scope="col">After</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">8³</th>
+                <td>68.72 ns</td>
+                <td>50.61 ns</td>
+              </tr>
+              <tr>
+                <th scope="row">32³</th>
+                <td>2.716 µs</td>
+                <td>1.418 µs</td>
+              </tr>
+              <tr>
+                <th scope="row">8 × 8 × 7</th>
+                <td>557.66 ns</td>
+                <td>569.36 ns</td>
+              </tr>
+              <tr>
+                <th scope="row">32 × 32 × 31</th>
+                <td>9.083 µs</td>
+                <td>9.012 µs</td>
+              </tr>
+            </tbody>
+          </table>
+          <table>
+            <caption>Octree&lt;uint&gt; · Mean time per query</caption>
+            <thead>
+              <tr>
+                <th scope="col">Region</th>
+                <th scope="col">Before</th>
+                <th scope="col">After</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">8³</th>
+                <td>69.61 ns</td>
+                <td>52.24 ns</td>
+              </tr>
+              <tr>
+                <th scope="row">32³</th>
+                <td>2.583 µs</td>
+                <td>1.457 µs</td>
+              </tr>
+              <tr>
+                <th scope="row">8 × 8 × 7</th>
+                <td>367.02 ns</td>
+                <td>367.23 ns</td>
+              </tr>
+              <tr>
+                <th scope="row">32 × 32 × 31</th>
+                <td>9.284 µs</td>
+                <td>9.163 µs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="benchmark-notes">
+          <a href="https://github.com/tedd/Tedd.Voxtree/blob/ce0da18bc63120c1e3a3631018dd345e0d4f3dea/src/Tedd.Voxtree.Benchmark/Tests/AccessQueries.cs">BenchmarkDotNet workload</a>
+          on a Ryzen 9 5950X with AVX2, Windows 11 and .NET 10.0.16.
+          Each query counts random 32-bit values matching <code>(value &amp; 15) == 7</code>.
+          Neither build allocated managed memory per query.
+          <a href="https://github.com/tedd/Tedd.Voxtree/compare/616a0928b5e231d3cf852aff84ebc2abd4fc2568...ce0da18bc63120c1e3a3631018dd345e0d4f3dea">Compare 616a092 and ce0da18</a>.
+        </p>
       </section>
 
       <section class="example section-shell" id="example">

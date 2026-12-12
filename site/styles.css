@@ -893,6 +893,51 @@ h1 em {
   color: #d7f0ed;
 }
 
+.benchmarks {
+  background: var(--panel);
+  scroll-margin-top: 72px;
+}
+.benchmark-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
+  gap: 2rem;
+}
+.benchmark-grid table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.benchmark-grid caption {
+  text-align: left;
+  padding-bottom: 0.75rem;
+  font: 700 1.25rem var(--display);
+}
+.benchmark-grid :is(th, td) {
+  padding: 0.8rem clamp(0.25rem, 1vw, 1rem);
+  border-bottom: 1px solid var(--line);
+}
+.benchmark-grid th:first-child {
+  text-align: left;
+}
+.benchmark-grid thead {
+  background: var(--soft);
+}
+.benchmark-grid td:last-child {
+  color: var(--aqua-dark);
+  font-weight: 700;
+}
+.benchmark-notes {
+  margin: 2rem 0 0;
+  max-width: 85ch;
+  color: var(--muted);
+}
+.benchmark-notes a {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  color: var(--aqua-dark);
+}
+
 .boundaries {
   display: grid;
   grid-template-columns: 1.15fr 0.85fr;
