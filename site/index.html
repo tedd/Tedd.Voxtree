@@ -197,9 +197,11 @@
             <p class="card-kicker">Linear indexing</p>
             <h3><code>(x × side²) + (y × side) + z</code></h3>
             <p>
-              <code>z</code> changes fastest, followed by <code>y</code>, then
-              <code>x</code>. This order is the
-              <code>DenseVoxelLayout.Linear</code> input contract.
+              In <code>DenseVoxelLayout.Linear</code>, Z changes fastest, then Y,
+              then X. In a Y-up game, a separate terrain buffer
+              can use <code>(y × side²) + (x × side) + z</code> to keep each
+              horizontal XZ layer contiguous. Reorder it before passing it to
+              Voxtree as <code>Linear</code>.
             </p>
           </article>
           <article class="spec-card reveal">
@@ -419,7 +421,7 @@
         <div class="section-intro reveal">
           <div>
             <p class="eyebrow">Benchmarks · Tedd.Voxtree 2.0.39</p>
-            <h2 id="benchmark-title">Voxtree vs. flat arrays</h2>
+            <h2 id="benchmark-title">Voxtree vs. linear arrays</h2>
           </div>
           <p>
             Counting matches in a full 32³ cube took 1.39 µs with
@@ -495,8 +497,8 @@
         </div>
         <p class="benchmark-notes">
           Each query counts pseudorandom <code>uint</code> values matching <code>(value &amp; 15) == 7</code>.
-          The array loop scans the full cube sequentially or skips the last voxel
-          of each row. Voxtree calls <code>CountMatches</code> on the same data
+          The linear array loop scans the full cube sequentially or skips the last
+          voxel of each Z row. Voxtree calls <code>CountMatches</code> on the same data
           in dense storage. Each table pairs one API with a separate run of the
           array loop. Median managed allocation was 0 B per query.
         </p>
@@ -504,15 +506,16 @@
           <div>
             <h3>Fluid snapshots for seven 32³ chunks</h3>
             <p>
-              Flat arrays completed the batch faster. Voxtree allocated less
+              Linear arrays completed the batch faster. Voxtree allocated less
               memory. Both read nine byte channels per chunk into reusable
-              Morton-order buffers and update the liquid and gas values at one
-              surface cell. Both snapshots reuse the seven empty channels.
+              buffers and update the liquid and gas values at one surface
+              cell. Both snapshots reuse the seven empty channels.
             </p>
             <p>
-              The array version copies each changed channel into a new
-              <code>byte[]</code>. Voxtree encodes each with
-              <code>WithDenseChannel</code>. Timing excludes the fluid solver.
+              The array version uses Z-fastest linear order throughout and copies
+              each changed channel into a new <code>byte[]</code>. Voxtree reads
+              into Morton order and publishes with <code>WithDenseChannel</code>.
+              Timing excludes the fluid solver.
             </p>
           </div>
           <div class="benchmark-grid">
@@ -528,8 +531,8 @@
               <tbody>
                 <tr>
                   <th scope="row">Elapsed time</th>
-                  <td>0.103 ms</td>
-                  <td>0.921 ms</td>
+                  <td>0.117 ms</td>
+                  <td>1.219 ms</td>
                 </tr>
                 <tr>
                   <th scope="row">Managed allocation</th>

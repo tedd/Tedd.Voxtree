@@ -106,13 +106,14 @@ sealed class MaskedScan : ISynchronousScenario
 
 sealed class FluidSnapshots : ISynchronousScenario
 {
-    const int Slots = 7, Channels = 9, Count = 32 * 32 * 32;
-    const DenseVoxelLayout Layout = DenseVoxelLayout.Morton;
+    const int Slots = 7, Channels = 9, Side = 32, Count = Side * Side * Side;
     readonly byte[][] original = new byte[Slots][], expected = new byte[Slots][], work = new byte[Slots][];
     readonly byte[][][] arrays = new byte[Slots][][], published = new byte[Slots][][];
     readonly OctreeChunk<byte>[] chunks = new OctreeChunk<byte>[Slots], result = new OctreeChunk<byte>[Slots];
     readonly byte[] decoded = new byte[Channels * Count];
     bool useArray;
+
+    static int LinearIndex(int x, int y, int z) => (x * Side + y) * Side + z;
 
     public FluidSnapshots()
     {
@@ -120,26 +121,26 @@ sealed class FluidSnapshots : ISynchronousScenario
         {
             var data = original[s] = new byte[Channels * Count];
             work[s] = new byte[data.Length];
-            for (int x = 0; x < 32; x++)
-            for (int y = 0; y < 32; y++)
-            for (int z = 0; z < 32; z++)
+            for (int x = 0; x < Side; x++)
+            for (int y = 0; y < Side; y++)
+            for (int z = 0; z < Side; z++)
             {
-                int i = DenseVoxel.GetIndex(x, y, z, 5, Layout);
+                int i = LinearIndex(x, y, z);
                 int h = 10 + s + (x + z) / 8;
                 data[i] = (byte)(y < h ? 255 : y == h ? 1 + (x * 17 + z * 31) % 254 : 0);
                 data[Count + i] = (byte)(y > h ? 80 + y / 2 : 0);
             }
             arrays[s] = new byte[Channels][];
             for (int c = 0; c < Channels; c++) arrays[s][c] = data.AsSpan(c * Count, Count).ToArray();
-            chunks[s] = OctreeChunk<byte>.FromDense(5, Channels, data, Layout);
+            chunks[s] = OctreeChunk<byte>.FromDense(5, Channels, data, DenseVoxelLayout.Linear);
             expected[s] = (byte[])data.Clone();
-            int cell = DenseVoxel.GetIndex(0, 10 + s, 0, 5, Layout);
+            int cell = (10 + s) * Side;
             expected[s][cell] = 0;
             expected[s][Count + cell] = 1;
         }
     }
 
-    public ScenarioDescriptor Describe() => new("fluid-32", "1", "surface-seven-nine-two",
+    public ScenarioDescriptor Describe() => new("fluid-32", "2", "surface-seven-nine-two-linear-array",
         ResetLevel.LogicalState, ThreadAffinity.Any, false, "One seven-chunk snapshot batch.",
         ["array", "voxtree"]);
     public void Prepare(ScenarioContext context) => useArray = context.Variant == "array";
@@ -155,14 +156,9 @@ sealed class FluidSnapshots : ISynchronousScenario
             if (useArray)
             {
                 for (int c = 0; c < Channels; c++) arrays[s][c].CopyTo(data, c * Count);
-            }
-            else chunks[s].CopyBlockTo(0, 0, 0, 5, data, Layout);
-
-            int cell = DenseVoxel.GetIndex(0, 10 + s, 0, 5, Layout);
-            data[cell] = 0;
-            data[Count + cell] = 1;
-            if (useArray)
-            {
+                int cell = LinearIndex(0, 10 + s, 0);
+                data[cell] = 0;
+                data[Count + cell] = 1;
                 var snapshot = (byte[][])arrays[s].Clone();
                 snapshot[0] = data.AsSpan(0, Count).ToArray();
                 snapshot[1] = data.AsSpan(Count, Count).ToArray();
@@ -170,8 +166,13 @@ sealed class FluidSnapshots : ISynchronousScenario
             }
             else
             {
-                result[s] = chunks[s].WithDenseChannel(0, data.AsSpan(0, Count), Layout)
-                    .WithDenseChannel(1, data.AsSpan(Count, Count), Layout);
+                const DenseVoxelLayout layout = DenseVoxelLayout.Morton;
+                chunks[s].CopyBlockTo(0, 0, 0, 5, data, layout);
+                int cell = DenseVoxel.GetIndex(0, 10 + s, 0, 5, layout);
+                data[cell] = 0;
+                data[Count + cell] = 1;
+                result[s] = chunks[s].WithDenseChannel(0, data.AsSpan(0, Count), layout)
+                    .WithDenseChannel(1, data.AsSpan(Count, Count), layout);
             }
         }
         return operationCount;
@@ -181,9 +182,9 @@ sealed class FluidSnapshots : ISynchronousScenario
     {
         for (int s = 0; s < Slots; s++)
         {
-            if (!work[s].AsSpan().SequenceEqual(expected[s])) return new(false, "Capture mismatch.");
             if (useArray)
             {
+                if (!work[s].AsSpan().SequenceEqual(expected[s])) return new(false, "Capture mismatch.");
                 for (int c = 0; c < Channels; c++)
                 {
                     if (!arrays[s][c].AsSpan().SequenceEqual(original[s].AsSpan(c * Count, Count)) ||
@@ -193,9 +194,14 @@ sealed class FluidSnapshots : ISynchronousScenario
             }
             else
             {
-                chunks[s].CopyBlockTo(0, 0, 0, 5, decoded, Layout);
+                // Check the workspace and both immutable snapshots in the same coordinate order.
+                for (int c = 0; c < Channels; c++)
+                    DenseVoxel<byte>.Convert(work[s].AsSpan(c * Count, Count), decoded.AsSpan(c * Count, Count),
+                        5, DenseVoxelLayout.Morton, DenseVoxelLayout.Linear);
+                if (!decoded.AsSpan().SequenceEqual(expected[s])) return new(false, "Capture mismatch.");
+                chunks[s].CopyBlockTo(0, 0, 0, 5, decoded, DenseVoxelLayout.Linear);
                 if (!decoded.AsSpan().SequenceEqual(original[s])) return new(false, "Source changed.");
-                result[s].CopyBlockTo(0, 0, 0, 5, decoded, Layout);
+                result[s].CopyBlockTo(0, 0, 0, 5, decoded, DenseVoxelLayout.Linear);
                 if (!decoded.AsSpan().SequenceEqual(expected[s])) return new(false, "Snapshot mismatch.");
             }
         }
