@@ -5,6 +5,42 @@ namespace Tedd.Voxtree.Tests;
 public class GenericMortonConversionTests
 {
     [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void OwnedMortonByteChannelsMatchCanonicalEncodingsAndRetainSnapshots(int levels)
+    {
+        var count = 1 << (3 * levels);
+        var source = new byte[3 * count];
+        source.AsSpan(0, count).Fill(255);
+        new Random(42).NextBytes(source.AsSpan(count, count));
+        for (var i = 2 * count; i < source.Length; i += 64)
+        {
+            source[i + 1] = 127;
+            source[i + 4] = 128;
+            source[i + 7] = 255;
+        }
+        var original = OctreeChunk<byte>.FromDense(levels, 3, source, DenseVoxelLayout.Morton);
+        var changed = original.WithDenseChannel(2, source.AsSpan(count, count), DenseVoxelLayout.Morton);
+        var linear = new byte[count];
+        for (var channel = 0; channel < 3; channel++)
+        {
+            DenseVoxel<byte>.Convert(source.AsSpan(channel * count, count), linear, levels,
+                DenseVoxelLayout.Morton, DenseVoxelLayout.Linear);
+            var canonical = new Octree<byte>(levels, linear);
+            Assert.True(canonical.Data.Span.SequenceEqual(original.GetChannelData(channel).Span));
+        }
+        Assert.Equal(original.GetChannelData(0), changed.GetChannelData(0));
+        Assert.True(original.GetChannelData(1).Span.SequenceEqual(changed.GetChannelData(2).Span));
+        var actual = new byte[source.Length];
+        original.CopyBlockTo(0, 0, 0, levels, actual, DenseVoxelLayout.Morton);
+        Assert.Equal(source, actual);
+        Assert.Throws<ArgumentException>(() => original.WithDenseChannel(0, new byte[count - 1], DenseVoxelLayout.Morton));
+    }
+
+    [Theory]
     [InlineData(1)] [InlineData(2)] [InlineData(4)] [InlineData(8)] [InlineData(16)]
     public void AllStorageWidthsPreserveBitsAndCanonicalMortonRoundTrips(int width)
     {

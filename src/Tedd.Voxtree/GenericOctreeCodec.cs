@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -69,6 +70,10 @@ internal static partial class GenericOctreeCodec<TStorage>
 
     internal static byte[] BuildOwned(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout)
     {
+        // For 8³ through 32³ byte channels, the worst case fits a 64 KiB pool bucket.
+        if (Unsafe.SizeOf<TStorage>() == 1 && layout == DenseVoxelLayout.Morton && levels is >= 3 and <= 5)
+            return BuildMortonBytesOwned(source, levels);
+
         var plan = CreateBuildPlan(source, levels, layout);
 #if NET10_0_OR_GREATER
         var encoded = GC.AllocateUninitializedArray<byte>(plan.EncodedLength);
@@ -95,6 +100,26 @@ internal static partial class GenericOctreeCodec<TStorage>
         if (!TryBuild(source, levels, encoded, out var written, layout) || written != encoded.Length)
             throw new InvalidOperationException("The octree encoder produced an inconsistent tree result.");
         return encoded;
+    }
+
+    private static byte[] BuildMortonBytesOwned(ReadOnlySpan<TStorage> source, int levels)
+    {
+        ValidateSource(source, levels);
+        var prefix = UniformPrefixLength(source);
+        if (prefix == source.Length) return BuildUniformOwned(source[0], levels);
+
+        // Write the canonical representation once. Only the used prefix escapes the pool.
+        var buffer = ArrayPool<byte>.Shared.Rent(GetDenseSize(source.Length));
+        try
+        {
+            if (!TryBuildCore(source, levels, buffer, out var written, DenseVoxelLayout.Morton, prefix))
+                throw new InvalidOperationException("The octree encoder exceeded the dense size.");
+            return buffer.AsSpan(0, written).ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static BuildPlan CreateBuildPlan(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout)
@@ -141,6 +166,12 @@ internal static partial class GenericOctreeCodec<TStorage>
         if (MemoryMarshal.AsBytes(source).Overlaps(destination))
             throw new ArgumentException("Source and destination must not overlap.", nameof(destination));
 
+        return TryBuildCore(source, levels, destination, out bytesWritten, layout, -1);
+    }
+
+    private static bool TryBuildCore(ReadOnlySpan<TStorage> source, int levels, Span<byte> destination,
+        out int bytesWritten, DenseVoxelLayout layout, int mortonPrefix)
+    {
         bytesWritten = 0;
         if (destination.Length < HeaderSize + 1)
             return false;
@@ -155,7 +186,7 @@ internal static partial class GenericOctreeCodec<TStorage>
             return true;
         }
         var writer = new OctreeWriter(destination[..Math.Min(destination.Length, denseLength)], measureOnly: false);
-        var treeCompleted = BuildRoot(source, levels, layout, ref writer, out var root);
+        var treeCompleted = BuildRoot(source, levels, layout, ref writer, out var root, mortonPrefix);
 
         if (treeCompleted && root.IsUniform)
         {
@@ -545,8 +576,8 @@ internal static partial class GenericOctreeCodec<TStorage>
     }
 
     private static bool BuildRoot(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout,
-        ref OctreeWriter writer, out SubtreeResult result) => layout == DenseVoxelLayout.Morton
-        ? BuildMortonSubtree(source, levels, -1, ref writer, out result)
+        ref OctreeWriter writer, out SubtreeResult result, int mortonPrefix = -1) => layout == DenseVoxelLayout.Morton
+        ? BuildMortonSubtree(source, levels, mortonPrefix, ref writer, out result)
         : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2), ref writer, out result);
 
     private static bool BuildLinearSubtree(ReadOnlySpan<TStorage> source, int level, int baseIndex,
@@ -594,20 +625,25 @@ internal static partial class GenericOctreeCodec<TStorage>
         return WriteNode(children, ref writer, out result);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int UniformPrefixLength(ReadOnlySpan<TStorage> source)
+    {
+        var value = source[0];
+#if NET10_0_OR_GREATER
+        var length = source.IndexOfAnyExcept(value);
+        return length < 0 ? source.Length : length;
+#else
+        var length = 1;
+        while (length < source.Length && source[length].Equals(value)) length++;
+        return length;
+#endif
+    }
+
     private static bool BuildMortonSubtree(ReadOnlySpan<TStorage> source, int level, int uniformPrefix,
         ref OctreeWriter writer, out SubtreeResult result)
     {
         var value = source[0];
-        if (uniformPrefix < 0)
-        {
-#if NET10_0_OR_GREATER
-            uniformPrefix = source.IndexOfAnyExcept(value);
-            if (uniformPrefix < 0) uniformPrefix = source.Length;
-#else
-            uniformPrefix = 1;
-            while (uniformPrefix < source.Length && source[uniformPrefix].Equals(value)) uniformPrefix++;
-#endif
-        }
+        if (uniformPrefix < 0) uniformPrefix = UniformPrefixLength(source);
         if (uniformPrefix == source.Length)
         {
             result = SubtreeResult.Uniform(value);
