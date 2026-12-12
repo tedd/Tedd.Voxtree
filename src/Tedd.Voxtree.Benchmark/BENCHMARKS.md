@@ -7,6 +7,47 @@ in the original build/lookup suites; spatial suites have explicit point-query or
 packed-channel baselines. Array operations are lower-bound controls, not
 equivalent octree substitutes.
 
+## Dense layout code generation
+
+[LayoutCodegen.cs](LayoutCodegen.cs) checks the six linear orders and Morton
+against direct arithmetic or the Morton encoder. The probes use non-inlined
+callers so the JIT can inline the layout implementation inside each listing.
+The checked probes use a constant depth of 5. The unchecked probes take a
+variable side length.
+
+DotNetLab captured these Tier 1 bodies on Windows x64, .NET 11.0.1, Release,
+with tiered PGO enabled. Counts include return instructions and cold exception
+paths. They measure code size. Execution time depends on the workload.
+
+| Probe | Direct or constant | Typed | Observed layout dispatch |
+| --- | ---: | ---: | --- |
+| Unchecked linear, each permutation | 16 bytes | 16 bytes | None |
+| Unchecked Morton, BMI2 | 35 bytes | 35 bytes | None |
+| Checked linear, constant enum | 82–83 bytes | 82–83 bytes | None |
+| Checked Morton, constant enum | 103 bytes | 103 bytes | None |
+| Six-neighbor sum, YXZ horizontal slice | 261 bytes | 261 bytes | None |
+
+All seven unchecked pairs had identical instruction listings. The linear
+index needed two multiplies, two additions, one move and a return. Morton used
+three `pdep` instructions. All seven checked pairs matched with coordinate
+checks intact. Passing a variable enum to `GetIndex` produced a 283-byte
+method with a jump table.
+
+The inner XZ sweep sums the six neighbors of each interior cell on one layer
+of a 32³ byte buffer. The two methods contained 89 instructions each, with
+different register assignments and scheduling. Both kept array bounds checks.
+Neither called a layout method. This result covers indexing in the sweep.
+Conversion, traversal and cache behavior depend on the workload.
+
+To inspect a local build, set `DOTNET_JitDisasm` to `*Probe*`
+and run the following command from the repository root. Compare the Tier 1
+listings for `ProbeDirect*` and `ProbeTyped`, then `ProbeConst*` and
+`ProbeChecked`. The executable throws if any pair returns different values.
+
+```sh
+dotnet run -c Release -f net11.0 --project src/Tedd.Voxtree.Benchmark -- --layout-codegen
+```
+
 ## Hypotheses
 
 1. The caller-provided-span build path should report zero managed allocation

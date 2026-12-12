@@ -7,9 +7,21 @@ namespace Tedd.Voxtree;
 public enum DenseVoxelLayout
 {
     /// <summary>X/Y/Z-major: (x * side + y) * side + z.</summary>
-    Linear,
+    Linear = 0,
     /// <summary>Tedd.MortonEncoding.Encode(x, y, z): X occupies the least significant interleaved bits.</summary>
-    Morton
+    Morton = 1,
+    /// <summary>Alias for Linear, Z fastest.</summary>
+    LinearXYZ = Linear,
+    /// <summary>Linear XZY order, Y fastest.</summary>
+    LinearXZY = 2,
+    /// <summary>Linear YXZ order, Z fastest.</summary>
+    LinearYXZ = 3,
+    /// <summary>Linear YZX order, X fastest.</summary>
+    LinearYZX = 4,
+    /// <summary>Linear ZXY order, Y fastest.</summary>
+    LinearZXY = 5,
+    /// <summary>Linear ZYX order, X fastest.</summary>
+    LinearZYX = 6
 }
 
 /// <summary>A mutable, allocation-free view over channel-major dense cubic data.</summary>
@@ -55,31 +67,57 @@ public static class DenseVoxel
 {
     internal static void Validate(DenseVoxelLayout layout)
     {
-        if (layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton)
+        if ((uint)layout > (uint)DenseVoxelLayout.LinearZYX)
             throw new ArgumentOutOfRangeException(nameof(layout));
     }
     /// <summary>Calculates a checked dense-block index, using the Morton package when requested.</summary>
     public static int GetIndex(int x, int y, int z, int levels, DenseVoxelLayout layout)
     {
-        OctreeCodec.ValidateLevels(levels); Validate(layout);
+        OctreeCodec.ValidateLevels(levels);
         return CheckedIndex(x, y, z, 1 << levels, layout);
+    }
+
+    /// <summary>Calculates a checked dense-block index using a statically selected layout.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int GetIndex<TLayout>(int x, int y, int z, int levels) where TLayout : struct, IVoxelLayout
+    {
+        OctreeCodec.ValidateLevels(levels);
+        var side = 1 << levels;
+        ValidateCoordinates(x, y, z, side);
+        return default(TLayout).Index(x, y, z, side);
     }
 
     // Constructed views/editors have already validated depth and layout. The side
     // is a power of two, so OR combines all three coordinate bounds checks.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static int CheckedIndex(int x, int y, int z, int side, DenseVoxelLayout layout)
+    private static void ValidateCoordinates(int x, int y, int z, int side)
     {
         if ((uint)(x | y | z) >= (uint)side)
             throw new ArgumentOutOfRangeException(nameof(x));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int CheckedIndex(int x, int y, int z, int side, DenseVoxelLayout layout)
+    {
+        ValidateCoordinates(x, y, z, side);
         return Index(x, y, z, side, layout);
     }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int Index(int x, int y, int z, int side, DenseVoxelLayout layout) =>
-        layout == DenseVoxelLayout.Linear ? (x * side + y) * side + z :
-        (int)global::Tedd.MortonEncoding.Encode((uint)x, (uint)y, (uint)z);
+        layout switch
+        {
+            DenseVoxelLayout.LinearXYZ => default(LinearXYZ).Index(x, y, z, side),
+            DenseVoxelLayout.LinearXZY => default(LinearXZY).Index(x, y, z, side),
+            DenseVoxelLayout.LinearYXZ => default(LinearYXZ).Index(x, y, z, side),
+            DenseVoxelLayout.LinearYZX => default(LinearYZX).Index(x, y, z, side),
+            DenseVoxelLayout.LinearZXY => default(LinearZXY).Index(x, y, z, side),
+            DenseVoxelLayout.LinearZYX => default(LinearZYX).Index(x, y, z, side),
+            DenseVoxelLayout.Morton => default(MortonLayout).Index(x, y, z, side),
+            _ => throw new ArgumentOutOfRangeException(nameof(layout))
+        };
 
-    /// <summary>Converts one channel between linear and Morton order into caller storage.</summary>
+    /// <summary>Converts one channel between dense layouts into caller storage.</summary>
     /// <remarks>Different layouts cannot overlap. Equal layouts permit overlap, like Span.CopyTo.</remarks>
     public static void Convert(ReadOnlySpan<uint> source, Span<uint> destination, int levels,
         DenseVoxelLayout sourceLayout, DenseVoxelLayout destinationLayout)
@@ -90,12 +128,12 @@ public static class DenseVoxel
         destination = destination[..count];
         if (sourceLayout == destinationLayout) { source.CopyTo(destination); return; }
         if (source.Overlaps(destination)) throw new ArgumentException("Layout conversion buffers must not overlap.");
-        ConvertLayout(source, destination, levels, sourceLayout);
+        ConvertLayout(source, destination, levels, sourceLayout, destinationLayout);
     }
 
     // Both spans are validated, disjoint, and have different layouts.
     internal static void ConvertLayout<T>(ReadOnlySpan<T> source, Span<T> destination, int levels,
-        DenseVoxelLayout sourceLayout) where T : unmanaged
+        DenseVoxelLayout sourceLayout, DenseVoxelLayout destinationLayout) where T : unmanaged
     {
         if (levels == 0)
         {
@@ -104,12 +142,75 @@ public static class DenseVoxel
         }
 
         var side = 1 << levels;
+        if (sourceLayout != DenseVoxelLayout.Morton && destinationLayout != DenseVoxelLayout.Morton)
+        {
+            // Walk the output in physical order. Permute the input strides once per block.
+            var input = new LinearStrides(sourceLayout, side);
+            var (planeStep, rowStep, step) = destinationLayout switch
+            {
+                DenseVoxelLayout.LinearXYZ => (input.X, input.Y, input.Z),
+                DenseVoxelLayout.LinearXZY => (input.X, input.Z, input.Y),
+                DenseVoxelLayout.LinearYXZ => (input.Y, input.X, input.Z),
+                DenseVoxelLayout.LinearYZX => (input.Y, input.Z, input.X),
+                DenseVoxelLayout.LinearZXY => (input.Z, input.X, input.Y),
+                DenseVoxelLayout.LinearZYX => (input.Z, input.Y, input.X),
+                _ => throw new ArgumentOutOfRangeException(nameof(destinationLayout))
+            };
+            var output = 0;
+            for (var p = 0; p < side; p++)
+            for (var row = 0; row < side; row++)
+            {
+                var start = p * planeStep + row * rowStep;
+                if (step == 1)
+                    source.Slice(start, side).CopyTo(destination.Slice(output, side));
+                else
+                    for (var i = 0; i < side; i++)
+                        destination[output + i] = source[start + i * step];
+                output += side;
+            }
+            return;
+        }
+
         var plane = side * side;
         // The eight voxels of an aligned 2x2x2 cube are consecutive in Morton order.
         // Interleave only its origin. Its low three bits select X, Y and Z respectively.
         Span<int> axis = stackalloc int[side / 2];
         for (var i = 0; i < axis.Length; i++)
             axis[i] = (int)global::Tedd.MortonEncoding.Encode((uint)(2 * i), 0u, 0u);
+
+        var toMorton = destinationLayout == DenseVoxelLayout.Morton;
+        var linear = toMorton ? sourceLayout : destinationLayout;
+        if (linear != DenseVoxelLayout.Linear)
+        {
+            var strides = new LinearStrides(linear, side);
+            for (var x = 0; x < side; x++)
+            for (var y = 0; y < side; y++)
+            {
+                var start = strides.Index(x, y, 0);
+                var xy = axis[x >> 1] | (x & 1) | (axis[y >> 1] << 1) | ((y & 1) << 1);
+                if (toMorton)
+                {
+                    for (var z = 0; z < side; z += 2)
+                    {
+                        var m = xy | (axis[z >> 1] << 2);
+                        var i = start + z * strides.Z;
+                        destination[m] = source[i];
+                        destination[m + 4] = source[i + strides.Z];
+                    }
+                }
+                else
+                {
+                    for (var z = 0; z < side; z += 2)
+                    {
+                        var m = xy | (axis[z >> 1] << 2);
+                        var i = start + z * strides.Z;
+                        destination[i] = source[m];
+                        destination[i + strides.Z] = source[m + 4];
+                    }
+                }
+            }
+            return;
+        }
 
         for (var x = 0; x < side; x += 2)
         for (var y = 0; y < side; y += 2)

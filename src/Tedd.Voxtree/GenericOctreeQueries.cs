@@ -32,6 +32,8 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
 
     internal static void Run(OctreeSpan<T> tree, ref State state)
     {
+        if (state.OutputLayout is not (DenseVoxelLayout.Linear or DenseVoxelLayout.Morton))
+            state.Strides = new LinearStrides(state.OutputLayout, state.CopyBounds.MaxX - state.CopyBounds.MinX);
         switch (Unsafe.SizeOf<T>())
         {
             case 1: RunCore<byte>(tree, ref state); return;
@@ -285,7 +287,7 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
     {
         var box = state.Box;
         var valueSize = Unsafe.SizeOf<TStorage>();
-        if (state.Kind == QueryKind.Copy && state.OutputLayout == DenseVoxelLayout.Morton && state.RingSide == 0 &&
+        if (state.Kind == QueryKind.Copy && state.OutputLayout != DenseVoxelLayout.Linear && state.RingSide == 0 &&
             box.MinX == 0 && box.MinY == 0 && box.MinZ == 0 &&
             box.MaxX == side && box.MaxY == side && box.MaxZ == side &&
             state.CopyBounds.MinX == 0 && state.CopyBounds.MinY == 0 && state.CopyBounds.MinZ == 0 &&
@@ -443,6 +445,7 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         internal Span<T> Values;
         internal int RingSide;
         internal DenseVoxelLayout OutputLayout;
+        internal LinearStrides Strides;
         internal int Count;
         internal bool Done;
         internal bool Truncated;
@@ -527,7 +530,9 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         {
             if (OutputLayout == DenseVoxelLayout.Morton)
                 return DenseVoxel.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ,
-                    CopyBounds.MaxX - CopyBounds.MinX, OutputLayout);
+                    CopyBounds.MaxX - CopyBounds.MinX, DenseVoxelLayout.Morton);
+            if (OutputLayout != DenseVoxelLayout.Linear)
+                return Strides.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ);
             if (RingSide != 0)
             {
                 var mask = RingSide - 1;
@@ -544,6 +549,12 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
                 for (var i = 0; i < count; i++) Values[RowOffset(x, y, z + i)] = value;
                 return;
             }
+            if (Strides.Z > 1)
+            {
+                var offset = RowOffset(x, y, z);
+                for (var i = 0; i < count; i++, offset += Strides.Z) Values[offset] = value;
+                return;
+            }
             var first = RingSide == 0 ? count : Math.Min(count, RingSide - (z & (RingSide - 1)));
             Values.Slice(RowOffset(x, y, z), first).Fill(value);
             if (first != count) Values.Slice(RowOffset(x, y, z + first), count - first).Fill(value);
@@ -554,6 +565,12 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
             if (OutputLayout == DenseVoxelLayout.Morton)
             {
                 for (var i = 0; i < row.Length; i++) Values[RowOffset(x, y, z + i)] = row[i];
+                return;
+            }
+            if (Strides.Z > 1)
+            {
+                var offset = RowOffset(x, y, z);
+                for (var i = 0; i < row.Length; i++, offset += Strides.Z) Values[offset] = row[i];
                 return;
             }
             var first = RingSide == 0 ? row.Length : Math.Min(row.Length, RingSide - (z & (RingSide - 1)));

@@ -544,10 +544,9 @@ internal static class OctreeCodec
             body,
             rootOffset,
             levels,
-            sideLength: 1 << levels,
-            x: 0,
-            y: 0,
-            z: 0,
+            1 << levels,
+            0,
+            new LinearStrides(layout, 1 << levels),
             destination);
     }
 
@@ -575,12 +574,12 @@ internal static class OctreeCodec
 
     private static void WriteDense(ReadOnlySpan<uint> source, Span<byte> destination, int levels, DenseVoxelLayout layout)
     {
-        if (layout == DenseVoxelLayout.Morton)
+        if (layout != DenseVoxelLayout.Linear)
         {
             if (BitConverter.IsLittleEndian)
             {
                 DenseVoxel.Convert(source, MemoryMarshal.Cast<byte, uint>(destination), levels,
-                    DenseVoxelLayout.Morton, DenseVoxelLayout.Linear);
+                    layout, DenseVoxelLayout.Linear);
                 return;
             }
             var side = 1 << levels;
@@ -610,7 +609,7 @@ internal static class OctreeCodec
             return;
         }
 
-        if (layout == DenseVoxelLayout.Morton)
+        if (layout != DenseVoxelLayout.Linear)
         {
             var side = 1 << levels;
             var index = 0;
@@ -628,7 +627,8 @@ internal static class OctreeCodec
     private static bool BuildRoot(ReadOnlySpan<uint> source, int levels, DenseVoxelLayout layout,
         ref OctreeWriter writer, out SubtreeResult result) => layout == DenseVoxelLayout.Morton
         ? BuildMortonSubtree(source, levels, -1, ref writer, out result)
-        : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2), ref writer, out result);
+        : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2),
+            new LinearStrides(layout, 1 << levels), ref writer, out result);
 
     private static bool BuildLinearSubtree(
         ReadOnlySpan<uint> source,
@@ -636,6 +636,7 @@ internal static class OctreeCodec
         int baseIndex,
         int rowStride,
         int planeStride,
+        in LinearStrides strides,
         ref OctreeWriter writer,
         out SubtreeResult result)
     {
@@ -663,10 +664,7 @@ internal static class OctreeCodec
 
         for (var child = 0; child < 8; child++)
         {
-            var childBase = baseIndex +
-                            (((child >> 2) & 1) * half * planeStride) +
-                            (((child >> 1) & 1) * half * rowStride) +
-                            ((child & 1) * half);
+            var childBase = baseIndex + strides.ChildOffset(child, half);
 
             if (!BuildLinearSubtree(
                     source,
@@ -674,6 +672,7 @@ internal static class OctreeCodec
                     childBase,
                     rowStride,
                     planeStride,
+                    strides,
                     ref writer,
                     out children[child]))
             {
@@ -867,9 +866,8 @@ internal static class OctreeCodec
         int nodeOffset,
         int level,
         int sideLength,
-        int x,
-        int y,
-        int z,
+        int baseIndex,
+        in LinearStrides strides,
         Span<uint> destination)
     {
         var cursor = nodeOffset;
@@ -887,13 +885,11 @@ internal static class OctreeCodec
         var half = 1 << (level - 1);
         for (var child = 0; child < 8; child++)
         {
-            var childX = x + (((child >> 2) & 1) * half);
-            var childY = y + (((child >> 1) & 1) * half);
-            var childZ = z + ((child & 1) * half);
+            var childBase = baseIndex + strides.ChildOffset(child, half);
 
             if ((uniformMask & (1 << child)) != 0)
             {
-                FillRegion(destination, sideLength, childX, childY, childZ, half, tokens[child]);
+                FillRegion(destination, sideLength, childBase, half, tokens[child]);
                 continue;
             }
 
@@ -903,9 +899,8 @@ internal static class OctreeCodec
                     nodeOffset - (int)tokens[child],
                     level - 1,
                     sideLength,
-                    childX,
-                    childY,
-                    childZ,
+                    childBase,
+                    strides,
                     destination))
             {
                 return false;
@@ -948,19 +943,18 @@ internal static class OctreeCodec
     private static void FillRegion(
         Span<uint> destination,
         int sideLength,
-        int x,
-        int y,
-        int z,
+        int baseIndex,
         int size,
         uint value)
     {
+        // A cube spans the same physical rows under every axis permutation.
         var planeStride = sideLength * sideLength;
         for (var offsetX = 0; offsetX < size; offsetX++)
         {
-            var plane = (x + offsetX) * planeStride;
+            var plane = baseIndex + offsetX * planeStride;
             for (var offsetY = 0; offsetY < size; offsetY++)
             {
-                var start = plane + ((y + offsetY) * sideLength) + z;
+                var start = plane + offsetY * sideLength;
                 destination.Slice(start, size).Fill(value);
             }
         }

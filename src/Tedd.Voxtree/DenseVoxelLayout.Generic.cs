@@ -50,7 +50,7 @@ public ref struct DenseVoxelBlockSpan<T> where T : unmanaged
 
 internal static class DenseVoxelGenericExtensions
 {
-    /// <summary>Converts one generic channel between linear and Morton order into caller storage.</summary>
+    /// <summary>Converts one generic channel between dense layouts into caller storage.</summary>
     public static void Convert<T>(ReadOnlySpan<T> source, Span<T> destination, int levels,
         DenseVoxelLayout sourceLayout, DenseVoxelLayout destinationLayout) where T : unmanaged
     {
@@ -69,6 +69,6 @@ internal static class DenseVoxelGenericExtensions
         }
         if (source.Overlaps(destination))
             throw new ArgumentException("Layout conversion buffers must not overlap.");
-        DenseVoxel.ConvertLayout(source, destination, levels, sourceLayout);
+        DenseVoxel.ConvertLayout(source, destination, levels, sourceLayout, destinationLayout);
     }
 }

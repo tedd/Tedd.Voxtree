@@ -2,6 +2,15 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## Unreleased
+
+### Added
+
+- All six linear axis orders for dense voxel buffers, conversions, builds and
+  block copies. `LinearXYZ` aliases the existing `Linear` default.
+- Typed indexing through `DenseVoxel.GetIndex<TLayout>` and `IVoxelLayout`.
+  Existing Morton values and serialized trees remain compatible.
+
 ## 2026-12-12
 
 ### Performance

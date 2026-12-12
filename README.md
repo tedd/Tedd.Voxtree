@@ -179,13 +179,13 @@ library performs only power-of-two addressing, storage, and residency. LOD
 generation, invalidation, selection, and semantic consistency remain the
 application's responsibility.
 
-The dense source must contain exactly `count` values in this order:
+A dense channel must contain exactly `count` values. The default layout uses
 
 ```text
 index = (x * side * side) + (y * side) + z
 ```
 
-`z` is therefore the fastest-changing coordinate, followed by `y`, then `x`. This ordering is part of the public input contract; do not pass a `z/y/x`-major buffer without reordering it.
+`z` changes fastest, followed by `y`, then `x`. Pass the matching `DenseVoxelLayout` when your buffer uses a different order.
 
 The generic APIs (`Octree<T>`, `OctreeSpan<T>`, chunks, neighborhoods, and worlds)
 accept any unmanaged 1-, 2-, 4-, 8-, or 16-byte value type, including every
@@ -194,8 +194,24 @@ accept any unmanaged 1-, 2-, 4-, 8-, or 16-byte value type, including every
 
 ## Dense linear and Morton layouts
 
-Dense operations accept the linear order above or Morton order. Conversion and
-index calculation write only to caller-provided storage:
+Axis names run from the slowest to the fastest coordinate. For a Y-up world,
+choose `LinearYXZ` for contiguous Z rows or `LinearYZX` for contiguous X rows.
+Both store a complete horizontal layer together. For vertical column scans,
+`LinearXZY` and `LinearZXY` keep Y contiguous.
+
+| DenseVoxelLayout | Index for side length s |
+| --- | --- |
+| `Linear` or `LinearXYZ` | `(x * s + y) * s + z` |
+| `LinearXZY` | `(x * s + z) * s + y` |
+| `LinearYXZ` | `(y * s + x) * s + z` |
+| `LinearYZX` | `(y * s + z) * s + x` |
+| `LinearZXY` | `(z * s + x) * s + y` |
+| `LinearZYX` | `(z * s + y) * s + x` |
+| `Morton` | Interleaved bits with X in the lowest bit |
+
+`Build`, `CopyTo` and `CopyBlockTo` accept all seven orders. Buffer order leaves
+the serialized tree and the meaning of `Get(x, y, z)` unchanged. Use
+`DenseVoxel.Convert` to reorder one channel in caller-provided storage.
 
 ```csharp
 const int levels = 5;
@@ -216,8 +232,18 @@ tree.CopyTo(morton, DenseVoxelLayout.Morton);
 ```
 
 `DenseVoxelBlockSpan` overlays channel-major caller storage and indexes it by
-channel and coordinates. `CopyBlockTo` decodes a cubic block in either layout;
-`CopyRegionTo` decodes an arbitrary `VoxelBox` in packed linear order.
+channel and coordinates. `CopyRegionTo` uses packed XYZ order for an arbitrary
+`VoxelBox`.
+
+For a known layout, `DenseVoxel.GetIndex<LinearYXZ>(x, y, z, levels)` checks the
+depth and coordinates. In a loop with validated bounds, use the unchecked
+`default(TLayout).Index(x, y, z, side)` with `where TLayout : struct, IVoxelLayout`.
+The unchecked method takes the **side length**. Select the layout once before
+entering the loop.
+
+[Windows x64 disassembly](src/Tedd.Voxtree.Benchmark/BENCHMARKS.md#dense-layout-code-generation)
+on .NET 11.0.1 showed the same instructions for each typed index and its direct
+formula. A runtime enum passed per voxel retained a jump table.
 
 ## Generic voxel values
 
@@ -404,7 +430,7 @@ Octree tree = Octree.FromEncoded(packet);
 
 `FromEncoded` validates the encoding and copies it. `AsSpan()` obtains a zero-copy, stack-bound view over an owned `Octree`. The `Data` property exposes encoded data as read-only memory (`ReadOnlyMemory<byte>` on `Octree`, `ReadOnlySpan<byte>` on `OctreeSpan`).
 
-`CopyTo(Span<uint>)` and `TryCopyTo(Span<uint>)` decode the complete tree back to the same dense X/Y/Z-major layout accepted by the builders:
+`CopyTo(Span<uint>)` and `TryCopyTo(Span<uint>)` decode the complete tree in the default XYZ order.
 
 ```csharp
 var dense = new uint[tree.Count];

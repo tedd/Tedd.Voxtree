@@ -436,7 +436,8 @@ internal static partial class GenericOctreeCodec<TStorage>
         var body = data[..^1];
         if (layout == DenseVoxelLayout.Morton)
             return TryDecodeMortonNode(body, body.Length - data[^1], levels, destination);
-        return TryDecodeNode(body, body.Length - data[^1], levels, 1 << levels, 0, 0, 0, destination);
+        return TryDecodeNode(body, body.Length - data[^1], levels, 1 << levels, 0,
+            new LinearStrides(layout, 1 << levels), destination);
     }
 
     internal static bool TryReadValue(ReadOnlySpan<byte> data, ref int offset, out TStorage value)
@@ -497,11 +498,11 @@ internal static partial class GenericOctreeCodec<TStorage>
     private static void WriteDense(ReadOnlySpan<TStorage> source, Span<byte> destination,
         int levels, DenseVoxelLayout layout)
     {
-        if (layout == DenseVoxelLayout.Morton)
+        if (layout != DenseVoxelLayout.Linear)
         {
             if (BitConverter.IsLittleEndian)
             {
-                DenseVoxel.ConvertLayout(source, MemoryMarshal.Cast<byte, TStorage>(destination), levels, layout);
+                DenseVoxel.ConvertLayout(source, MemoryMarshal.Cast<byte, TStorage>(destination), levels, layout, DenseVoxelLayout.Linear);
                 return;
             }
             var side = 1 << levels;
@@ -528,10 +529,10 @@ internal static partial class GenericOctreeCodec<TStorage>
         {
             var values = MemoryMarshal.Cast<byte, TStorage>(source);
             if (layout == DenseVoxelLayout.Linear) values.CopyTo(destination);
-            else DenseVoxel.ConvertLayout(values, destination, levels, DenseVoxelLayout.Linear);
+            else DenseVoxel.ConvertLayout(values, destination, levels, DenseVoxelLayout.Linear, layout);
             return;
         }
-        if (layout == DenseVoxelLayout.Morton)
+        if (layout != DenseVoxelLayout.Linear)
         {
             var side = 1 << levels;
             var index = 0;
@@ -578,10 +579,12 @@ internal static partial class GenericOctreeCodec<TStorage>
     private static bool BuildRoot(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout,
         ref OctreeWriter writer, out SubtreeResult result, int mortonPrefix = -1) => layout == DenseVoxelLayout.Morton
         ? BuildMortonSubtree(source, levels, mortonPrefix, ref writer, out result)
-        : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2), ref writer, out result);
+        : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2),
+            new LinearStrides(layout, 1 << levels), ref writer, out result);
 
     private static bool BuildLinearSubtree(ReadOnlySpan<TStorage> source, int level, int baseIndex,
-        int rowStride, int planeStride, ref OctreeWriter writer, out SubtreeResult result)
+        int rowStride, int planeStride,
+        in LinearStrides strides, ref OctreeWriter writer, out SubtreeResult result)
     {
         if (level == 0)
         {
@@ -603,10 +606,9 @@ internal static partial class GenericOctreeCodec<TStorage>
 
         for (var child = 0; child < 8; child++)
         {
-            var childBase = baseIndex + (((child >> 2) & 1) * half * planeStride) +
-                  (((child >> 1) & 1) * half * rowStride) + ((child & 1) * half);
+            var childBase = baseIndex + strides.ChildOffset(child, half);
             if (!BuildLinearSubtree(source, level - 1, childBase, rowStride, planeStride,
-                    ref writer, out children[child]))
+                    strides, ref writer, out children[child]))
             {
                 result = default;
                 return false;
@@ -780,7 +782,7 @@ internal static partial class GenericOctreeCodec<TStorage>
     }
 
     private static bool TryDecodeNode(ReadOnlySpan<byte> body, int nodeOffset, int level,
-        int sideLength, int x, int y, int z, Span<TStorage> destination)
+        int sideLength, int baseIndex, in LinearStrides strides, Span<TStorage> destination)
     {
         var cursor = nodeOffset;
         if ((uint)cursor >= (uint)body.Length) return false;
@@ -799,16 +801,14 @@ internal static partial class GenericOctreeCodec<TStorage>
         var half = 1 << (level - 1);
         for (var child = 0; child < 8; child++)
         {
-            var childX = x + (((child >> 2) & 1) * half);
-            var childY = y + (((child >> 1) & 1) * half);
-            var childZ = z + ((child & 1) * half);
+            var childBase = baseIndex + strides.ChildOffset(child, half);
             if ((uniformMask & (1 << child)) != 0)
             {
-                FillRegion(destination, sideLength, childX, childY, childZ, half, values[child]);
+                FillRegion(destination, sideLength, childBase, half, values[child]);
                 continue;
             }
             if (level == 1 || !TryDecodeNode(body, nodeOffset - (int)distances[child], level - 1,
-                    sideLength, childX, childY, childZ, destination)) return false;
+                    sideLength, childBase, strides, destination)) return false;
         }
         return true;
     }
@@ -847,14 +847,15 @@ internal static partial class GenericOctreeCodec<TStorage>
     }
 
     private static void FillRegion(Span<TStorage> destination, int sideLength,
-        int x, int y, int z, int size, TStorage value)
+        int baseIndex, int size, TStorage value)
     {
+        // A cube spans the same physical rows under every axis permutation.
         var planeStride = sideLength * sideLength;
         for (var offsetX = 0; offsetX < size; offsetX++)
         {
-            var plane = (x + offsetX) * planeStride;
+            var plane = baseIndex + offsetX * planeStride;
             for (var offsetY = 0; offsetY < size; offsetY++)
-                destination.Slice(plane + ((y + offsetY) * sideLength) + z, size).Fill(value);
+                destination.Slice(plane + offsetY * sideLength, size).Fill(value);
         }
     }
 
