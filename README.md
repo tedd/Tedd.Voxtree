@@ -15,12 +15,14 @@ can be extracted, edited, rebuilt, saved, and reloaded. See the
 [bulk editing and streaming guide](docs/BULK_STREAMING.md) for implementation
 notes and extended examples.
 
-For successful, valid-input operations, the caller-buffer build path and `OctreeSpan` lookup path perform no managed heap allocations. The owned build path allocates one final `byte[]` for the encoded tree. Error paths may allocate exception objects. Performance beyond these steady-state allocation contracts remains a hypothesis until measured on the target runtime and hardware.
+Caller-buffer builds and `OctreeSpan` lookups allocate no managed memory on valid
+inputs. Owned builds retain one final `byte[]` per tree. Nonuniform Morton-ordered
+channels with one-byte values and sides of 8, 16 or 32 also rent a temporary
+buffer. A pool miss can allocate up to 64 KiB of scratch space.
 
 ## Installation
 
-The package includes `net11.0`, `net10.0`, and `netstandard2.1` assets. .NET 11
-is currently preview; the repository pins SDK `11.0.100-preview.7.26381.103`.
+The package includes `net11.0`, `net10.0`, and `netstandard2.1` assets.
 The .NET 10/11 builds use runtime-vectorized uniform-region detection, equality and masked
 searches/counting, and uninitialized result-array allocation when every byte is
 subsequently written. The .NET Standard build uses portable scalar fallbacks.
@@ -882,6 +884,26 @@ suitable when contiguous scans or edits justify expanding every voxel.
 For dirty-block coalescing and publication scheduling, see
 [threading and deferred updates](docs/BULK_STREAMING.md#threading-and-deferred-updates).
 
+## Fluid snapshot performance
+
+Reading and publishing a seven-chunk batch took **30.7% less time** on a
+Ryzen 9 5950X running .NET 11.0.1 on Windows x64. Each 32³ chunk contains
+nine byte channels. The benchmark reads all nine into a reusable Morton buffer,
+changes one cell in two channels and publishes both with `WithDenseChannel`.
+The other seven encodings remain shared. The timing covers snapshot I/O and
+the two edits per chunk. It excludes the fluid solver.
+
+| Per seven-chunk batch | [052dc2a](https://github.com/tedd/Tedd.Voxtree/commit/052dc2a) | [d88ad7c](https://github.com/tedd/Tedd.Voxtree/commit/d88ad7c) |
+| --- | ---: | ---: |
+| Geometric mean elapsed time | 1.361 ms | 0.943 ms |
+| Managed allocation after warmup | 66.5 KiB | 66.5 KiB |
+
+DotNetLab ran 12 randomized pairs of fresh Release processes. Each process
+ran four warmup batches and timed 60 operations. The paired 98.75% confidence
+interval for the time reduction was 26.7–34.5%. The
+[BenchmarkDotNet workload](src/Tedd.Voxtree.Benchmark/Tests/FluidChannelBatch.cs)
+uses the same sloped liquid surface, gas layers and seven empty channels.
+
 ## Performance hypotheses
 
 The benchmark suite is intended to test these hypotheses rather than presuppose them:
@@ -892,7 +914,7 @@ The benchmark suite is intended to test these hypotheses rather than presuppose 
 4. Homogeneous and spatially clustered inputs compress substantially below dense `UInt32[]` storage.
 5. Highly heterogeneous inputs select the dense fallback, trading two header bytes for direct indexing rather than tree traversal.
 
-Results vary with data distribution, level count, JIT, runtime, CPU, and access pattern. Treat a claim as measured only when accompanied by BenchmarkDotNet output for the relevant source revision and environment. Historical reports directly under `src/Tedd.Voxtree.Benchmark/Results` predate v2; `2026-09-05` records the spatial/channel milestone and `2026-09-05-bulk` records the subsequent dense-block/world extension.
+Results vary with data distribution, level count, JIT, runtime, CPU, and access pattern. Compare results for the same workload, source revisions and environment. Historical reports directly under `src/Tedd.Voxtree.Benchmark/Results` predate v2. The `2026-09-05` reports cover spatial and channel queries, and `2026-09-05-bulk` covers dense blocks and worlds.
 
 The recorded .NET 8 reference screening run confirmed 0 B caller-span builds and
 lookups. Random level-5 lookup measured approximately 7.5 times faster than v1,

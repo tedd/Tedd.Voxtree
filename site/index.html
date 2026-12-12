@@ -418,8 +418,27 @@
       <section class="benchmarks section-shell" id="benchmarks" aria-labelledby="benchmark-title">
         <div class="section-intro reveal">
           <div>
+            <p class="eyebrow">Fluid snapshots · .NET 11</p>
+            <h2 id="benchmark-title">Seven chunks in 0.943 ms.</h2>
+          </div>
+          <p>
+            Snapshot time fell from 1.361 to 0.943 ms per batch, a 30.7% reduction.
+            For each 32³ chunk, the benchmark reads nine byte channels in Morton
+            order and republishes two after a one-cell edit. Seven stay shared.
+            Timing excludes the fluid solver.
+          </p>
+        </div>
+        <p class="benchmark-notes">
+          <a href="https://github.com/tedd/Tedd.Voxtree/blob/d88ad7cb6ea4c53b0110ca03df70841f6ff0ff09/src/Tedd.Voxtree.Benchmark/Tests/FluidChannelBatch.cs">Snapshot workload</a>
+          on a Ryzen 9 5950X, Windows x64 and .NET 11.0.1.
+          DotNetLab geometric means across 12 randomized pairs of fresh processes,
+          60 batches per process after warmup. Both builds allocated 66.5 KiB per batch.
+          <a href="https://github.com/tedd/Tedd.Voxtree/compare/052dc2a4c0a914987d0be5e152dac7573dfabb20...d88ad7cb6ea4c53b0110ca03df70841f6ff0ff09">Compare builds</a>.
+        </p>
+        <div class="section-intro reveal">
+          <div>
             <p class="eyebrow">Dense voxel benchmarks</p>
-            <h2 id="benchmark-title">Scan 32,768 voxels in 1.42 µs.</h2>
+            <h2>Scan 32,768 voxels in 1.42 µs.</h2>
           </div>
           <p>
             A masked <code>Octree.CountMatches</code> query took 48% less time

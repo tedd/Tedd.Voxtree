@@ -6,6 +6,9 @@ All notable changes to Tedd.Voxtree are documented here.
 
 ### Performance
 
+- Owned Morton builds for 8³, 16³ and 32³ one-byte channels encode nonuniform
+  data in one traversal using pooled scratch space. The serialized format
+  and caller-buffer API are unchanged.
 - Masked `CountMatches` queries over dense 32-bit voxels now accumulate
   matches in pairs of 256-bit vectors on .NET 10 and later. The optimization
   applies to contiguous spans of at least 128 values on supported hardware.

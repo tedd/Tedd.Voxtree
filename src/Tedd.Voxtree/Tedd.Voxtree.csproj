@@ -18,7 +18,7 @@
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard</PackageTags>
-    <PackageReleaseNotes>Speeds up masked CountMatches queries over contiguous dense 32-bit voxel data on .NET 10 and later with hardware-accelerated 256-bit vectors.</PackageReleaseNotes>
+    <PackageReleaseNotes>Speeds up owned Morton builds for 8³, 16³ and 32³ one-byte channels, including FromDense and WithDenseChannel. Snapshot publication uses bounded pooled scratch space and preserves the encoded format.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>
