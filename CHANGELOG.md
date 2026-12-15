@@ -2,6 +2,14 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.0.1
+
+### Performance
+
+- Faster validation and expansion of `uint` octree leaves with values from
+  0 through 127. `Octree.CopyTo` writes these leaves directly in all six linear
+  layouts. The serialized format is unchanged.
+
 ## 3.0.0
 
 ### Added
