@@ -795,6 +795,12 @@ internal static class OctreeCodec
     }
 #endif
 
+    // A clear continuation bit in every byte proves there are eight complete, canonical varints.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasSingleByteTokens(ReadOnlySpan<byte> source, out ulong packed) =>
+        BinaryPrimitives.TryReadUInt64LittleEndian(source, out packed) &&
+        (packed & 0x8080808080808080UL) == 0;
+
     private static bool TryValidateNode(
         ReadOnlySpan<byte> body,
         int nodeOffset,
@@ -810,6 +816,14 @@ internal static class OctreeCodec
 
         var cursor = nodeOffset;
         var uniformMask = body[cursor++];
+        if (uniformMask == byte.MaxValue && HasSingleByteTokens(body[cursor..], out var packed))
+        {
+            subtreeStart = nodeOffset;
+            nodeEnd = cursor + 8;
+            // Eight identical values must be encoded as one uniform region.
+            return packed != (packed & 0xff) * 0x0101010101010101UL;
+        }
+
         Span<uint> tokens = stackalloc uint[8];
 
         for (var child = 0; child < 8; child++)
@@ -875,6 +889,23 @@ internal static class OctreeCodec
             return false;
 
         var uniformMask = body[cursor++];
+        if (level == 1 && uniformMask == byte.MaxValue && HasSingleByteTokens(body[cursor..], out _))
+        {
+            var values = body.Slice(cursor, 8);
+            var x = strides.X;
+            var y = strides.Y;
+            var z = strides.Z;
+            destination[baseIndex] = values[0];
+            destination[baseIndex + z] = values[1];
+            destination[baseIndex + y] = values[2];
+            destination[baseIndex + y + z] = values[3];
+            destination[baseIndex + x] = values[4];
+            destination[baseIndex + x + z] = values[5];
+            destination[baseIndex + x + y] = values[6];
+            destination[baseIndex + x + y + z] = values[7];
+            return true;
+        }
+
         Span<uint> tokens = stackalloc uint[8];
         for (var child = 0; child < 8; child++)
         {

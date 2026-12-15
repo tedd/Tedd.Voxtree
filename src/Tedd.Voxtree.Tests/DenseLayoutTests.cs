@@ -5,6 +5,56 @@ public class DenseLayoutTests
     private static readonly DenseVoxelLayout[] Layouts = Enum.GetValues<DenseVoxelLayout>().Distinct().ToArray();
 
     [Fact]
+    public void LeafTokensRespectEveryStrideAndVarintBoundary()
+    {
+        uint[] values = [0, 1, 2, 3, 4, 5, 6, 127];
+        for (var position = -1; position < values.Length; position++)
+        {
+            var source = (uint[])values.Clone();
+            if (position >= 0)
+                source[position] = 128;
+            var tree = Octree.FromEncoded(new Octree(1, source).Data.Span);
+            foreach (var layout in Layouts)
+            {
+                var output = new uint[9];
+                Array.Fill(output, uint.MaxValue);
+                tree.CopyTo(output, layout);
+                for (var i = 0; i < 8; i++)
+                    Assert.Equal(source[i], output[Offset(layout, i >> 2, (i >> 1) & 1, i & 1, 2)]);
+                Assert.Equal(uint.MaxValue, output[8]);
+            }
+        }
+    }
+
+    [Fact]
+    public void ExpandingSingleByteLeavesDoesNotAllocate()
+    {
+        var source = new uint[32 * 32 * 32];
+        var random = new Random(912);
+        for (var i = 0; i < source.Length; i++)
+            source[i] = (uint)random.Next(16);
+
+        var tree = new Octree(5, source);
+        var output = new uint[source.Length];
+        tree.CopyTo(output);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        tree.CopyTo(output);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(source, output);
+    }
+
+    [Fact]
+    public void SingleByteLeafRejectsRedundantOrUnterminatedValues()
+    {
+        var encoded = new Octree(1, new uint[] { 0, 1, 2, 3, 4, 5, 6, 7 }).Data.ToArray();
+        var tokens = encoded.AsSpan(3, 8);
+        tokens.Fill(127);
+        Assert.Throws<FormatException>(() => Octree.FromEncoded(encoded));
+        tokens[7] = 128;
+        Assert.Throws<FormatException>(() => Octree.FromEncoded(encoded));
+    }
+
+    [Fact]
     public void OmittedLayoutKeepsXYZAndExplicitXZYMakesYContiguous()
     {
         const int xyz = 1 * 16 + 2 * 4 + 3;
