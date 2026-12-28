@@ -153,13 +153,14 @@ internal static class OctreeCodec
         }
     }
 
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
     private struct ParallelSubOctantResult
     {
-        public bool Completed;
-        public bool IsUniform;
-        public uint UniformValue;
-        public int Length;
-        public int RootOffset;
+        [FieldOffset(0)] public bool Completed;
+        [FieldOffset(1)] public bool IsUniform;
+        [FieldOffset(4)] public uint UniformValue;
+        [FieldOffset(8)] public int Length;
+        [FieldOffset(12)] public int RootOffset;
     }
 
     private readonly unsafe struct ParallelBuild64State
@@ -272,7 +273,10 @@ internal static class OctreeCodec
             : (denseLength >> 6) + 4096;
         int slotCap = levels <= 6
             ? ((exactSubCap + 127) & ~127)
-            : Math.Min(exactSubCap, 65536);
+            : Math.Min(exactSubCap, 16384);
+        var profile = layout == DenseVoxelLayout.Morton && levels <= 7
+            ? VoxelWorkProfile.CoherenceSensitive
+            : VoxelWorkProfile.ComputeHeavy;
 
         var slab = ArrayPool<byte>.Shared.Rent(64 * slotCap);
         var overflow = ArrayPool<byte[]?>.Shared.Rent(64);
@@ -286,10 +290,10 @@ internal static class OctreeCodec
                 var state = new ParallelBuild64State(srcPtr, source.Length, levels, layout,
                     slabPtr, slotCap, exactSubCap, results);
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.Execute(64, VoxelWorkProfile.ComputeHeavy, &BuildSubOctantWorker, overflow, (nint)(&state));
+                VoxelWorkScheduler.Execute(64, profile, &BuildSubOctantWorker, overflow, (nint)(&state));
 #else
                 nint stateAddr = (nint)(&state);
-                VoxelWorkScheduler.Execute(64, VoxelWorkProfile.ComputeHeavy, i => BuildSubOctantWorker(overflow, stateAddr, i));
+                VoxelWorkScheduler.Execute(64, profile, i => BuildSubOctantWorker(overflow, stateAddr, i));
 #endif
             }
 

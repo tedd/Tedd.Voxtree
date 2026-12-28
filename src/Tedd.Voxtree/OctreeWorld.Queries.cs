@@ -255,6 +255,9 @@ public sealed partial class OctreeWorld
         }
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private unsafe bool TryCountMatchesParallel(VoxelBox box, int channel, VoxelFilter filter, out long count)
     {
         var tasks = ArrayPool<ChunkLeafTask>.Shared.Rent(Math.Max(8, _residentChunkCount));
@@ -279,18 +282,20 @@ public sealed partial class OctreeWorld
             var localTasks = tasks;
             int[]? rentedCounts = null;
 #if NET10_0_OR_GREATER
-            Span<int> countsSpan = taskCount <= 256
-                ? stackalloc int[taskCount]
-                : (rentedCounts = ArrayPool<int>.Shared.Rent(taskCount)).AsSpan(0, taskCount);
+            int stride = taskCount <= 64 ? 16 : 1;
+            int totalSlots = taskCount * stride;
+            Span<int> countsSpan = totalSlots <= 1024
+                ? stackalloc int[totalSlots]
+                : (rentedCounts = ArrayPool<int>.Shared.Rent(totalSlots)).AsSpan(0, totalSlots);
             try
             {
                 fixed (int* countsPtr = countsSpan)
                 {
-                    var workState = new CountParallelState(channel, filter, countsPtr);
-                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &CountParallelWorker, localTasks, (nint)(&workState));
+                    var workState = new CountParallelState(channel, filter, countsPtr, stride);
+                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.BandwidthBound, &CountParallelWorker, localTasks, (nint)(&workState));
                 }
                 for (int i = 0; i < taskCount; i++)
-                    parallelTotal += countsSpan[i];
+                    parallelTotal += countsSpan[i * stride];
             }
             finally
             {
@@ -330,10 +335,11 @@ public sealed partial class OctreeWorld
         public readonly int Channel;
         public readonly VoxelFilter Filter;
         public readonly int* Counts;
+        public readonly int Stride;
 
-        public CountParallelState(int channel, VoxelFilter filter, int* counts)
+        public CountParallelState(int channel, VoxelFilter filter, int* counts, int stride)
         {
-            Channel = channel; Filter = filter; Counts = counts;
+            Channel = channel; Filter = filter; Counts = counts; Stride = stride;
         }
     }
 
@@ -342,7 +348,7 @@ public sealed partial class OctreeWorld
         var tasks = (ChunkLeafTask[])tasksObj!;
         ref readonly var s = ref Unsafe.AsRef<CountParallelState>((void*)statePtr);
         ref readonly var t = ref tasks[idx];
-        s.Counts[idx] = t.Chunk.GetChannel(s.Channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), s.Filter);
+        s.Counts[idx * s.Stride] = t.Chunk.GetChannel(s.Channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), s.Filter);
     }
 #endif
 

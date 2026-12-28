@@ -243,56 +243,42 @@ public sealed class VoxelHardwareTopology
         }
 
         // Rule: when last L3 domain has enough logical threads (PopCount(mask) >= shardCount),
-        // confine all primary shard threads to the last L3 domain mask (physical cores first)!
+        // confine all primary shard threads to the full last L3 domain mask so the OS scheduler
+        // places workers on distinct physical cores first while still utilizing idle SMT siblings
+        // inside the same L3 domain whenever the caller or OS interrupts occupy a physical core.
         if (TryGetLastL3Confinement(maxWorkers, out ushort lastGroup, out ulong lastMask))
         {
-            ref readonly var lastDom = ref DomainsArray[LastL3DomainIndex];
-            ulong lastPhys = lastMask & lastDom.PhysicalMask;
-            if (lastPhys == 0) lastPhys = lastMask;
-            int physCap = PopCount(lastPhys);
             for (int i = 0; i < maxWorkers; i++)
-                result[i] = (lastGroup, i < physCap ? lastPhys : lastMask);
+                result[i] = (lastGroup, lastMask);
             return result;
         }
 
         // Spillover across L3 domains from LAST L3 down to FIRST L3:
-        // Confine workers 0 .. PopCount(lastL3Mask)-1 strictly inside the last L3 domain (physical cores first,
-        // then SMT siblings) so any concurrency <= PopCount(lastL3Mask) avoids Core 0 DPCs and cross-CCD
-        // Infinity Fabric bouncing. Earlier L3 domains also place non-CPU0 physical cores ahead of SMT siblings
-        // so dual-CCD ComputeHeavy dispatch can engage all distinct physical cores before waking SMT threads.
+        // Confine workers 0 .. PopCount(lastL3Mask)-1 strictly inside the last L3 domain so any
+        // concurrency <= PopCount(lastL3Mask) avoids Core 0 DPCs and cross-CCD Infinity Fabric bouncing.
+        // Earlier L3 domains avoid CPU 0 until the final spillover slot.
         int assigned = 0;
         for (int d = DomainsArray.Length - 1; d >= 0 && assigned < maxWorkers; d--)
         {
             ref readonly var dom = ref DomainsArray[d];
             ulong domainMask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
-            ulong physMask = domainMask & dom.PhysicalMask;
-            if (physMask == 0) physMask = domainMask;
+            int totalCap = PopCount(domainMask);
 
             if (d == 0 && dom.ProcessorGroup == 0 && (domainMask & 1UL) != 0)
             {
-                ulong physNoCpu0 = physMask & ~1UL;
-                int physNoCpu0Cap = PopCount(physNoCpu0);
                 ulong logNoCpu0 = domainMask & ~1UL;
                 int logNoCpu0Cap = PopCount(logNoCpu0);
-                int totalCap = PopCount(domainMask);
-
-                for (int k = 0; k < physNoCpu0Cap && assigned < maxWorkers; k++)
-                    result[assigned++] = (dom.ProcessorGroup, physNoCpu0);
-                int smtNoCpu0Cap = Math.Max(0, logNoCpu0Cap - physNoCpu0Cap);
-                for (int k = 0; k < smtNoCpu0Cap && assigned < maxWorkers; k++)
-                    result[assigned++] = (dom.ProcessorGroup, logNoCpu0);
-                int cpu0Cap = Math.Max(0, totalCap - logNoCpu0Cap);
-                for (int k = 0; k < cpu0Cap && assigned < maxWorkers; k++)
-                    result[assigned++] = (dom.ProcessorGroup, domainMask);
-                continue;
+                if (logNoCpu0Cap > 0)
+                {
+                    for (int k = 0; k < logNoCpu0Cap && assigned < maxWorkers; k++)
+                        result[assigned++] = (dom.ProcessorGroup, logNoCpu0);
+                    if (assigned < maxWorkers)
+                        result[assigned++] = (dom.ProcessorGroup, domainMask);
+                    continue;
+                }
             }
 
-            int domPhysCap = PopCount(physMask);
-            int domTotalCap = PopCount(domainMask);
-            for (int k = 0; k < domPhysCap && assigned < maxWorkers; k++)
-                result[assigned++] = (dom.ProcessorGroup, physMask);
-            int domSmtCap = Math.Max(0, domTotalCap - domPhysCap);
-            for (int k = 0; k < domSmtCap && assigned < maxWorkers; k++)
+            for (int k = 0; k < totalCap && assigned < maxWorkers; k++)
                 result[assigned++] = (dom.ProcessorGroup, domainMask);
         }
 
