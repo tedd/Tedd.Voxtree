@@ -721,6 +721,184 @@ internal static class OctreeCodec
         return false;
     }
 
+    // 2 KiB L1-resident byte-select LUT: ByteSelect[(k << 8) | b] = 0-based index of k-th set bit in byte b (k in 0..7).
+    private static readonly byte[] s_byteSelect = CreateByteSelectTable();
+
+    private static byte[] CreateByteSelectTable()
+    {
+        var table = new byte[8 * 256];
+        for (int b = 0; b < 256; b++)
+        {
+            int seen = 0;
+            for (int bit = 0; bit < 8; bit++)
+            {
+                if ((b & (1 << bit)) != 0)
+                {
+                    table[(seen << 8) | b] = (byte)bit;
+                    seen++;
+                }
+            }
+        }
+        return table;
+    }
+
+#if NET10_0_OR_GREATER
+    // Single-POPCNT branchless 16-bit nth-set-bit select (~7 cycles, zero mispredictions, zero vzeroupper).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SelectNthBit16(uint m, int k)
+    {
+        int c = BitOperations.PopCount(m & 0xFFu);
+        int pos = 0;
+        if (k >= c) { pos = 8; m >>= 8; k -= c; }
+        return pos + Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(s_byteSelect), (nuint)(uint)((k << 8) | (int)(m & 0xFFu)));
+    }
+#endif
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint GetTrustedArray(byte[] data, int levels, int x, int y, int z)
+    {
+        var kind = (StorageKind)(data[1] & StorageKindMask);
+        if (kind == StorageKind.Tree)
+        {
+#if NET10_0_OR_GREATER
+            return GetTreeTrusted(ref MemoryMarshal.GetArrayDataReference(data), data.Length, levels, x, y, z);
+#else
+            return GetTreeTrusted(ref MemoryMarshal.GetReference(data.AsSpan()), data.Length, levels, x, y, z);
+#endif
+        }
+        if (kind == StorageKind.Uniform && data.Length == HeaderSize + 1)
+        {
+            byte b = data[HeaderSize];
+            if ((sbyte)b >= 0) return b;
+        }
+        return GetNonTreeTrusted(data, levels, kind, x, y, z);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint GetTrusted(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind storageKind,
+        int x,
+        int y,
+        int z)
+    {
+        if (storageKind == StorageKind.Tree)
+            return GetTreeTrusted(ref MemoryMarshal.GetReference(data), data.Length, levels, x, y, z);
+        if (storageKind == StorageKind.Uniform && data.Length == HeaderSize + 1)
+        {
+            byte b = data[HeaderSize];
+            if ((sbyte)b >= 0) return b;
+        }
+        return GetNonTreeTrusted(data, levels, storageKind, x, y, z);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint GetNonTreeTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind, int x, int y, int z)
+    {
+        if (storageKind == StorageKind.Uniform && data.Length == HeaderSize + 1)
+        {
+            byte b = data[HeaderSize];
+            if ((sbyte)b >= 0) return b;
+        }
+        return TryGetNonTreeSlow(data, levels, storageKind, x, y, z, out var v, out _)
+            ? v : OctreeThrowHelper.ThrowMalformed();
+    }
+
+    // Compact, zero-prolog-zeroing, zero-vzeroupper trusted tree traversal (inlines cleanly into OctreeSpan.Get & OctreeWorld.Get!).
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint GetTreeTrusted(ref byte bodyRef, int dataLength, int levels, int x, int y, int z)
+    {
+        int bodyLen = dataLength - 1;
+        if (levels == 0 || bodyLen < HeaderSize + MinimumNodeSize)
+            return OctreeThrowHelper.ThrowMalformed();
+
+        int rootLength = Unsafe.Add(ref bodyRef, (nuint)(uint)bodyLen);
+        int nodeOffset = bodyLen - rootLength;
+        if ((uint)(rootLength - MinimumNodeSize) > (uint)(MaximumNodeSize - MinimumNodeSize) ||
+            nodeOffset < HeaderSize)
+            return OctreeThrowHelper.ThrowMalformed();
+
+#if NET10_0_OR_GREATER
+        ref uint spread = ref MemoryMarshal.GetArrayDataReference(Spread3);
+        uint path = ((Unsafe.Add(ref spread, (nuint)(uint)x) << 2) |
+                     (Unsafe.Add(ref spread, (nuint)(uint)y) << 1) |
+                      Unsafe.Add(ref spread, (nuint)(uint)z)) << (32 - levels * 3);
+#else
+        var spread = Spread3;
+        uint path = ((spread[x] << 2) | (spread[y] << 1) | spread[z]) << (32 - levels * 3);
+#endif
+
+        for (int bit = levels - 1; bit >= 0; bit--)
+        {
+            int nodeStart = nodeOffset;
+            int cursor = nodeStart + 1;
+            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeStart);
+            int child = (int)(path >> 29);
+            path <<= 3;
+
+            uint token;
+            if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
+            {
+                ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+                int shift = child << 3;
+                if ((packed & (0x8080808080808080UL >> (56 - shift))) == 0)
+                {
+                    token = (byte)(packed >> shift);
+                    goto HaveToken;
+                }
+            }
+
+#if NET10_0_OR_GREATER
+            if (Vector128.IsHardwareAccelerated)
+            {
+                int avail = bodyLen - cursor;
+                uint termMask;
+                if (avail >= 16)
+                    termMask = (~Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)cursor).ExtractMostSignificantBits()) & 0xFFFFu;
+                else if (bodyLen >= 16)
+                {
+                    uint cont = Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)(bodyLen - 16)).ExtractMostSignificantBits() >> (16 - avail);
+                    termMask = (~cont) & ((1u << avail) - 1u);
+                }
+                else
+                    termMask = 0;
+
+                if (BitOperations.PopCount(termMask) > child)
+                {
+                    int tokOff = cursor + SelectNthBit16((termMask << 1) | 1u, child);
+                    byte b0 = Unsafe.Add(ref bodyRef, (nuint)(uint)tokOff);
+                    if ((sbyte)b0 >= 0) { token = b0; goto HaveToken; }
+                    byte b1 = Unsafe.Add(ref bodyRef, (nuint)(uint)(tokOff + 1));
+                    if ((sbyte)b1 >= 0) { token = (uint)(b0 & 0x7fu) | ((uint)b1 << 7); goto HaveToken; }
+                    long wide = ReadVarUIntAtSlow(ref bodyRef, bodyLen, tokOff);
+                    if (wide < 0) return OctreeThrowHelper.ThrowMalformed();
+                    token = (uint)wide;
+                    goto HaveToken;
+                }
+            }
+#endif
+
+            long slow = ReadChildTokenTrustedSlow(ref bodyRef, bodyLen, cursor, child);
+            if (slow < 0) return OctreeThrowHelper.ThrowMalformed();
+            token = (uint)slow;
+
+        HaveToken:
+            if ((uniformMask & (1 << child)) != 0)
+                return token;
+
+            if (bit == 0 || token == 0 || token > (uint)(nodeStart - HeaderSize))
+                return OctreeThrowHelper.ThrowMalformed();
+
+            nodeOffset = nodeStart - (int)token;
+        }
+
+        return OctreeThrowHelper.ThrowMalformed();
+    }
+
     internal static bool TryGetTrusted(
         ReadOnlySpan<byte> data,
         int levels,

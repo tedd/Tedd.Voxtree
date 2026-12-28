@@ -69,6 +69,11 @@ public sealed partial class OctreeWorld
     private readonly OctreeChunk?[]? _chunksArray;
     private readonly int _chunksOffset;
     private readonly int _chunksLength;
+    private readonly ChunkCacheEntry[]? _chunkCache;
+    private readonly int _chunkCacheMask;
+    private readonly int _sideLength;
+    private readonly int _chunkMask;
+    private readonly ScalableWorldLock.WriterState _lockState;
     // Links: 0 unknown, -1 empty, -(slot+2) resident, positive = eight-child offset + 1.
     private int _root, _nextNode, _freeBranch, _freeBranchCount, _freeSlot;
     private int _residentChunkCount, _branchCount;
@@ -97,6 +102,9 @@ public sealed partial class OctreeWorld
         var required = GetRequiredWorkspaceLength(branchCapacity, chunks.Length);
         if (workspace.Length < required) throw new ArgumentException("Workspace is too short.", nameof(workspace));
         Levels = levels; ChunkLevels = chunkLevels; ChannelCount = channelCount;
+        _sideLength = 1 << levels;
+        _chunkMask = (1 << chunkLevels) - 1;
+        _lockState = _lock.State;
         _nodes = workspace[..(branchCapacity * 8)];
         _slotNext = workspace.Slice(branchCapacity * 8, chunks.Length); _chunks = chunks;
         if (MemoryMarshal.TryGetArray<int>(_nodes, out var nodesSeg))
@@ -110,6 +118,14 @@ public sealed partial class OctreeWorld
             _chunksArray = chunksSeg.Array;
             _chunksOffset = chunksSeg.Offset;
             _chunksLength = chunksSeg.Count;
+        }
+        if (chunks.Length > 0)
+        {
+            int target = Math.Min(4096, Math.Max(64, chunks.Length * 4));
+            int pow2 = 64;
+            while (pow2 < target) pow2 <<= 1;
+            _chunkCache = new ChunkCacheEntry[pow2];
+            _chunkCacheMask = pow2 - 1;
         }
         _nodes.Span.Clear(); _chunks.Span.Clear();
         for (var i = 0; i < chunks.Length; i++) _slotNext.Span[i] = i + 1;
@@ -315,12 +331,67 @@ public sealed partial class OctreeWorld
     private OctreeWorldRegion Region(int link, int x, int y, int z, int levels) =>
         new(x, y, z, levels, link == 0 ? OctreeRegionKind.Unloaded : link == -1 ? OctreeRegionKind.Empty : OctreeRegionKind.Loaded,
             link < -1 ? _chunks.Span[-link - 2] : null);
+    private struct ChunkCacheEntry
+    {
+        public long Key; // Bit 63 = 1 when valid; bits 0..59 = (cx << 40) | (cy << 20) | cz
+        public OctreeChunk? Chunk;
+        public byte[]? Channel0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long MakeChunkCacheKey(int cx, int cy, int cz) =>
+        unchecked((long)0x80000000_00000000UL) | ((long)cx << 40) | ((long)cy << 20) | (uint)cz;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ChunkCacheIndex(int cx, int cy, int cz) =>
+        ((cx ^ (cx >> 8)) ^ ((cy ^ (cy >> 8)) << 3) ^ ((cz ^ (cz >> 8)) << 6)) & _chunkCacheMask;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CachePutChunk(int cx, int cy, int cz, OctreeChunk chunk)
+    {
+        var cache = _chunkCache;
+        if (cache is null) return;
+        int idx = ChunkCacheIndex(cx, cy, cz);
+        cache[idx].Key = MakeChunkCacheKey(cx, cy, cz);
+        cache[idx].Chunk = chunk;
+        cache[idx].Channel0 = chunk.TryGetDirectChannelArray(0);
+    }
+
+    private void CacheInvalidateRegion(int x, int y, int z, int levels)
+    {
+        var cache = _chunkCache;
+        if (cache is null) return;
+        if (levels == ChunkLevels)
+        {
+            int cx = x >> ChunkLevels, cy = y >> ChunkLevels, cz = z >> ChunkLevels;
+            int idx = ChunkCacheIndex(cx, cy, cz);
+            if (cache[idx].Key == MakeChunkCacheKey(cx, cy, cz))
+                cache[idx] = default;
+            return;
+        }
+        Array.Clear(cache, 0, cache.Length);
+    }
+
     /// <summary>Gets a resident payload by chunk coordinates; false also covers known-empty chunks.</summary>
     public bool TryGetChunk(int chunkX, int chunkY, int chunkZ, out OctreeChunk? chunk)
     {
         if (_lock.TryBeginOptimisticRead(out var seq))
         {
             ChunkOrigin(chunkX, chunkY, chunkZ, out var ox, out var oy, out var oz);
+            var cache = _chunkCache;
+            if (cache is not null)
+            {
+                ref readonly var entry = ref cache[ChunkCacheIndex(chunkX, chunkY, chunkZ)];
+                if (entry.Key == MakeChunkCacheKey(chunkX, chunkY, chunkZ))
+                {
+                    var cached = entry.Chunk;
+                    if (cached is not null && _lock.ValidateOptimisticRead(seq))
+                    {
+                        chunk = cached;
+                        return true;
+                    }
+                }
+            }
             if (TryFindOptimistic(ox, oy, oz, out _, out _, out var optChunk) &&
                 _lock.ValidateOptimisticRead(seq))
             {
@@ -345,13 +416,20 @@ public sealed partial class OctreeWorld
         var old = Find(x, y, z, out _);
         if (old < -1)
         {
-            if (!ReferenceEquals(_chunks.Span[-old - 2], chunk)) { _chunks.Span[-old - 2] = chunk; _revision++; }
+            if (!ReferenceEquals(_chunks.Span[-old - 2], chunk))
+            {
+                _chunks.Span[-old - 2] = chunk;
+                CachePutChunk(chunkX, chunkY, chunkZ, chunk);
+                _revision++;
+            }
             return true;
         }
         if (_freeSlot == _chunks.Length || !CanSet(x, y, z, ChunkLevels, -2)) return false;
         var slot = _freeSlot; _freeSlot = _slotNext.Span[slot];
         _chunks.Span[slot] = chunk; _residentChunkCount++;
-        _root = Replace(_root, Levels, x, y, z, ChunkLevels, -slot - 2); _revision++;
+        _root = Replace(_root, Levels, x, y, z, ChunkLevels, -slot - 2);
+        CachePutChunk(chunkX, chunkY, chunkZ, chunk);
+        _revision++;
         return true;
     }
     /// <summary>Loads a chunk, throwing if fixed capacity is exhausted.</summary>
@@ -381,7 +459,9 @@ public sealed partial class OctreeWorld
         if (!CanSet(x, y, z, levels, value)) return false;
         var old = Find(x, y, z, out var oldLevels);
         if (oldLevels >= levels && old == value) return true;
-        _root = Replace(_root, Levels, x, y, z, levels, value); _revision++;
+        _root = Replace(_root, Levels, x, y, z, levels, value);
+        CacheInvalidateRegion(x, y, z, levels);
+        _revision++;
         return true;
     }
     private bool CanSet(int x, int y, int z, int target, int value)

@@ -22,6 +22,30 @@ public sealed partial class OctreeWorld
             ValidateChannel(channel);
             value = 0;
             if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            var cache = _chunkCache;
+            if (cache is not null)
+            {
+                int cl = ChunkLevels;
+                int cx = x >> cl, cy = y >> cl, cz = z >> cl;
+                int idx = ChunkCacheIndex(cx, cy, cz);
+#if NET10_0_OR_GREATER
+                ref readonly var entry = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cache), (nuint)(uint)idx);
+#else
+                ref readonly var entry = ref cache[idx];
+#endif
+                if (entry.Key == MakeChunkCacheKey(cx, cy, cz))
+                {
+                    var cached = entry.Chunk;
+                    if (cached is not null && _lock.ValidateOptimisticRead(seq))
+                    {
+                        int mask = (1 << cl) - 1;
+                        var data = cached.GetChannelSpanUnchecked(channel);
+                        value = OctreeCodec.GetTrusted(data, cl, OctreeCodec.GetStorageKindUnchecked(data),
+                            x & mask, y & mask, z & mask);
+                        return true;
+                    }
+                }
+            }
             if (TryFindOptimistic(x, y, z, out var link, out _, out var chunk) &&
                 _lock.ValidateOptimisticRead(seq))
             {
@@ -29,9 +53,8 @@ public sealed partial class OctreeWorld
                 if (link == -1) return true;
                 var mask = ChunkSideLength - 1;
                 var data = chunk!.GetChannelSpanUnchecked(channel);
-                if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
-                        x & mask, y & mask, z & mask, out value))
-                    OctreeThrowHelper.ThrowMalformed();
+                value = OctreeCodec.GetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                    x & mask, y & mask, z & mask);
                 return true;
             }
         }
@@ -54,9 +77,8 @@ public sealed partial class OctreeWorld
         }
         var mask = ChunkSideLength - 1;
         var data = chunk.GetChannelSpanUnchecked(channel);
-        if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
-                x & mask, y & mask, z & mask, out value))
-            OctreeThrowHelper.ThrowMalformed();
+        value = OctreeCodec.GetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+            x & mask, y & mask, z & mask);
         return true;
     }
 
@@ -64,7 +86,57 @@ public sealed partial class OctreeWorld
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint Get(int channel, int x, int y, int z)
     {
-        ValidatePoint(x, y, z);
+        if ((uint)(x | y | z) >= (uint)_sideLength)
+            ThrowPointOutOfRange();
+        long seq = Volatile.Read(ref _lockState.WriteSeq);
+        if ((seq & 1L) == 0)
+        {
+            if ((uint)channel >= (uint)ChannelCount)
+                ThrowChannelOutOfRange();
+            var cache = _chunkCache;
+            if (cache is not null)
+            {
+                int cl = ChunkLevels;
+                int cx = x >> cl, cy = y >> cl, cz = z >> cl;
+                int idx = ChunkCacheIndex(cx, cy, cz);
+#if NET10_0_OR_GREATER
+                ref readonly var entry = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cache), (nuint)(uint)idx);
+#else
+                ref readonly var entry = ref cache[idx];
+#endif
+                if (entry.Key == MakeChunkCacheKey(cx, cy, cz))
+                {
+                    if (channel == 0 && entry.Channel0 is { } ch0)
+                    {
+                        if (RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.X86))
+                            Interlocked.MemoryBarrier();
+                        if (Volatile.Read(ref _lockState.WriteSeq) == seq)
+                        {
+                            int mask = _chunkMask;
+                            return OctreeCodec.GetTrustedArray(ch0, cl, x & mask, y & mask, z & mask);
+                        }
+                    }
+                    else if (entry.Chunk is { } cached)
+                    {
+                        if (RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.X86))
+                            Interlocked.MemoryBarrier();
+                        if (Volatile.Read(ref _lockState.WriteSeq) == seq)
+                        {
+                            int mask = _chunkMask;
+                            var data = cached.GetChannelSpanUnchecked(channel);
+                            return OctreeCodec.GetTrusted(data, cl, OctreeCodec.GetStorageKindUnchecked(data),
+                                x & mask, y & mask, z & mask);
+                        }
+                    }
+                }
+            }
+        }
+        return GetSlow(channel, x, y, z);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private uint GetSlow(int channel, int x, int y, int z)
+    {
         if (TryGet(channel, x, y, z, out var value)) return value;
         ThrowUnloadedVoxel();
         return 0;

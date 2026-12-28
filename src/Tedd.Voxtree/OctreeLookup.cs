@@ -19,12 +19,14 @@ public sealed class OctreeLookup
     private readonly ReadOnlyMemory<byte> _dense;
     private readonly byte[]? _denseArray;
     private readonly uint _uniform;
+    private readonly int _pathShift;
 
     internal OctreeLookup(ReadOnlySpan<byte> encoded, ReadOnlyMemory<byte> ownedEncoding)
     {
         var view = new OctreeSpan(encoded);
         if (!view.IsWellFormed()) throw new FormatException("The octree data is malformed.");
         Levels = view.Levels;
+        _pathShift = 32 - Levels * 3;
         var kind = OctreeCodec.GetStorageKindUnchecked(encoded);
         if (kind == StorageKind.Dense)
         {
@@ -138,11 +140,16 @@ public sealed class OctreeLookup
             return GetNonTreeUnchecked(x, y, z);
 
 #if NET10_0_OR_GREATER
+        ref uint spread = ref MemoryMarshal.GetArrayDataReference(OctreeCodec.Spread3);
+        uint path = ((Unsafe.Add(ref spread, (nuint)(uint)x) << 2) |
+                     (Unsafe.Add(ref spread, (nuint)(uint)y) << 1) |
+                      Unsafe.Add(ref spread, (nuint)(uint)z)) << _pathShift;
         ref uint nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
         nuint offset = 0;
-        for (int bit = Levels - 1; bit >= 0; bit--)
+        while (true)
         {
-            int child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            int child = (int)(path >> 29);
+            path <<= 3;
             uint mask = Unsafe.Add(ref nodesRef, offset);
             uint token = Unsafe.Add(ref nodesRef, offset + (nuint)(uint)child + 1);
             if ((mask & (1u << child)) != 0)
@@ -159,8 +166,8 @@ public sealed class OctreeLookup
                 return token;
             offset = (int)token;
         }
-#endif
         return OctreeThrowHelper.ThrowMalformed();
+#endif
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

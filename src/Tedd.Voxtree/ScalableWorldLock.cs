@@ -32,6 +32,9 @@ internal sealed class ScalableWorldLock : IDisposable
     // Writer state isolated onto its own cache line(s), separate from reader slots.
     private readonly WriterState _writer = new();
 
+    // Expose WriterState directly for single-hop SeqLock loads in OctreeWorld hot paths.
+    internal WriterState State => _writer;
+
     private static int ComputeSlotCount()
     {
         int target = Math.Max(8, Math.Min(128, VoxelHardwareTopology.Current.LogicalProcessorCount * 2));
@@ -64,19 +67,13 @@ internal sealed class ScalableWorldLock : IDisposable
     private static ThreadLockState CreateThreadState() => t_state = new ThreadLockState();
 
     /// <summary>
-    /// Attempts to begin an optimistic lock-free read (zero atomic writes, zero cache-line bouncing).
-    /// Returns false when a writer is active or the lock is disposed.
+    /// Attempts to begin an optimistic lock-free read (single load, zero atomic writes, zero cache-line bouncing).
+    /// Returns false when a writer is active or the lock is disposed (bit 0 of WriteSeq is set).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryBeginOptimisticRead(out long sequence)
     {
-        var w = _writer;
-        if (w.Disposed != 0)
-        {
-            sequence = 0;
-            return false;
-        }
-        sequence = Volatile.Read(ref w.WriteSeq);
+        sequence = Volatile.Read(ref _writer.WriteSeq);
         return (sequence & 1L) == 0;
     }
 
@@ -91,8 +88,7 @@ internal sealed class ScalableWorldLock : IDisposable
         // (ARM64), emit a full barrier to guarantee prior speculative loads complete before re-reading WriteSeq.
         if (RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.X86))
             Interlocked.MemoryBarrier();
-        var w = _writer;
-        return Volatile.Read(ref w.WriteSeq) == sequence && w.Disposed == 0;
+        return Volatile.Read(ref _writer.WriteSeq) == sequence;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -324,6 +320,17 @@ internal sealed class ScalableWorldLock : IDisposable
         var w = _writer;
         if (Interlocked.Exchange(ref w.Disposed, 1) != 0)
             return;
+        // Permanently set odd + sign bit in WriteSeq so optimistic readers detect disposal in 1 load.
+        const long disposedBits = unchecked((long)0x80000000_00000001UL);
+#if NET10_0_OR_GREATER
+        Interlocked.Or(ref w.WriteSeq, disposedBits);
+#else
+        long prev;
+        do
+        {
+            prev = Volatile.Read(ref w.WriteSeq);
+        } while (Interlocked.CompareExchange(ref w.WriteSeq, prev | disposedBits, prev) != prev);
+#endif
         lock (w.Gate)
         {
             Monitor.PulseAll(w.Gate);
@@ -351,7 +358,7 @@ internal sealed class ScalableWorldLock : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private sealed class WriterState
+    internal sealed class WriterState
     {
         // Pad ahead of hot WriteSeq to avoid sharing with object header or neighboring heap allocations.
         private long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;

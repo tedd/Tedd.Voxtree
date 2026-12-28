@@ -81,14 +81,16 @@ public readonly ref partial struct OctreeSpan
         if ((uint)(x | y | z) >= (uint)side)
             return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
 
-        bool ok = _trusted
-            ? OctreeCodec.TryGetTrusted(_data, _levels, _storageKind, x, y, z, out var value)
-            : OctreeCodec.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out value);
-        if (!ok)
-            return OctreeThrowHelper.ThrowMalformed();
-
-        return value;
+        return _trusted
+            ? OctreeCodec.GetTrusted(_data, _levels, _storageKind, x, y, z)
+            : GetUntrusted(_data, _levels, _storageKind, x, y, z);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint GetUntrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind, int x, int y, int z) =>
+        OctreeCodec.TryGetUnchecked(data, levels, storageKind, x, y, z, out var value)
+            ? value
+            : OctreeThrowHelper.ThrowMalformed();
 
     /// <summary>Gets the voxel value and the LOD level of its stored leaf in one query.</summary>
     /// <param name="x">Voxel X coordinate.</param>

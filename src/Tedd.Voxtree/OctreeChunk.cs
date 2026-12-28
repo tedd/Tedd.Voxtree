@@ -61,6 +61,10 @@ public sealed class OctreeChunk
     internal ReadOnlySpan<byte> GetChannelSpanUnchecked(int channel) =>
         _directChannelArrays is { } direct ? direct[channel] : _channels[channel].Span;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal byte[]? TryGetDirectChannelArray(int channel) =>
+        _directChannelArrays is { } direct ? direct[channel] : null;
+
     private static int ComputeSerializedLength(ReadOnlySpan<ReadOnlyMemory<byte>> channels)
     {
         var length = HeaderSize;

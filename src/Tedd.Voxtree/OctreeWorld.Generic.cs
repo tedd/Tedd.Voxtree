@@ -62,6 +62,8 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     private readonly OctreeChunk<T>?[]? _chunksArray;
     private readonly int _chunksOffset;
     private readonly int _chunksLength;
+    private readonly ChunkCacheEntry[]? _chunkCache;
+    private readonly int _chunkCacheMask;
     private readonly ScalableWorldLock _lock = new();
     private int _root, _nextNode, _freeBranch, _freeBranchCount, _freeSlot;
     private int _residentChunkCount, _branchCount;
@@ -102,6 +104,14 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             _chunksArray = chunksSeg.Array;
             _chunksOffset = chunksSeg.Offset;
             _chunksLength = chunksSeg.Count;
+        }
+        if (chunks.Length > 0)
+        {
+            int target = Math.Min(4096, Math.Max(64, chunks.Length * 4));
+            int pow2 = 64;
+            while (pow2 < target) pow2 <<= 1;
+            _chunkCache = new ChunkCacheEntry[pow2];
+            _chunkCacheMask = pow2 - 1;
         }
         _nodes.Span.Clear();
         _chunks.Span.Clear();
@@ -333,12 +343,65 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             link == 0 ? OctreeRegionKind.Unloaded : link == -1 ? OctreeRegionKind.Empty : OctreeRegionKind.Loaded,
             link < -1 ? _chunks.Span[-link - 2] : null);
 
+    private struct ChunkCacheEntry
+    {
+        public long Key;
+        public OctreeChunk<T>? Chunk;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long MakeChunkCacheKey(int cx, int cy, int cz) =>
+        unchecked((long)0x80000000_00000000UL) | ((long)cx << 40) | ((long)cy << 20) | (uint)cz;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ChunkCacheIndex(int cx, int cy, int cz) =>
+        ((cx ^ (cx >> 8)) ^ ((cy ^ (cy >> 8)) << 3) ^ ((cz ^ (cz >> 8)) << 6)) & _chunkCacheMask;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CachePutChunk(int cx, int cy, int cz, OctreeChunk<T> chunk)
+    {
+        var cache = _chunkCache;
+        if (cache is null) return;
+        int idx = ChunkCacheIndex(cx, cy, cz);
+        cache[idx].Key = MakeChunkCacheKey(cx, cy, cz);
+        cache[idx].Chunk = chunk;
+    }
+
+    private void CacheInvalidateRegion(int x, int y, int z, int levels)
+    {
+        var cache = _chunkCache;
+        if (cache is null) return;
+        if (levels == ChunkLevels)
+        {
+            int cx = x >> ChunkLevels, cy = y >> ChunkLevels, cz = z >> ChunkLevels;
+            int idx = ChunkCacheIndex(cx, cy, cz);
+            if (cache[idx].Key == MakeChunkCacheKey(cx, cy, cz))
+                cache[idx] = default;
+            return;
+        }
+        Array.Clear(cache, 0, cache.Length);
+    }
+
     /// <summary>Gets a resident chunk by chunk coordinates.</summary>
     public bool TryGetChunk(int chunkX, int chunkY, int chunkZ, out OctreeChunk<T>? chunk)
     {
         if (_lock.TryBeginOptimisticRead(out var seq))
         {
             ChunkOrigin(chunkX, chunkY, chunkZ, out var ox, out var oy, out var oz);
+            var cache = _chunkCache;
+            if (cache is not null)
+            {
+                ref readonly var entry = ref cache[ChunkCacheIndex(chunkX, chunkY, chunkZ)];
+                if (entry.Key == MakeChunkCacheKey(chunkX, chunkY, chunkZ))
+                {
+                    var cached = entry.Chunk;
+                    if (cached is not null && _lock.ValidateOptimisticRead(seq))
+                    {
+                        chunk = cached;
+                        return true;
+                    }
+                }
+            }
             if (TryFindOptimistic(ox, oy, oz, out _, out _, out var optChunk) &&
                 _lock.ValidateOptimisticRead(seq))
             {
@@ -368,6 +431,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             if (!ReferenceEquals(_chunks.Span[-old - 2], chunk))
             {
                 _chunks.Span[-old - 2] = chunk;
+                CachePutChunk(chunkX, chunkY, chunkZ, chunk);
                 _revision++;
             }
             return true;
@@ -378,6 +442,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         _chunks.Span[slot] = chunk;
         _residentChunkCount++;
         _root = Replace(_root, Levels, x, y, z, ChunkLevels, -slot - 2);
+        CachePutChunk(chunkX, chunkY, chunkZ, chunk);
         _revision++;
         return true;
     }
@@ -416,6 +481,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         var old = Find(x, y, z, out var oldLevels);
         if (oldLevels >= levels && old == value) return true;
         _root = Replace(_root, Levels, x, y, z, levels, value);
+        CacheInvalidateRegion(x, y, z, levels);
         _revision++;
         return true;
     }
@@ -505,6 +571,26 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             ValidateChannel(channel);
             value = default;
             if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            var cache = _chunkCache;
+            if (cache is not null)
+            {
+                int cl = ChunkLevels;
+                int cx = x >> cl, cy = y >> cl, cz = z >> cl;
+                ref readonly var entry = ref cache[ChunkCacheIndex(cx, cy, cz)];
+                if (entry.Key == MakeChunkCacheKey(cx, cy, cz))
+                {
+                    var cached = entry.Chunk;
+                    if (cached is not null && _lock.ValidateOptimisticRead(seq))
+                    {
+                        int mask = (1 << cl) - 1;
+                        var data = cached.GetChannelSpanUnchecked(channel);
+                        if (!VoxelCodec<T>.TryGetTrusted(data, cl, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                                x & mask, y & mask, z & mask, out value))
+                            GenericOctreeThrowHelper<T>.ThrowMalformed();
+                        return true;
+                    }
+                }
+            }
             if (TryFindOptimistic(x, y, z, out var link, out _, out var chunk) &&
                 _lock.ValidateOptimisticRead(seq))
             {
