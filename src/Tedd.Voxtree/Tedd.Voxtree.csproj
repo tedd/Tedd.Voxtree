@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>3.0.1</Version>
+    <Version>3.1.0</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
     <Description>Compact span-backed voxel octrees with allocation-free queries, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>
@@ -17,8 +17,8 @@
     <PackageProjectUrl>https://github.com/tedd/Tedd.Voxtree</PackageProjectUrl>
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard</PackageTags>
-    <PackageReleaseNotes>Octree.CopyTo expands uint leaves faster in all six linear layouts when all eight values fit in one byte of varint encoding (0–127). The serialized format is unchanged.</PackageReleaseNotes>
+    <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard;simd;avx2;multithreaded</PackageTags>
+    <PackageReleaseNotes>L3-cache-domain-aware adaptive multi-threading (VoxelHardwareTopology, VoxelParallelOptions), scalable striped/SeqLock OctreeWorld concurrency (up to 33.4x faster concurrent reads), 128-shard DeferredChunkStore with parallel repackaging (up to 29.8x), single-pass pooled octree builds (up to 19.1x), AVX2/Vector128 decode and DenseVoxel layout conversion (up to 20.5x / 100+ GB/s), O(1) 2-way WorldEntity chunk lookup cache (3.2x-5.2x), and parallel pooled ChunkStorage saves (6.8x, -94% allocations). All serialized formats remain 100% compatible.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

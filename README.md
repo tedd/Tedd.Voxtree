@@ -33,10 +33,10 @@ performance must be measured on the deployment hardware.
 dotnet add package Tedd.Voxtree
 ```
 
-To reference version 3.0.0, add this entry to your project.
+To reference version 3.1.0, add this entry to your project.
 
 ```xml
-<PackageReference Include="Tedd.Voxtree" Version="3.0.0" />
+<PackageReference Include="Tedd.Voxtree" Version="3.1.0" />
 ```
 
 ## Supported capabilities
@@ -49,13 +49,13 @@ To reference version 3.0.0, add this entry to your project.
 | Multi-channel chunks | Immutable `OctreeChunk`/`OctreeChunk<T>` snapshots, selective channel rebuilds, full chunk packets, and borrowed channel encodings |
 | Intensive editing | `HotOctreeChunk`/`HotOctreeChunk<T>` retain channel-major dense Morton data and re-encode once on commit |
 | Sparse editing | `DeferredOctreeChunk`/`DeferredOctreeChunk<T>` retain pooled point edits; `DeferredChunkStore` tracks and synchronizes scheduled repackaging |
-| Bounded sparse worlds | `OctreeWorld`/`OctreeWorld<T>` distinguish unloaded, known-empty, and resident regions; support cross-chunk queries, extraction, manifests, fixed capacities, and caller-owned workspace |
-| Unbounded worlds | `WorldEntity`/`WorldEntity<T>` route signed 64-bit coordinates to power-of-two chunks with shifts and use a small LRU-assisted lookup cache before the chunk dictionary |
-| Persistence and residency | Automatic on-demand loads, clean implicit-zero chunks, dirty tracking, atomic saves, dirty flush on unload, `SaveAllChunks`, access sequencing, and a dynamic soft resident-byte target |
+| Bounded sparse worlds | `OctreeWorld`/`OctreeWorld<T>` distinguish unloaded, known-empty, and resident regions; support lock-free optimistic SeqLock reads, striped reader locks, parallel cross-chunk queries/extraction, manifests, fixed capacities, and caller-owned workspace |
+| Unbounded worlds | `WorldEntity`/`WorldEntity<T>` route signed 64-bit coordinates to power-of-two chunks with shifts and use an O(1) 64-slot 2-way lookup cache before the chunk dictionary |
+| Persistence and residency | Automatic on-demand loads, clean implicit-zero chunks, dirty tracking, atomic saves, dirty flush on unload, parallel pooled `SaveAllChunks`, access sequencing, and a dynamic soft resident-byte target |
 | Compression | Direct chunk packets, Brotli, Deflate, GZip, ZLib, and Zstandard; the .NET 11 Zstandard codec is the default |
 | LOD | Application-generated power-of-two LOD layers with shift-based addressing, independent residency, and independent disk namespaces |
 | Locality caches | Owned and caller-backed neighborhood windows with incremental slab refresh and explicit revision/invalidation control |
-| Concurrency | Immutable chunk publication, lock-free owned-tree replacement, thread-safe bounded worlds, and amortized read/write batch scopes |
+| Concurrency & hardware adaptation | Immutable chunk publication, lock-free owned-tree replacement, striped/SeqLock `OctreeWorld`, 128-shard `DeferredChunkStore`, and L3-cache-domain-aware adaptive parallelism (`VoxelHardwareTopology`, `VoxelParallelOptions`) |
 | Generic values | Core voxel, chunk, neighborhood, query, and world APIs have exact-bit generic forms for unmanaged values whose size is 1, 2, 4, 8, or 16 bytes |
 
 The library does not generate LOD data, select an LOD, simulate moving entities,
@@ -97,13 +97,11 @@ uint material = world.Get(channel: 0, x: -1, y: 7, z: 64);
 ```
 
 `WorldEntity.Chunks` is a read-only view of its base-layer chunk dictionary;
-`ResidentChunks` includes base and LOD addresses. Point and
-chunk reads first consult a hash-indexed cache of the ten most recently used
-chunks. This improves highly local reads; cold misses still fall back to the
-dictionary and cost more than a direct dictionary miss. `SetChunk`,
-`TryGetChunk`, `RemoveChunk`, and `Chunks` use chunk coordinates; `Get`,
-`TryGet`, and `ResolveCoordinates` use global voxel coordinates.
-`WorldEntity` is not thread-safe.
+`ResidentChunks` includes base and LOD addresses. Point and chunk reads first
+consult an O(1) 64-slot 2-way set-associative cache before falling back to the
+backing dictionary. `SetChunk`, `TryGetChunk`, `RemoveChunk`, and `Chunks` use
+chunk coordinates; `Get`, `TryGet`, and `ResolveCoordinates` use global voxel
+coordinates. `WorldEntity` is not thread-safe.
 
 Edit-intensive chunks can be promoted to exclusively owned, channel-major dense
 Morton storage. Repeated edits then avoid repeated octree decode/rebuild cycles:
@@ -856,12 +854,14 @@ The package 2.0 encoding contract is not compatible with the archived package
 are also intentionally distinct. Validate persisted data before use and rebuild
 incompatible data from its dense source.
 
-## Concurrency
+## Concurrency and L3-aware adaptive parallelism
 
-`OctreeWorld` synchronizes reads with a shared `ReaderWriterLockSlim` and writes
-with an exclusive lock. Individual queries, including multi-channel extraction,
-see one consistent world state. Use batches for consistency across several calls
-and to amortize lock acquisition:
+`OctreeWorld` synchronizes reads using 64 cache-line-padded reader lock stripes
+combined with optimistic lock-free SeqLock point reads, and serializes writes
+with an exclusive write lock. Uncontended and multi-threaded reads avoid shared
+cache-line bouncing across cores and CCDs while preserving consistent snapshots
+and exact `LockRecursionException` semantics. Use batches for consistency across
+several calls and to amortize synchronization:
 
 ```csharp
 using (world.BeginReadBatch())
@@ -921,6 +921,81 @@ suitable when contiguous scans or edits justify expanding every voxel.
 
 For dirty-block coalescing and publication scheduling, see
 [threading and deferred updates](docs/BULK_STREAMING.md#threading-and-deferred-updates).
+
+### Hardware topology discovery and dynamic load adaptation
+
+Bulk parallel operations (`Octree` `levels >= 6` build/decode, multi-channel
+`OctreeChunk.FromDense`/`CopyBlockTo`, `DenseVoxel.Convert`, `OctreeWorld`
+cross-chunk `CopyBlockTo`/`TryCountMatches`, `DeferredChunkStore.Repackage`,
+and `WorldEntity.SaveAllChunks`) execute on a persistent zero-allocation worker
+pool guided by runtime CPU topology discovery:
+
+- `VoxelHardwareTopology.Current` discovers physical cores, SMT siblings, hybrid
+  P/E-core efficiency classes, asymmetric L3 cache sizes (e.g. dual-CCD X3D),
+  and last-level (L3) cache domains via Windows
+  `GetLogicalProcessorInformationEx(RelationCache)` / `RelationProcessorCore`
+  (intersected with `GetProcessAffinityMask` and supporting >64-CPU processor
+  groups) or Linux `/sys/devices/system/cpu`.
+- When `BitOperations.PopCount(lastL3Mask) >= shardCount`, shard workers are
+  confined to the **last L3 cache domain**, avoiding Core 0 DPC/IRQ jitter and
+  cross-CCD Infinity Fabric coherence bouncing. Larger jobs spill cleanly to
+  earlier L3 domains (keeping Core 0 last).
+- Under `VoxelThreadPlacementMode.Adaptive` (the default) with
+  `VoxelParallelOptions.DynamicLoadAdaptation = true`, sustained contention or
+  helper starvation on the confined L3 domain dynamically widens worker affinity
+  across all available L3 domains (`VoxelParallelOptions.IsDynamicallyWidened`)
+  and contracts back with hysteresis once external load subsides.
+- Set `VoxelParallelOptions.MaxDegreeOfParallelism = 1` to force strictly
+  single-threaded inline execution, or adjust `VoxelParallelOptions.PlacementMode`
+  (`Adaptive`, `LastL3Confined`, `FirstL3Confined`, `Unpinned`).
+
+```csharp
+var topology = VoxelHardwareTopology.Current;
+if (topology.TryGetLastL3Confinement(shardCount: 8, out ushort group, out ulong mask))
+{
+    // Confined to the last L3 domain (e.g. CCD1 0xFFFF0000 on a dual-CCD Ryzen 9 5950X).
+}
+
+VoxelParallelOptions.PlacementMode = VoxelThreadPlacementMode.Adaptive;
+VoxelParallelOptions.DynamicLoadAdaptation = true;
+```
+
+## 3.1.0 performance benchmarks
+
+Measured with DotNetLab across **10 independent fresh-process randomized blocks**
+comparing clean baseline `3.0.1` (`e353bd2`) against `3.1.0` (`3460e65`) on an
+AMD Ryzen 9 5950X (16 physical cores / 32 logical threads, 2× 32 MiB L3 CCDs,
+Windows x64, `.NET 11.0.1` Release, `affinity_mode: "none"`, independent oracle
+validation on every scenario):
+
+| Workload | 3.0.1 (mean) | 3.1.0 (mean) | Speedup | Alloc Δ / op |
+| --- | ---: | ---: | ---: | ---: |
+| `OctreeWorld.Get` 16-thread concurrent reads (32,768 reads) | 6.353 ms | 0.190 ms | **33.42×** | 0 B |
+| `DeferredChunkStore.Repackage` (64 dirty 32³ 4-ch chunks) | 83.866 ms | 2.817 ms | **29.78×** | **-92.1%** (-2.97 MB) |
+| `DenseVoxel.Convert` 128³ Linear XYZ → Linear XZY | 3.445 ms | 0.168 ms | **20.46×** (99.6 GB/s) | 0 B |
+| `Octree` build 128³ Linear (`levels = 7`) | 18.387 ms | 0.961 ms | **19.14×** | 0 B |
+| `OctreeChunk.CopyBlockTo` 8 channels × 32³ | 2.383 ms | 0.155 ms | **15.39×** | 0 B |
+| `DeferredChunkStore` 8-thread concurrent `Set` + `Get` | 1.086 ms | 0.074 ms | **14.72×** | 0 B |
+| `OctreeWorld.CopyBlockTo` 64³ × 4 channels (cross-chunk) | 10.379 ms | 0.797 ms | **13.02×** | +32 B |
+| `OctreeWorld.Get` 8-thread concurrent reads (32,768 reads) | 4.290 ms | 0.353 ms | **12.16×** | 0 B |
+| `Octree` build 128³ Morton (`levels = 7`) | 6.667 ms | 0.549 ms | **12.15×** | 0 B |
+| `OctreeChunk.FromDense` 8 channels × 32³ | 4.261 ms | 0.495 ms | **8.61×** (18.1× geom) | **-87.1%** (-86.8 KB) |
+| `DenseVoxel.Convert` 128³ Linear XYZ → Morton | 1.401 ms | 0.164 ms | **8.56×** (102.5 GB/s) | 0 B |
+| `Octree.CopyTo` 128³ Linear (`levels = 7`) | 2.876 ms | 0.372 ms | **7.73×** | 0 B |
+| `WorldEntity.SaveAllChunks` 16 dirty 32³ 4-ch chunks (Zstd) | 34.063 ms | 5.008 ms | **6.80×** | **-94.1%** (-1.89 MB) |
+| `OctreeWorld` 14 readers + 2 writers concurrent mixed | 1.677 ms | 0.275 ms | **6.09×** | 0 B |
+| `Octree.CopyTo` 128³ Morton (`levels = 7`) | 3.517 ms | 0.696 ms | **5.05×** | 0 B |
+| `OctreeWorld.TryCountMatches` 128³ (64 chunks) | 1.468 ms | 0.422 ms | **3.48×** | 0 B |
+| `WorldEntity.Get` 4,096 lookups across 12 chunks | 157.8 µs | 49.9 µs | **3.16×** | 0 B |
+| `Octree.CountMatches` 128³ masked filter | 490.1 µs | 238.8 µs | **2.05×** | 0 B |
+| `Octree.Get` 8,192 random point reads (32³ tree) | 610.4 µs | 334.5 µs | **1.82×** | 0 B |
+| `DeferredChunkStore` 16-thread concurrent `Set` + `Get` | 1.058 ms | 0.636 ms | **1.66×** (10.99× sparse) | 0 B |
+| `OctreeLookup.Get` 8,192 random reads (32³ lookup) | 130.3 µs | 115.5 µs | **1.13×** (-11.4%) | 0 B |
+
+**L3 placement, tail latency, and dynamic load adaptation (Ryzen 9 5950X, 2× 32 MiB L3):**
+- **8-shard `OctreeChunk.FromDense` tail latency (`N = 150`):** `LastL3Confined` (CCD1 `0xFFFF0000`) achieved mean `198.8 µs` (**-34.1%** vs `Unpinned` `301.6 µs`, **-16.1%** vs `FirstL3Confined`/Core 0 `237.0 µs`), p95 `229.7 µs` (**-43.8%** vs `408.9 µs`), and p99 `835.5 µs` (**-32.6%** vs `1,240.1 µs`). `Adaptive` achieved p95 `219.7 µs` (**-46.3%**).
+- **Single-L3 vs cross-CCD bandwidth (`DenseVoxel.Convert` XZY 128³, 16 MiB working set):** Confining up to `PopCount(lastL3Mask)` (16) threads inside CCD1 reached `p50 = 74.0 µs` (**226.7 GB/s** shared L3 bandwidth) vs `125.1 µs` when split across both CCDs.
+- **Loaded-host dynamic widening:** Under 16 `AboveNormal` co-tenant threads saturating CCD1, `Adaptive` triggered `IsDynamicallyWidened = true` and cut p50 latency in half (`2,629.5 µs → 1,317.8 µs`), then contracted back to CCD1 (`IsDynamicallyWidened = false`) after load subsided.
 
 ## Fluid snapshot performance
 

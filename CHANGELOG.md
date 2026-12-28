@@ -2,6 +2,62 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.1.0
+
+### Added
+
+- `VoxelHardwareTopology` and `VoxelL3Domain` runtime CPU topology discovery via
+  `GetLogicalProcessorInformationEx(RelationCache)` and `RelationProcessorCore`
+  on Windows (with Intel hybrid `EfficiencyClass`, AMD X3D asymmetric L3 cache
+  size, multi-group `GROUP_AFFINITY`, and `GetProcessAffinityMask` intersection)
+  plus `/sys` discovery on Linux. `TryGetLastL3Confinement` confines shard
+  threads to the last L3 cache domain whenever `BitOperations.PopCount(mask) >= shardCount`,
+  avoiding Core 0 DPC jitter and cross-CCD interconnect coherence bouncing.
+- `VoxelParallelOptions` and `VoxelThreadPlacementMode` (`Adaptive`,
+  `LastL3Confined`, `FirstL3Confined`, `Unpinned`) controlling Voxtree's
+  persistent zero-allocation L3-aware worker pool, `MaxDegreeOfParallelism`
+  (set `1` for strictly single-threaded inline execution), and
+  `DynamicLoadAdaptation` / `IsDynamicallyWidened` hysteresis widening under
+  external host load.
+
+### Performance
+
+- **`OctreeWorld` / `OctreeWorld<T>` scalable concurrency:** Replaced
+  `ReaderWriterLockSlim` with 64 cache-line-padded reader lock stripes plus
+  optimistic lock-free SeqLock reads, cached backing channel arrays, and
+  parallel cross-chunk `CopyBlockTo` and `TryCountMatches` (up to **33.4×**
+  faster 16-thread concurrent reads, **13.0×** faster `CopyBlockTo`, **6.1×**
+  faster mixed 14R/2W traffic, 0 B warm-path allocations).
+- **`DeferredChunkStore` / `DeferredChunkStore<T>` sharding and repackaging:**
+  Hardware-adapted 128-shard cache-line-padded `System.Threading.Lock` striping,
+  per-shard chunk MRU cache, `SparseVoxelEdits` last-index MRU cache, and
+  L3-aware parallel `Repackage` (up to **29.8×** faster 64-chunk repackage with
+  **-92.1%** fewer allocations, **14.7×** faster 8-thread concurrent `Set`/`Get`).
+- **Octree codec, builds, decode, and point queries:** 8-byte `ulong` prefix
+  fast path and `Vector128.ExtractMostSignificantBits` + `BLSR`/`TZCNT` varint
+  skipping (**1.8×** faster single-thread point reads), single-pass pooled
+  `BuildOwned` with level-1 `ulong` leaf packing and parallel 8-octant /
+  multi-channel builds (**19.1×** faster 128³ Linear build, **12.2×** faster
+  Morton build), AVX2 `VPMOVZXBD`+`VPERMD` Morton decode and direct linear
+  delegation (**15.4×** faster 8-channel `CopyBlockTo`, **7.7×** faster 128³
+  `CopyTo`), 4-accumulator AVX2 `MaskedVoxelSearch<T>.Count` (**2.1×**), and
+  bounds-free `nuint` `OctreeLookup` traversal.
+- **`DenseVoxel.Convert`:** Cache-tiled 8×8 AVX2 in-register transpose for
+  Linear↔Linear conversions, 4-cube (32-lane) AVX2 Morton interleave/deinterleave,
+  and L3-confined parallel slicing (**20.5×** faster 128³ XYZ→XZY at ~100 GB/s,
+  **8.6×** faster 128³ XYZ→Morton at ~102 GB/s, 0 B allocations).
+- **`WorldEntity` & `ChunkStorage`:** Replaced the 10-entry LRU rebuilding
+  cache in `RecentChunkMap` with an O(1) 64-slot 2-way set-associative cache
+  (**3.2×–5.2×** faster lookups, 0 B allocations), and added pooled
+  single-buffer `ChunkFile.Save` with atomic `File.Move(..., overwrite: true)`
+  and parallel `SaveAllChunks` (**6.8×** faster 16-chunk Zstandard saves with
+  **-94.1%** fewer allocations).
+
+### Compatibility
+
+- All existing public APIs, lock recursion semantics, and serialized formats
+  (v1/v2 octrees, chunk packets, and disk files) remain 100% compatible.
+
 ## 3.0.1
 
 ### Performance

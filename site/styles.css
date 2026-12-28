@@ -902,33 +902,54 @@ h1 em {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
   gap: 2rem;
 }
+.benchmark-table-wide {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 2rem;
+}
+.benchmark-table-wide table,
 .benchmark-grid table {
   width: 100%;
   border-collapse: collapse;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+.benchmark-table-wide caption,
 .benchmark-grid caption {
   text-align: left;
   padding-bottom: 0.75rem;
   font: 700 1.25rem var(--display);
 }
+.benchmark-table-wide :is(th, td),
 .benchmark-grid :is(th, td) {
-  padding: 0.8rem clamp(0.25rem, 1vw, 1rem);
+  padding: 0.75rem clamp(0.35rem, 1vw, 1rem);
   border-bottom: 1px solid var(--line);
 }
+.benchmark-table-wide th:first-child,
 .benchmark-grid th:first-child {
   text-align: left;
 }
+.benchmark-table-wide thead,
 .benchmark-grid thead {
   background: var(--soft);
 }
+.benchmark-table-wide td,
 .benchmark-grid td {
   white-space: nowrap;
 }
+.benchmark-table-wide td.highlight,
 .benchmark-grid td:last-child {
   color: var(--aqua-dark);
   font-weight: 700;
+}
+.benchmark-sub {
+  margin-top: 3rem;
+  padding-top: 3rem;
+  border-top: 1px solid var(--line);
+}
+.benchmark-sub h3 {
+  margin: 0 0 0.75rem;
+  font: 700 1.6rem var(--display);
 }
 .benchmark-notes {
   margin: 2rem 0 0;
