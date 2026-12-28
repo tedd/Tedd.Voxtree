@@ -74,56 +74,45 @@ internal static partial class GenericOctreeCodec<TStorage>
 
     internal static byte[] BuildOwned(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout)
     {
-        // For 8³ through 32³ byte channels, the worst case fits a 64 KiB pool bucket.
-        if (Unsafe.SizeOf<TStorage>() == 1 && layout == DenseVoxelLayout.Morton && levels is >= 3 and <= 5)
-            return BuildMortonBytesOwned(source, levels);
-
-        var plan = CreateBuildPlan(source, levels, layout);
-#if NET10_0_OR_GREATER
-        var encoded = GC.AllocateUninitializedArray<byte>(plan.EncodedLength);
-#else
-        var encoded = new byte[plan.EncodedLength];
-#endif
-
-        if (plan.StorageKind == StorageKind.Uniform)
-        {
-            var writer = new OctreeWriter(encoded, measureOnly: false);
-            if (!writer.WriteValue(plan.UniformValue) || writer.Position != encoded.Length)
-                throw new InvalidOperationException("The octree encoder produced an inconsistent uniform result.");
-            WriteHeader(encoded, levels, StorageKind.Uniform);
-            return encoded;
-        }
-
-        if (plan.StorageKind == StorageKind.Dense)
-        {
-            WriteDense(source, encoded.AsSpan(HeaderSize), levels, layout);
-            WriteHeader(encoded, levels, StorageKind.Dense);
-            return encoded;
-        }
-
-        if (!TryBuild(source, levels, encoded, out var written, layout) || written != encoded.Length)
-            throw new InvalidOperationException("The octree encoder produced an inconsistent tree result.");
-        return encoded;
-    }
-
-    private static byte[] BuildMortonBytesOwned(ReadOnlySpan<TStorage> source, int levels)
-    {
         ValidateSource(source, levels);
-        var prefix = UniformPrefixLength(source);
-        if (prefix == source.Length) return BuildUniformOwned(source[0], levels);
+        DenseVoxel.Validate(layout);
 
-        // Write the canonical representation once. Only the used prefix escapes the pool.
-        var buffer = ArrayPool<byte>.Shared.Rent(GetDenseSize(source.Length));
+        if (levels == 0)
+            return BuildUniformOwned(source[0], 0);
+
+        var denseLength = GetDenseSize(source.Length);
+        if (ValueSize == sizeof(uint) && OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
+            return BuildDenseOwned(source, levels, layout, denseLength);
+
+        var scratch = ArrayPool<byte>.Shared.Rent(denseLength);
         try
         {
-            if (!TryBuildCore(source, levels, buffer, out var written, DenseVoxelLayout.Morton, prefix))
-                throw new InvalidOperationException("The octree encoder exceeded the dense size.");
-            return buffer.AsSpan(0, written).ToArray();
+            if (!TryBuildCore(source, levels, scratch.AsSpan(0, denseLength), out var written, layout, -1))
+                throw new InvalidOperationException("The octree encoder produced an inconsistent result.");
+#if NET10_0_OR_GREATER
+            var encoded = GC.AllocateUninitializedArray<byte>(written);
+#else
+            var encoded = new byte[written];
+#endif
+            scratch.AsSpan(0, written).CopyTo(encoded);
+            return encoded;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(scratch);
         }
+    }
+
+    private static byte[] BuildDenseOwned(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout, int denseLength)
+    {
+#if NET10_0_OR_GREATER
+        var encoded = GC.AllocateUninitializedArray<byte>(denseLength);
+#else
+        var encoded = new byte[denseLength];
+#endif
+        WriteDense(source, encoded.AsSpan(HeaderSize), levels, layout);
+        WriteHeader(encoded, levels, StorageKind.Dense);
+        return encoded;
     }
 
     private static BuildPlan CreateBuildPlan(ReadOnlySpan<TStorage> source, int levels, DenseVoxelLayout layout)
@@ -821,7 +810,15 @@ internal static partial class GenericOctreeCodec<TStorage>
     private static bool IsUniformRegion(ReadOnlySpan<TStorage> source, int start, int size,
         int rowStride, int planeStride)
     {
-        var value = source[start];
+        ref TStorage srcRef = ref MemoryMarshal.GetReference(source);
+        var value = Unsafe.Add(ref srcRef, (nuint)(uint)start);
+        int last = size - 1;
+        if (!Unsafe.Add(ref srcRef, (nuint)(uint)(start + last * planeStride + last * rowStride + last)).Equals(value) ||
+            !Unsafe.Add(ref srcRef, (nuint)(uint)(start + last * rowStride)).Equals(value) ||
+            !Unsafe.Add(ref srcRef, (nuint)(uint)(start + last * planeStride + last)).Equals(value) ||
+            !Unsafe.Add(ref srcRef, (nuint)(uint)(start + (size >> 1) * planeStride + (size >> 1) * rowStride + (size >> 1))).Equals(value))
+            return false;
+
         if (size == rowStride) return IsUniform(source.Slice(start, size * size * size));
         for (var x = 0; x < size; x++)
         {

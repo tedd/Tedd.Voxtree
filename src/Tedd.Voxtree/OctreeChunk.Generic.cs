@@ -113,9 +113,52 @@ public sealed class OctreeChunk<T> where T : unmanaged
         if (values.Length != checked(count * channelCount))
             throw new ArgumentException("Incorrect dense channel count.", nameof(values));
         var channels = new ReadOnlyMemory<byte>[channelCount];
-        for (var index = 0; index < channelCount; index++)
-            channels[index] = VoxelCodec<T>.BuildOwned(values.Slice(index * count, count), levels, layout);
+        if (channelCount >= 2 && (long)count * channelCount >= 32768L &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(channelCount, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            BuildChannelsParallel(values, levels, channelCount, count, layout, channels);
+        }
+        else
+        {
+            for (var index = 0; index < channelCount; index++)
+                channels[index] = VoxelCodec<T>.BuildOwned(values.Slice(index * count, count), levels, layout);
+        }
         return new OctreeChunk<T>(levels, channels);
+    }
+
+    private readonly unsafe struct ChannelBuildState
+    {
+        public readonly T* Values;
+        public readonly int Levels;
+        public readonly int Count;
+        public readonly DenseVoxelLayout Layout;
+
+        public ChannelBuildState(T* values, int levels, int count, DenseVoxelLayout layout)
+        {
+            Values = values; Levels = levels; Count = count; Layout = layout;
+        }
+    }
+
+    private static unsafe void BuildChannelWorker(object? channelsObj, nint statePtr, int ch)
+    {
+        var channels = (ReadOnlyMemory<byte>[])channelsObj!;
+        ref readonly var s = ref Unsafe.AsRef<ChannelBuildState>((void*)statePtr);
+        channels[ch] = VoxelCodec<T>.BuildOwned(new ReadOnlySpan<T>(s.Values + (long)ch * s.Count, s.Count), s.Levels, s.Layout);
+    }
+
+    private static unsafe void BuildChannelsParallel(ReadOnlySpan<T> values, int levels, int channelCount,
+        int count, DenseVoxelLayout layout, ReadOnlyMemory<byte>[] channels)
+    {
+        fixed (T* srcPtr = values)
+        {
+            var state = new ChannelBuildState(srcPtr, levels, count, layout);
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(channelCount, VoxelWorkProfile.ComputeHeavy, &BuildChannelWorker, channels, (nint)(&state));
+#else
+            nint stateAddr = (nint)(&state);
+            VoxelWorkScheduler.Execute(channelCount, VoxelWorkProfile.ComputeHeavy, ch => BuildChannelWorker(channels, stateAddr, ch));
+#endif
+        }
     }
 
     /// <summary>Creates an owned chunk from one uniform value per channel without a dense source.</summary>
