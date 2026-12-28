@@ -13,6 +13,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
     private ushort[]? _shortKeys;
     private int[]? _wideKeys;
     private ulong[]? _present;
+    private int _lastIndex = -1;
 
     internal SparseVoxelEdits(int levels, int channels, int capacity)
     {
@@ -55,9 +56,21 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
         };
     }
 
-    private int Find(int key) => _shortKeys is not null
-        ? _shortKeys.AsSpan(0, Count).IndexOf((ushort)key)
-        : _wideKeys.AsSpan(0, Count).IndexOf(key);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int Find(int key)
+    {
+        int last = _lastIndex;
+        if ((uint)last < (uint)Count)
+        {
+            if (_shortKeys is not null ? _shortKeys[last] == (ushort)key : _wideKeys![last] == key)
+                return last;
+        }
+        int found = _shortKeys is not null
+            ? _shortKeys.AsSpan(0, Count).IndexOf((ushort)key)
+            : _wideKeys.AsSpan(0, Count).IndexOf(key);
+        if (found >= 0) _lastIndex = found;
+        return found;
+    }
 
     internal bool TryGet(int channel, int key, out T value)
     {
@@ -84,6 +97,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
             else _wideKeys![index] = key;
             Count++;
         }
+        _lastIndex = index;
         values[index] = value;
         _present![channel * _wordsPerChannel + (index >> 6)] |= 1UL << (index & 63);
         return true;
@@ -132,6 +146,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
             _present!.AsSpan(0, checked(_values.Length * _wordsPerChannel)).Clear();
             _values[channel] = null;
             Count = 0;
+            _lastIndex = -1;
             ArrayPool<T>.Shared.Return(removed);
             return;
         }
@@ -166,6 +181,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
         _present = present;
         _values[channel] = null;
         Count = write;
+        _lastIndex = -1;
         ArrayPool<ulong>.Shared.Return(previousPresent);
         ArrayPool<T>.Shared.Return(removed);
     }
@@ -184,5 +200,6 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
             _values[channel] = null;
         }
         Count = 0;
+        _lastIndex = -1;
     }
 }

@@ -41,7 +41,7 @@ public sealed class DeferredChunkStore : IDisposable
 
     private static int ComputeShardCount()
     {
-        int target = Math.Max(16, Math.Min(128, VoxelHardwareTopology.Current.LogicalProcessorCount * 2));
+        int target = Math.Max(32, Math.Min(256, VoxelHardwareTopology.Current.LogicalProcessorCount * 4));
         int p = 1;
         while (p < target) p <<= 1;
         return p;
@@ -78,6 +78,8 @@ public sealed class DeferredChunkStore : IDisposable
             var chunks = shard.Chunks ??= new Dictionary<ChunkAddress, DeferredOctreeChunk>();
             if (chunks.TryGetValue(address, out var previous)) previous.Dispose();
             chunks[address] = replacement;
+            shard.LastAddress = address;
+            shard.LastChunk = replacement;
             if (shard.Pending is not null && shard.Pending.Remove(address))
                 Volatile.Write(ref shard.PendingCount, shard.Pending.Count);
         }
@@ -323,6 +325,8 @@ public sealed class DeferredChunkStore : IDisposable
             if (shard.Chunks is null || !shard.Chunks.TryGetValue(address, out var chunk)) return false;
             chunk.Dispose();
             shard.Chunks.Remove(address);
+            if (shard.LastChunk is not null && shard.LastAddress == address)
+                shard.LastChunk = null;
             if (shard.Pending is not null && shard.Pending.Remove(address))
                 Volatile.Write(ref shard.PendingCount, shard.Pending.Count);
             return true;
@@ -346,6 +350,7 @@ public sealed class DeferredChunkStore : IDisposable
                     shard.Chunks.Clear();
                 }
                 shard.Pending?.Clear();
+                shard.LastChunk = null;
                 Volatile.Write(ref shard.PendingCount, 0);
             }
         }
@@ -367,8 +372,20 @@ public sealed class DeferredChunkStore : IDisposable
     private DeferredOctreeChunk Find(Shard shard, ChunkAddress address)
     {
         ThrowIfDisposed();
+        if (shard.LastChunk is { } cached && shard.LastAddress == address)
+            return cached;
+        return FindSlow(shard, address);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static DeferredOctreeChunk FindSlow(Shard shard, ChunkAddress address)
+    {
         if (shard.Chunks is not null && shard.Chunks.TryGetValue(address, out var chunk))
+        {
+            shard.LastAddress = address;
+            shard.LastChunk = chunk;
             return chunk;
+        }
         return ThrowChunkNotFound(address);
     }
 
@@ -399,6 +416,8 @@ public sealed class DeferredChunkStore : IDisposable
 #endif
         public Dictionary<ChunkAddress, DeferredOctreeChunk>? Chunks;
         public HashSet<ChunkAddress>? Pending;
+        public DeferredOctreeChunk? LastChunk;
+        public ChunkAddress LastAddress;
         public int PendingCount;
         private long _pad8, _pad9, _pad10, _pad11, _pad12, _pad13, _pad14, _pad15;
     }
