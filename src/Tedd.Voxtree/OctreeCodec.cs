@@ -899,11 +899,11 @@ internal static class OctreeCodec
             ? v : OctreeThrowHelper.ThrowMalformed();
     }
 
-    // Compact, zero-prolog-zeroing, zero-vzeroupper trusted tree traversal (inlines cleanly into OctreeSpan.Get & OctreeWorld.Get!).
+    // Standalone zero-spill, zero-prolog-zeroing, zero-vzeroupper trusted tree traversal (JIT-03b, SIMD-06).
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static uint GetTreeTrusted(ref byte bodyRef, int dataLength, int levels, int x, int y, int z)
     {
         int bodyLen = dataLength - 1;
@@ -928,22 +928,29 @@ internal static class OctreeCodec
 
         for (int bit = levels - 1; bit >= 0; bit--)
         {
-            int nodeStart = nodeOffset;
-            int cursor = nodeStart + 1;
-            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeStart);
+            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+            int cursor = nodeOffset + 1;
             int child = (int)(path >> 29);
             path <<= 3;
 
-            uint token;
-            if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
+            if (uniformMask == byte.MaxValue && BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
             {
                 ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
-                int shift = child << 3;
-                if ((packed & (0x8080808080808080UL >> (56 - shift))) == 0)
-                {
-                    token = (byte)(packed >> shift);
-                    goto HaveToken;
-                }
+                if ((packed & 0x8080808080808080UL) == 0)
+                    return (byte)(packed >> (child << 3));
+            }
+
+            uint token;
+            if (child == 0)
+            {
+                byte b0 = Unsafe.Add(ref bodyRef, (nuint)(uint)cursor);
+                if ((sbyte)b0 >= 0) { token = b0; goto HaveToken; }
+                byte b1 = Unsafe.Add(ref bodyRef, (nuint)(uint)(cursor + 1));
+                if ((sbyte)b1 >= 0) { token = (uint)(b0 & 0x7fu) | ((uint)b1 << 7); goto HaveToken; }
+                long wide = ReadVarUIntAtSlow(ref bodyRef, bodyLen, cursor);
+                if (wide < 0) return OctreeThrowHelper.ThrowMalformed();
+                token = (uint)wide;
+                goto HaveToken;
             }
 
 #if NET10_0_OR_GREATER
@@ -984,10 +991,10 @@ internal static class OctreeCodec
             if ((uniformMask & (1 << child)) != 0)
                 return token;
 
-            if (bit == 0 || token == 0 || token > (uint)(nodeStart - HeaderSize))
+            if (bit == 0 || token == 0 || token > (uint)(nodeOffset - HeaderSize))
                 return OctreeThrowHelper.ThrowMalformed();
 
-            nodeOffset = nodeStart - (int)token;
+            nodeOffset -= (int)token;
         }
 
         return OctreeThrowHelper.ThrowMalformed();
