@@ -216,13 +216,30 @@ public sealed class VoxelHardwareTopology
 
         if (mode == VoxelThreadPlacementMode.FirstL3Confined)
         {
-            ref readonly var first = ref DomainsArray[0];
-            ulong m = first.LogicalMask;
-            if (PopCount(m) >= maxWorkers)
+            int assignedFirst = 0;
+            for (int d = 0; d < DomainsArray.Length && assignedFirst < maxWorkers; d++)
             {
-                for (int i = 0; i < maxWorkers; i++) result[i] = (first.ProcessorGroup, m);
-                return result;
+                ref readonly var dom = ref DomainsArray[d];
+                int cap = Math.Max(1, dom.LogicalThreadCount);
+                for (int k = 0; k < cap && assignedFirst < maxWorkers; k++)
+                    result[assignedFirst++] = (dom.ProcessorGroup, dom.LogicalMask);
             }
+            return result;
+        }
+
+        if (mode == VoxelThreadPlacementMode.LastL3Confined)
+        {
+            // Confine up to PopCount(lastL3Mask) workers strictly inside the last L3 domain before spilling.
+            int assignedLast = 0;
+            for (int d = DomainsArray.Length - 1; d >= 0 && assignedLast < maxWorkers; d--)
+            {
+                ref readonly var dom = ref DomainsArray[d];
+                ulong mask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
+                int cap = Math.Max(1, PopCount(mask));
+                for (int k = 0; k < cap && assignedLast < maxWorkers; k++)
+                    result[assignedLast++] = (dom.ProcessorGroup, mask);
+            }
+            return result;
         }
 
         // Rule: when last L3 domain has enough logical threads (PopCount(mask) >= shardCount),
