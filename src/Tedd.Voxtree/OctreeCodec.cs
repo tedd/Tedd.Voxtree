@@ -25,6 +25,24 @@ internal static class OctreeCodec
     private const byte LevelMask = 0x3c;
     private const byte StorageKindMask = 0x03;
 
+    // 512-entry 3-bit-spread table (2 KiB, L1-resident): maps coordinate c in 0..511 to interleaved Z-order bits.
+    internal static readonly uint[] Spread3 = CreateSpread3Table();
+
+    private static uint[] CreateSpread3Table()
+    {
+        var table = new uint[512];
+        for (uint i = 0; i < 512; i++)
+        {
+            uint x = i;
+            x = (x | (x << 16)) & 0x030000FFu;
+            x = (x | (x << 8)) & 0x0300F00Fu;
+            x = (x | (x << 4)) & 0x030C30C3u;
+            x = (x | (x << 2)) & 0x09249249u;
+            table[i] = x;
+        }
+        return table;
+    }
+
     internal static void ValidateLevels(int levels)
     {
         if ((uint)levels > Octree.MaxLevels)
@@ -948,6 +966,297 @@ internal static class OctreeCodec
             nodeOffset = nodeStart - (int)token;
         }
         return false;
+    }
+
+    // Incremental O(edits * levels) post-order subtree patcher (ALG-01, ALG-06):
+    // Unchanged child subtrees are contiguous byte ranges with strictly relative backward offsets,
+    // so they are blitted verbatim via memcpy while only edited root-to-leaf paths are rewritten.
+    internal static byte[]? TryPatchSparse(ReadOnlySpan<byte> source, int levels,
+        SparseVoxelEdits<uint> edits, int channel)
+    {
+        if (GetStorageKindUnchecked(source) != StorageKind.Tree ||
+            levels < 3 || edits.Count == 0 || edits.Count > 256 ||
+            edits.Count > GetVoxelCount(levels) / 32)
+            return null;
+
+        Span<int> paths = stackalloc int[edits.Count];
+        Span<uint> values = stackalloc uint[edits.Count];
+        var spread = Spread3;
+        int mask = (1 << levels) - 1;
+        int shiftX = levels * 2;
+        int count = 0;
+
+        for (int i = 0; i < edits.Count; i++)
+        {
+            if (!edits.HasValue(channel, i)) continue;
+            int key = edits.Key(i);
+            int path = (int)((spread[key >> shiftX] << 2) | (spread[(key >> levels) & mask] << 1) | spread[key & mask]);
+            uint val = edits.Value(channel, i);
+            int j = count++;
+            while (j > 0 && paths[j - 1] > path)
+            {
+                paths[j] = paths[j - 1];
+                values[j] = values[j - 1];
+                j--;
+            }
+            paths[j] = path;
+            values[j] = val;
+        }
+
+        if (count == 0)
+            return null;
+
+        int denseLength = GetDenseSize(GetVoxelCount(levels));
+        int cap = Math.Min(denseLength, checked(source.Length + count * levels * MaximumNodeSize + 64));
+        byte[]? rented = null;
+        Span<byte> scratch = cap <= 1024
+            ? stackalloc byte[cap]
+            : (rented = ArrayPool<byte>.Shared.Rent(cap));
+        try
+        {
+            var body = source[..^1];
+            int rootOffset = body.Length - source[^1];
+            var writer = new OctreeWriter(scratch.Slice(0, cap), startPosition: HeaderSize, limit: Math.Min(cap, denseLength));
+
+            if (!PatchTreeSubtree(body, rootOffset, HeaderSize, levels, paths[..count], values[..count],
+                    ref writer, out var root))
+                return null;
+
+            if (root.IsUniform)
+            {
+                if (!writer.WriteVarUInt(root.Value) || writer.Position >= denseLength)
+                    return null;
+                WriteHeader(scratch, levels, StorageKind.Uniform);
+            }
+            else
+            {
+                int rootLen = writer.Position - root.NodeOffset;
+                if ((uint)(rootLen - MinimumNodeSize) > MaximumNodeSize - MinimumNodeSize ||
+                    !writer.WriteByte((byte)rootLen) || writer.Position >= denseLength)
+                    return null;
+                WriteHeader(scratch, levels, StorageKind.Tree);
+            }
+
+            int total = writer.Position;
+#if NET10_0_OR_GREATER
+            var encoded = GC.AllocateUninitializedArray<byte>(total);
+#else
+            var encoded = new byte[total];
+#endif
+            scratch[..total].CopyTo(encoded);
+            return encoded;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SkipNodeHeader(ReadOnlySpan<byte> body, int nodeOffset)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int cursor = nodeOffset + 1;
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0)
+                return cursor + 8;
+        }
+        for (int c = 0; c < 8; c++)
+        {
+            while ((sbyte)Unsafe.Add(ref bodyRef, (nuint)(uint)cursor++) < 0) { }
+        }
+        return cursor;
+    }
+
+    private static bool PatchTreeSubtree(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int subtreeStart,
+        int level,
+        scoped ReadOnlySpan<int> paths,
+        scoped ReadOnlySpan<uint> values,
+        ref OctreeWriter writer,
+        out SubtreeResult result)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int cursor = nodeOffset;
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)cursor++);
+        Span<uint> tokens = stackalloc uint[8];
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0)
+            {
+                tokens[0] = (byte)packed;
+                tokens[1] = (byte)(packed >> 8);
+                tokens[2] = (byte)(packed >> 16);
+                tokens[3] = (byte)(packed >> 24);
+                tokens[4] = (byte)(packed >> 32);
+                tokens[5] = (byte)(packed >> 40);
+                tokens[6] = (byte)(packed >> 48);
+                tokens[7] = (byte)(packed >> 56);
+                goto TokensReady;
+            }
+        }
+        for (int c = 0; c < 8; c++)
+        {
+            if (!TryReadVarUInt(body, ref cursor, out tokens[c]))
+            {
+                result = default;
+                return false;
+            }
+        }
+
+    TokensReady:
+        int outSubtreeStart = writer.Position;
+        int childStart = subtreeStart;
+        int editCursor = 0;
+        int shift = (level - 1) * 3;
+        Span<SubtreeResult> children = stackalloc SubtreeResult[8];
+
+        for (int c = 0; c < 8; c++)
+        {
+            int editStart = editCursor;
+            while (editCursor < paths.Length && ((paths[editCursor] >> shift) & 7) == c)
+                editCursor++;
+            int editLen = editCursor - editStart;
+
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (editLen == 0)
+                {
+                    children[c] = SubtreeResult.Uniform(tokens[c]);
+                }
+                else if (level == 1)
+                {
+                    children[c] = SubtreeResult.Uniform(values[editStart]);
+                }
+                else if (!BuildSparseSubtree(paths.Slice(editStart, editLen), values.Slice(editStart, editLen),
+                             tokens[c], level - 1, ref writer, out children[c]))
+                {
+                    result = default;
+                    return false;
+                }
+                continue;
+            }
+
+            int childNodeOffset = nodeOffset - (int)tokens[c];
+            int childEnd = SkipNodeHeader(body, childNodeOffset);
+
+            if (editLen == 0)
+            {
+                int sliceLen = childEnd - childStart;
+                int dstSubStart = writer.Position;
+                if (!writer.WriteBytes(body.Slice(childStart, sliceLen)))
+                {
+                    result = default;
+                    return false;
+                }
+                children[c] = SubtreeResult.Node(dstSubStart + (childNodeOffset - childStart));
+            }
+            else if (!PatchTreeSubtree(body, childNodeOffset, childStart, level - 1,
+                         paths.Slice(editStart, editLen), values.Slice(editStart, editLen),
+                         ref writer, out children[c]))
+            {
+                result = default;
+                return false;
+            }
+
+            childStart = childEnd;
+        }
+
+        // Canonical collapse check: edits may have made all 8 children uniform with the same value.
+        if (children[0].IsUniform)
+        {
+            uint v0 = children[0].Value;
+            if (children[1].IsUniform && children[1].Value == v0 &&
+                children[2].IsUniform && children[2].Value == v0 &&
+                children[3].IsUniform && children[3].Value == v0 &&
+                children[4].IsUniform && children[4].Value == v0 &&
+                children[5].IsUniform && children[5].Value == v0 &&
+                children[6].IsUniform && children[6].Value == v0 &&
+                children[7].IsUniform && children[7].Value == v0)
+            {
+                writer.Rewind(outSubtreeStart);
+                result = SubtreeResult.Uniform(v0);
+                return true;
+            }
+        }
+
+        return WriteNode(children, ref writer, out result);
+    }
+
+    private static bool BuildSparseSubtree(
+        scoped ReadOnlySpan<int> paths,
+        scoped ReadOnlySpan<uint> values,
+        uint background,
+        int level,
+        ref OctreeWriter writer,
+        out SubtreeResult result)
+    {
+        if (paths.IsEmpty)
+        {
+            result = SubtreeResult.Uniform(background);
+            return true;
+        }
+        if (level == 0)
+        {
+            result = SubtreeResult.Uniform(values[0]);
+            return true;
+        }
+
+        // Fast check if every edit matches background.
+        bool anyDiff = false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] != background) { anyDiff = true; break; }
+        }
+        if (!anyDiff)
+        {
+            result = SubtreeResult.Uniform(background);
+            return true;
+        }
+
+        int outSubtreeStart = writer.Position;
+        int shift = (level - 1) * 3;
+        Span<SubtreeResult> children = stackalloc SubtreeResult[8];
+        children.Fill(SubtreeResult.Uniform(background));
+
+        int start = 0;
+        while (start < paths.Length)
+        {
+            int c = (paths[start] >> shift) & 7;
+            int end = start + 1;
+            while (end < paths.Length && ((paths[end] >> shift) & 7) == c) end++;
+            if (!BuildSparseSubtree(paths.Slice(start, end - start), values.Slice(start, end - start),
+                    background, level - 1, ref writer, out children[c]))
+            {
+                result = default;
+                return false;
+            }
+            start = end;
+        }
+
+        if (children[0].IsUniform)
+        {
+            uint v0 = children[0].Value;
+            if (children[1].IsUniform && children[1].Value == v0 &&
+                children[2].IsUniform && children[2].Value == v0 &&
+                children[3].IsUniform && children[3].Value == v0 &&
+                children[4].IsUniform && children[4].Value == v0 &&
+                children[5].IsUniform && children[5].Value == v0 &&
+                children[6].IsUniform && children[6].Value == v0 &&
+                children[7].IsUniform && children[7].Value == v0)
+            {
+                writer.Rewind(outSubtreeStart);
+                result = SubtreeResult.Uniform(v0);
+                return true;
+            }
+        }
+
+        return WriteNode(children, ref writer, out result);
     }
 
     internal static bool TryCopyTo(
@@ -1877,6 +2186,19 @@ internal static class OctreeCodec
         internal int Position { get; private set; }
 
         internal void Rewind(int position) => Position = position;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool WriteBytes(ReadOnlySpan<byte> bytes)
+        {
+            int pos = Position;
+            int len = bytes.Length;
+            if ((long)pos + len > _limit)
+                return false;
+            if (!_measureOnly && len > 0)
+                bytes.CopyTo(_destination.Slice(pos, len));
+            Position = pos + len;
+            return true;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool WriteByte(byte value)

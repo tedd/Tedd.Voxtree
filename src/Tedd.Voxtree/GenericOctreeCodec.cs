@@ -1008,6 +1008,14 @@ internal static partial class GenericOctreeCodec<TStorage>
         internal int Position { get; private set; }
         internal void Rewind(int position) => Position = position;
 
+        internal bool WriteBytes(ReadOnlySpan<byte> bytes)
+        {
+            if ((long)Position + bytes.Length > _limit) return false;
+            if (!_measureOnly && bytes.Length > 0) bytes.CopyTo(_destination.Slice(Position, bytes.Length));
+            Position += bytes.Length;
+            return true;
+        }
+
         internal bool WriteByte(byte value)
         {
             if (Position == int.MaxValue || (uint)Position >= (uint)_limit) return false;

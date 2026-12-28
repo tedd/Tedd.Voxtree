@@ -51,35 +51,21 @@ public sealed class DeferredOctreeChunk : IDisposable
     /// <summary>Reads or overwrites a channel value, consulting sparse edits before the compressed source.</summary>
     public uint this[int channel, int x, int y, int z]
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
             var key = Validate(channel, x, y, z);
-            if (_hot is not null) return _hot[channel, x, y, z];
-            if (_directChannels?[channel] is { } direct &&
-                OctreeCodec.TryGetUnchecked(direct, Levels, StorageKind.Tree, x, y, z, out var directValue))
-                return directValue;
             if (_edits is { } edits)
                 return edits.TryGet(channel, key, out var sparseValue)
                     ? sparseValue
                     : _snapshot.GetChannel(channel).Get(x, y, z);
-            if (_partial is { } partial)
-            {
-                if (partial.DenseChannels[channel] is { } dense)
-                    return dense[DenseVoxel.Index(x, y, z, SideLength, DenseVoxelLayout.Morton)];
-                if (partial.Edits is not null && partial.Edits.TryGet(channel, key, out var partialValue))
-                    return partialValue;
-            }
-            return _snapshot.GetChannel(channel).Get(x, y, z);
+            if (_hot is not null) return _hot[channel, x, y, z];
+            return GetSlow(channel, key, x, y, z);
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         set
         {
             var key = Validate(channel, x, y, z);
-            if (_hot is not null) { _hot[channel, x, y, z] = value; return; }
-            if (_edits is null && _partial is null)
-            {
-                if (TryDirectSet(channel, x, y, z, value)) return;
-                PublishDirect();
-            }
             var edits = _edits;
             if (edits is not null)
             {
@@ -87,19 +73,45 @@ public sealed class DeferredOctreeChunk : IDisposable
                     SetAfterSparseOverflow(channel, key, x, y, z, value, edits);
                 return;
             }
-            if (_partial is { } partial)
-            {
-                SetPartial(partial, channel, key, x, y, z, value);
-                return;
-            }
-            if (!_deferredWritesEnabled)
-            {
-                MakeHot()[channel, x, y, z] = value;
-                return;
-            }
-            _edits = edits = new SparseVoxelEdits<uint>(Levels, ChannelCount, Capacity);
-            edits.TrySet(channel, key, value);
+            if (_hot is not null) { _hot[channel, x, y, z] = value; return; }
+            SetSlow(channel, key, x, y, z, value);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private uint GetSlow(int channel, int key, int x, int y, int z)
+    {
+        if (_directChannels?[channel] is { } direct &&
+            OctreeCodec.TryGetUnchecked(direct, Levels, StorageKind.Tree, x, y, z, out var directValue))
+            return directValue;
+        if (_partial is { } partial)
+        {
+            if (partial.DenseChannels[channel] is { } dense)
+                return dense[DenseVoxel.Index(x, y, z, SideLength, DenseVoxelLayout.Morton)];
+            if (partial.Edits is not null && partial.Edits.TryGet(channel, key, out var partialValue))
+                return partialValue;
+        }
+        return _snapshot.GetChannel(channel).Get(x, y, z);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SetSlow(int channel, int key, int x, int y, int z, uint value)
+    {
+        if (_partial is { } partial)
+        {
+            SetPartial(partial, channel, key, x, y, z, value);
+            return;
+        }
+        if (TryDirectSet(channel, x, y, z, value)) return;
+        PublishDirect();
+        if (!_deferredWritesEnabled)
+        {
+            MakeHot()[channel, x, y, z] = value;
+            return;
+        }
+        var edits = new SparseVoxelEdits<uint>(Levels, ChannelCount, Capacity);
+        _edits = edits;
+        edits.TrySet(channel, key, value);
     }
 
     /// <summary>Expands every channel, applies pending edits, and returns intermediate pooled buffers.</summary>
@@ -172,6 +184,11 @@ public sealed class DeferredOctreeChunk : IDisposable
                         channels[channel] = sparse;
                         continue;
                     }
+                    if (edits.TryPatchTreeChannel(source, OctreeCodec.HeaderSize, Levels, channel) is { } patched)
+                    {
+                        channels[channel] = patched;
+                        continue;
+                    }
                     buffer ??= ArrayPool<uint>.Shared.Rent(count);
                     var dense = buffer.AsSpan(0, count);
                     _snapshot.GetChannel(channel).CopyBlockTo(0, 0, 0, Levels, dense, DenseVoxelLayout.Morton);
@@ -203,14 +220,27 @@ public sealed class DeferredOctreeChunk : IDisposable
         DenseVoxelLayout layout = DenseVoxelLayout.Linear) =>
         Repackage().CopyBlockTo(x, y, z, levels, destination, layout);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int Validate(int channel, int x, int y, int z)
     {
-        ThrowIfDisposed();
-        if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            throw new ArgumentOutOfRangeException(nameof(x));
-        return (x << (Levels * 2)) | (y << Levels) | z;
+        if (_disposed) ThrowDisposed();
+        if ((uint)channel >= (uint)ChannelCount) ThrowChannelOutOfRange();
+        if ((uint)(x | y | z) >= (uint)SideLength) ThrowCoordOutOfRange();
+        int levels = Levels;
+        return (x << (levels * 2)) | (y << levels) | z;
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(DeferredOctreeChunk));
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowChannelOutOfRange() => throw new ArgumentOutOfRangeException("channel");
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowCoordOutOfRange() => throw new ArgumentOutOfRangeException("x");
 
     private bool TryDirectSet(int channel, int x, int y, int z, uint value)
     {
@@ -327,6 +357,14 @@ public sealed class DeferredOctreeChunk : IDisposable
             edits = partial.Edits ??= new SparseVoxelEdits<uint>(Levels, ChannelCount, Capacity);
             if (edits.TrySet(channel, key, value)) return;
         }
+    }
+
+    internal void ResetSnapshot(OctreeChunk source)
+    {
+        if (_hot is not null) _hot = null;
+        if (_directChannels is not null) _directChannels = null;
+        if (_edits is not null || _partial is not null) ReleasePendingState();
+        _snapshot = source;
     }
 
     /// <summary>Discards pending edits and returns pooled buffers. Previously returned snapshots remain valid.</summary>

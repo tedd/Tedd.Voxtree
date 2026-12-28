@@ -38,6 +38,24 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
         (_present![channel * _wordsPerChannel + (index >> 6)] & (1UL << (index & 63))) != 0;
     internal T Value(int channel, int index) => _values[channel]![index];
 
+    internal byte[]? TryPatchTreeChannel(ReadOnlySpan<byte> source, int headerSize, int levels, int channel)
+    {
+        if (OctreeCodec.GetStorageKindUnchecked(source) != StorageKind.Tree ||
+            levels < 3 || Count == 0 || Count > 256 || Count > OctreeCodec.GetVoxelCount(levels) / 32)
+            return null;
+        if (headerSize == OctreeCodec.HeaderSize && typeof(T) == typeof(uint))
+            return OctreeCodec.TryPatchSparse(source, levels, (SparseVoxelEdits<uint>)(object)this, channel);
+        return Unsafe.SizeOf<T>() switch
+        {
+            1 => GenericOctreeCodec<byte>.TryPatchTree(source, headerSize, levels, this, channel),
+            2 => GenericOctreeCodec<ushort>.TryPatchTree(source, headerSize, levels, this, channel),
+            4 => GenericOctreeCodec<uint>.TryPatchTree(source, headerSize, levels, this, channel),
+            8 => GenericOctreeCodec<ulong>.TryPatchTree(source, headerSize, levels, this, channel),
+            16 => GenericOctreeCodec<VoxelUInt128>.TryPatchTree(source, headerSize, levels, this, channel),
+            _ => throw new NotSupportedException()
+        };
+    }
+
     internal byte[]? TryEncodeUniformChannel(ReadOnlySpan<byte> source, int headerSize, int levels, int channel)
     {
         // Keep sorting and stack usage bounded. Dense rebuilding handles small volumes
@@ -72,6 +90,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
         return found;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGet(int channel, int key, out T value)
     {
         var index = Find(key);
@@ -84,6 +103,7 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TrySet(int channel, int key, T value)
     {
         var index = Find(key);
@@ -105,28 +125,45 @@ internal sealed class SparseVoxelEdits<T> : IDisposable where T : unmanaged
 
     internal int SelectChannelToMaterialize()
     {
+        int channelCount = _values.Length;
+        int wordsPerChannel = _wordsPerChannel;
+        var present = _present!;
+        int activeWords = (Count + 63) >> 6;
+        Span<int> totals = channelCount <= 64 ? stackalloc int[channelCount] : new int[channelCount];
+        Span<int> exclusives = channelCount <= 64 ? stackalloc int[channelCount] : new int[channelCount];
+
+        // Word-wise bitwise POPCNT replaces O(channels^2 * Count) per-bit scans (ALG-13, SIMD-16).
+        for (int w = 0; w < activeWords; w++)
+        {
+            ulong atLeastOne = 0;
+            ulong atLeastTwo = 0;
+            for (int c = 0; c < channelCount; c++)
+            {
+                if (_values[c] is null) continue;
+                ulong bits = present[c * wordsPerChannel + w];
+                atLeastTwo |= atLeastOne & bits;
+                atLeastOne |= bits;
+            }
+            ulong uniqueMask = atLeastOne & ~atLeastTwo;
+            for (int c = 0; c < channelCount; c++)
+            {
+                if (_values[c] is null) continue;
+                ulong bits = present[c * wordsPerChannel + w];
+                if (bits == 0) continue;
+                totals[c] += VoxelHardwareTopology.PopCount(bits);
+                exclusives[c] += VoxelHardwareTopology.PopCount(bits & uniqueMask);
+            }
+        }
+
         var bestChannel = -1;
         var bestExclusive = -1;
         var bestTotal = -1;
-        for (var channel = 0; channel < _values.Length; channel++)
+        for (var channel = 0; channel < channelCount; channel++)
         {
             if (_values[channel] is null) continue;
-            var total = 0;
-            var exclusive = 0;
-            for (var index = 0; index < Count; index++)
-            {
-                if (!HasValue(channel, index)) continue;
-                total++;
-                var shared = false;
-                for (var other = 0; other < _values.Length; other++)
-                {
-                    if (other == channel || _values[other] is null || !HasValue(other, index)) continue;
-                    shared = true;
-                    break;
-                }
-                if (!shared) exclusive++;
-            }
-            if (exclusive < bestExclusive || exclusive == bestExclusive && total <= bestTotal) continue;
+            int exclusive = exclusives[channel];
+            int total = totals[channel];
+            if (exclusive < bestExclusive || (exclusive == bestExclusive && total <= bestTotal)) continue;
             bestChannel = channel;
             bestExclusive = exclusive;
             bestTotal = total;

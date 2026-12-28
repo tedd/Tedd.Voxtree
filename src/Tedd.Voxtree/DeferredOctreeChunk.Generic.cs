@@ -172,6 +172,11 @@ public sealed class DeferredOctreeChunk<T> : IDisposable where T : unmanaged
                         channels[channel] = sparse;
                         continue;
                     }
+                    if (edits.TryPatchTreeChannel(source, GenericOctreeCodec<byte>.HeaderSize, Levels, channel) is { } patched)
+                    {
+                        channels[channel] = patched;
+                        continue;
+                    }
                     buffer ??= ArrayPool<T>.Shared.Rent(count);
                     var dense = buffer.AsSpan(0, count);
                     _snapshot.GetChannel(channel).CopyBlockTo(0, 0, 0, Levels, dense, DenseVoxelLayout.Morton);
@@ -327,6 +332,14 @@ public sealed class DeferredOctreeChunk<T> : IDisposable where T : unmanaged
             edits = partial.Edits ??= new SparseVoxelEdits<T>(Levels, ChannelCount, Capacity);
             if (edits.TrySet(channel, key, value)) return;
         }
+    }
+
+    internal void ResetSnapshot(OctreeChunk<T> source)
+    {
+        if (_hot is not null) _hot = null;
+        if (_directChannels is not null) _directChannels = null;
+        if (_edits is not null || _partial is not null) ReleasePendingState();
+        _snapshot = source;
     }
 
     /// <summary>Discards pending edits and returns pooled buffers. Previously returned snapshots remain valid.</summary>
