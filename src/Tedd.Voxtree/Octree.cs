@@ -131,14 +131,11 @@ public sealed partial class Octree
         var encoded = Volatile.Read(ref _data);
         if (encoded.Length == 0)
             return OctreeThrowHelper.ThrowUnbuilt();
-        if ((uint)x >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(z), z);
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side)
+            return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
 
-        if (!OctreeCodec.TryGetUnchecked(
+        if (!OctreeCodec.TryGetTrusted(
                 encoded,
                 _levels,
                 OctreeCodec.GetStorageKindUnchecked(encoded),

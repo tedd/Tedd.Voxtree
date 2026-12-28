@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Tedd.Voxtree;
@@ -17,6 +18,7 @@ public sealed class OctreeChunk
     private const int ExtendedFormatVersion = 3;
     private const int MaximumContiguousCopyLength = 64 * 1024;
     private readonly ReadOnlyMemory<byte>[] _channels;
+    private readonly byte[][]? _directChannelArrays;
     private readonly int _voxelSerializedLength;
     private readonly ReadOnlyMemory<byte> _serializedPacket;
     private readonly SideChannelCollection _sideChannels;
@@ -31,11 +33,33 @@ public sealed class OctreeChunk
     {
         Levels = levels;
         _channels = channels;
+        _directChannelArrays = TryExtractDirectArrays(channels);
         _serializedPacket = serializedPacket;
         _voxelSerializedLength = ComputeSerializedLength(channels);
         _sideChannels = sideChannels ?? new SideChannelCollection();
         IsEmpty = isEmpty ?? AreAllChannelsEmpty(channels);
     }
+
+    private static byte[][]? TryExtractDirectArrays(ReadOnlyMemory<byte>[] channels)
+    {
+        for (var i = 0; i < channels.Length; i++)
+        {
+            if (!MemoryMarshal.TryGetArray(channels[i], out var seg) ||
+                seg.Array is null || seg.Offset != 0 || seg.Count != seg.Array.Length)
+                return null;
+        }
+        var arrays = new byte[channels.Length][];
+        for (var i = 0; i < channels.Length; i++)
+        {
+            MemoryMarshal.TryGetArray(channels[i], out var seg);
+            arrays[i] = seg.Array!;
+        }
+        return arrays;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetChannelSpanUnchecked(int channel) =>
+        _directChannelArrays is { } direct ? direct[channel] : _channels[channel].Span;
 
     private static int ComputeSerializedLength(ReadOnlySpan<ReadOnlyMemory<byte>> channels)
     {
@@ -106,9 +130,11 @@ public sealed class OctreeChunk
         return new OctreeChunk(levels, channels);
     }
     /// <summary>Gets a zero-copy view of a channel.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public OctreeSpan GetChannel(int channel)
     {
-        var data = GetChannelData(channel).Span;
+        if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
+        var data = GetChannelSpanUnchecked(channel);
         return OctreeSpan.CreateTrusted(data, Levels, OctreeCodec.GetStorageKindUnchecked(data));
     }
     /// <summary>Gets a channel's encoded bytes for persistence or caching.</summary>

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -95,10 +96,9 @@ public sealed partial class Octree<T> where T : unmanaged
     {
         var encoded = Volatile.Read(ref _data);
         if (encoded.Length == 0) return GenericOctreeThrowHelper<T>.ThrowUnbuilt();
-        if ((uint)x >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(z), z);
-        if (!VoxelCodec<T>.TryGetUnchecked(encoded, _levels, VoxelCodec<T>.GetStorageKindUnchecked(encoded),
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return GenericOctreeThrowHelper<T>.ThrowInvalidCoordinate(x, y, z, side);
+        if (!VoxelCodec<T>.TryGetTrusted(encoded, _levels, VoxelCodec<T>.GetStorageKindUnchecked(encoded),
                 x, y, z, out var value))
             return GenericOctreeThrowHelper<T>.ThrowMalformed();
         return value;
@@ -241,6 +241,7 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
     private readonly ReadOnlySpan<byte> _data;
     private readonly int _levels;
     private readonly StorageKind _storageKind;
+    private readonly bool _trusted;
 
     /// <summary>Creates a view over an exact serialized octree slice.</summary>
     public OctreeSpan(ReadOnlySpan<byte> data)
@@ -249,17 +250,19 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
         if (!VoxelCodec<T>.TryReadHeader(data, out _levels, out _storageKind))
             throw new FormatException("The octree header is malformed, has another element width, or uses an unsupported format.");
         _data = data;
+        _trusted = false;
     }
 
-    private OctreeSpan(ReadOnlySpan<byte> data, int levels, StorageKind storageKind)
+    private OctreeSpan(ReadOnlySpan<byte> data, int levels, StorageKind storageKind, bool trusted = false)
     {
         _data = data;
         _levels = levels;
         _storageKind = storageKind;
+        _trusted = trusted;
     }
 
     internal static OctreeSpan<T> CreateTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind) =>
-        new(data, levels, storageKind);
+        new(data, levels, storageKind, trusted: true);
 
     /// <summary>Gets whether this is a non-default view with a supported header.</summary>
     public bool IsValid => !_data.IsEmpty;
@@ -281,10 +284,12 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
     public T Get(int x, int y, int z)
     {
         if (!IsValid) return GenericOctreeThrowHelper<T>.ThrowInvalidView();
-        if ((uint)x >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(z), z);
-        if (!VoxelCodec<T>.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out var value))
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return GenericOctreeThrowHelper<T>.ThrowInvalidCoordinate(x, y, z, side);
+        bool ok = _trusted
+            ? VoxelCodec<T>.TryGetTrusted(_data, _levels, _storageKind, x, y, z, out var value)
+            : VoxelCodec<T>.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out value);
+        if (!ok)
             return GenericOctreeThrowHelper<T>.ThrowMalformed();
         return value;
     }
@@ -302,10 +307,12 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
     {
         lodLevel = 0;
         if (!IsValid) return GenericOctreeThrowHelper<T>.ThrowInvalidView();
-        if ((uint)x >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return GenericOctreeThrowHelper<T>.ThrowCoordinate(nameof(z), z);
-        if (!VoxelCodec<T>.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out var value, out lodLevel))
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return GenericOctreeThrowHelper<T>.ThrowInvalidCoordinate(x, y, z, side);
+        bool ok = _trusted
+            ? VoxelCodec<T>.TryGetTrusted(_data, _levels, _storageKind, x, y, z, out var value, out lodLevel)
+            : VoxelCodec<T>.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out value, out lodLevel);
+        if (!ok)
             return GenericOctreeThrowHelper<T>.ThrowMalformed();
         return value;
     }
@@ -394,13 +401,26 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
 
 internal static class GenericOctreeThrowHelper<T> where T : unmanaged
 {
+    [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static T ThrowUnbuilt() => throw new InvalidOperationException("The octree has not been built.");
+    [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static T ThrowInvalidView() => throw new InvalidOperationException("The octree view is not initialized.");
+    [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static T ThrowCoordinate(string parameterName, int value) =>
         throw new ArgumentOutOfRangeException(parameterName, value, "The coordinate lies outside the octree volume.");
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static T ThrowInvalidCoordinate(int x, int y, int z, int sideLength)
+    {
+        if ((uint)x >= (uint)sideLength) ThrowCoordinate(nameof(x), x);
+        if ((uint)y >= (uint)sideLength) ThrowCoordinate(nameof(y), y);
+        ThrowCoordinate(nameof(z), z);
+        return default;
+    }
+    [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static T ThrowMalformed() => throw new FormatException("The octree data is malformed.");
 }

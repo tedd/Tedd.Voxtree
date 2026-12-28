@@ -202,6 +202,53 @@ internal static class VoxelCodec<T> where T : unmanaged
     internal static bool TryGetUnchecked(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
         int x, int y, int z, out T value) => TryGetCore(data, levels, storageKind, x, y, z, true, out value);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryGetTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
+        int x, int y, int z, out T value) => TryGetTrusted(data, levels, storageKind, x, y, z, out value, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryGetTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
+        int x, int y, int z, out T value, out int lodLevel)
+    {
+        switch (Unsafe.SizeOf<T>())
+        {
+            case 1:
+            {
+                var ok = GenericOctreeCodec<byte>.TryGetTrusted(data, levels, storageKind, x, y, z, out var storage, out lodLevel);
+                value = Unsafe.As<byte, T>(ref storage);
+                return ok;
+            }
+            case 2:
+            {
+                var ok = GenericOctreeCodec<ushort>.TryGetTrusted(data, levels, storageKind, x, y, z, out var storage, out lodLevel);
+                value = Unsafe.As<ushort, T>(ref storage);
+                return ok;
+            }
+            case 4:
+            {
+                var ok = GenericOctreeCodec<uint>.TryGetTrusted(data, levels, storageKind, x, y, z, out var storage, out lodLevel);
+                value = Unsafe.As<uint, T>(ref storage);
+                return ok;
+            }
+            case 8:
+            {
+                var ok = GenericOctreeCodec<ulong>.TryGetTrusted(data, levels, storageKind, x, y, z, out var storage, out lodLevel);
+                value = Unsafe.As<ulong, T>(ref storage);
+                return ok;
+            }
+            case 16:
+            {
+                var ok = GenericOctreeCodec<VoxelUInt128>.TryGetTrusted(data, levels, storageKind, x, y, z, out var storage, out lodLevel);
+                value = Unsafe.As<VoxelUInt128, T>(ref storage);
+                return ok;
+            }
+            default:
+                value = default;
+                lodLevel = 0;
+                return ThrowUnsupported<bool>();
+        }
+    }
+
     internal static bool TryGetUnchecked(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
         int x, int y, int z, out T value, out int lodLevel)
     {

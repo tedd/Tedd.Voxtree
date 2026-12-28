@@ -1,7 +1,11 @@
 using System;
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 
 namespace Tedd.Voxtree;
 
@@ -300,45 +304,146 @@ internal static partial class GenericOctreeCodec<TStorage>
 
     internal static bool TryGetUnchecked(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
         int x, int y, int z, out TStorage value)
-        => TryGetUnchecked(data, levels, storageKind, x, y, z, out value, out _);
+        => TryGetCore(data, levels, storageKind, x, y, z, trusted: false, out value, out _);
 
     internal static bool TryGetUnchecked(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
         int x, int y, int z, out TStorage value, out int lodLevel)
+        => TryGetCore(data, levels, storageKind, x, y, z, trusted: false, out value, out lodLevel);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryGetTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
+        int x, int y, int z, out TStorage value)
+        => TryGetCore(data, levels, storageKind, x, y, z, trusted: true, out value, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryGetTrusted(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
+        int x, int y, int z, out TStorage value, out int lodLevel)
+        => TryGetCore(data, levels, storageKind, x, y, z, trusted: true, out value, out lodLevel);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryGetCore(ReadOnlySpan<byte> data, int levels, StorageKind storageKind,
+        int x, int y, int z, bool trusted, out TStorage value, out int lodLevel)
     {
         value = default;
         lodLevel = 0;
-        var sideLength = 1 << levels;
-        if (storageKind == StorageKind.Uniform)
+        if (storageKind != StorageKind.Tree)
         {
-            var cursor = HeaderSize;
-            if (!TryReadValue(data, ref cursor, out value) || cursor != data.Length)
-                return false;
-            lodLevel = levels;
-            return true;
-        }
-
-        if (storageKind == StorageKind.Dense)
-        {
-            var flatIndex = (x * sideLength * sideLength) + (y * sideLength) + z;
+            if (storageKind == StorageKind.Uniform)
+            {
+                if (data.Length == HeaderSize + 1)
+                {
+                    byte b = data[HeaderSize];
+                    if ((sbyte)b >= 0)
+                    {
+                        StorageInteger<TStorage>.TryAppendSevenBits(ref value, b, 0);
+                        lodLevel = levels;
+                        return true;
+                    }
+                }
+                var cursor = HeaderSize;
+                if (!TryReadValue(data, ref cursor, out value) || cursor != data.Length)
+                    return false;
+                lodLevel = levels;
+                return true;
+            }
+            var flatIndex = (((x << levels) + y) << levels) + z;
             return TryReadFixedValue(data, HeaderSize + (flatIndex * ValueSize), out value);
         }
 
-        if (levels == 0 || data.Length < HeaderSize + MinimumNodeSize + 1)
+        int bodyLen = data.Length - 1;
+        if (levels == 0 || bodyLen < HeaderSize + MinimumNodeSize)
             return false;
-        var body = data[..^1];
-        var rootLength = data[^1];
-        var nodeOffset = body.Length - rootLength;
+        ref byte bodyRef = ref MemoryMarshal.GetReference(data);
+        int rootLength = Unsafe.Add(ref bodyRef, (nuint)(uint)bodyLen);
+        int nodeOffset = bodyLen - rootLength;
         if (rootLength < MinimumNodeSize || rootLength > MaximumNodeSize || nodeOffset < HeaderSize)
             return false;
 
-        for (var bit = levels - 1; bit >= 0; bit--)
+        for (int bit = levels - 1; bit >= 0; bit--)
         {
-            var nodeStart = nodeOffset;
-            if ((uint)nodeStart >= (uint)body.Length)
+            int nodeStart = nodeOffset;
+            if ((uint)nodeStart >= (uint)bodyLen)
                 return false;
-            var cursor = nodeStart;
-            var uniformMask = body[cursor++];
-            var child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            int cursor = nodeStart + 1;
+            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeStart);
+            int child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            bool isUniform = (uniformMask & (1 << child)) != 0;
+
+            if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
+            {
+                ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+                int shift = child << 3;
+                if ((packed & (0x8080808080808080UL >> (56 - shift))) == 0)
+                {
+                    byte b = (byte)(packed >> shift);
+                    if (isUniform)
+                    {
+                        StorageInteger<TStorage>.TryAppendSevenBits(ref value, b, 0);
+                        lodLevel = bit;
+                        return true;
+                    }
+                    if (bit == 0 || b == 0 || b > (uint)(nodeStart - HeaderSize))
+                        return false;
+                    nodeOffset = nodeStart - b;
+                    continue;
+                }
+            }
+
+#if NET10_0_OR_GREATER
+            if (trusted && Vector128.IsHardwareAccelerated)
+            {
+                int avail = bodyLen - cursor;
+                uint termMask;
+                if (avail >= 16)
+                    termMask = (~Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)cursor).ExtractMostSignificantBits()) & 0xFFFFu;
+                else if (bodyLen >= 16)
+                {
+                    uint cont = Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)(bodyLen - 16)).ExtractMostSignificantBits() >> (16 - avail);
+                    termMask = (~cont) & ((1u << avail) - 1u);
+                }
+                else
+                    termMask = 0;
+
+                if (BitOperations.PopCount(termMask) > child)
+                {
+                    if (child != 0)
+                    {
+                        uint m = termMask;
+                        for (int s = child - 1; s > 0; s--)
+                            m &= m - 1;
+                        cursor += BitOperations.TrailingZeroCount(m) + 1;
+                    }
+                    if (isUniform)
+                    {
+                        byte b0 = Unsafe.Add(ref bodyRef, (nuint)(uint)cursor);
+                        if ((sbyte)b0 >= 0)
+                        {
+                            StorageInteger<TStorage>.TryAppendSevenBits(ref value, b0, 0);
+                            lodLevel = bit;
+                            return true;
+                        }
+                        if (!TryReadValue(data[..bodyLen], ref cursor, out value)) return false;
+                        lodLevel = bit;
+                        return true;
+                    }
+                    uint distance;
+                    byte d0 = Unsafe.Add(ref bodyRef, (nuint)(uint)cursor);
+                    if ((sbyte)d0 >= 0) distance = d0;
+                    else
+                    {
+                        byte d1 = Unsafe.Add(ref bodyRef, (nuint)(uint)(cursor + 1));
+                        if ((sbyte)d1 >= 0) distance = (uint)(d0 & 0x7f) | ((uint)d1 << 7);
+                        else if (!OctreeCodec.TryReadVarUInt(data[..bodyLen], ref cursor, out distance)) return false;
+                    }
+                    if (bit == 0 || distance == 0 || distance > (uint)(nodeStart - HeaderSize))
+                        return false;
+                    nodeOffset = nodeStart - (int)distance;
+                    continue;
+                }
+            }
+#endif
+
+            var body = data[..bodyLen];
             for (var index = 0; index < child; index++)
             {
                 if ((uniformMask & (1 << index)) != 0)
@@ -348,16 +453,16 @@ internal static partial class GenericOctreeCodec<TStorage>
                 else if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out _)) return false;
             }
 
-            if ((uniformMask & (1 << child)) != 0)
+            if (isUniform)
             {
                 if (!TryReadValue(body, ref cursor, out value)) return false;
                 lodLevel = bit;
                 return true;
             }
-            if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out var distance) ||
-                bit == 0 || distance == 0 || distance > (uint)(nodeStart - HeaderSize))
+            if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out var slowDistance) ||
+                bit == 0 || slowDistance == 0 || slowDistance > (uint)(nodeStart - HeaderSize))
                 return false;
-            nodeOffset = nodeStart - (int)distance;
+            nodeOffset = nodeStart - (int)slowDistance;
         }
         return false;
     }

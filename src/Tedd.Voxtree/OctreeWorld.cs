@@ -259,10 +259,11 @@ public sealed partial class OctreeWorld
         {
             var nodes = _nodesArray;
             if (nodes is null) return false;
-            int baseOff = _nodesOffset;
             int nodesLen = _nodesLength;
 #if NET10_0_OR_GREATER
-            ref int nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+            ref int nodesRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(nodes), (nuint)(uint)_nodesOffset);
+#else
+            int baseOff = _nodesOffset;
 #endif
             int remaining = levels;
             do
@@ -272,7 +273,7 @@ public sealed partial class OctreeWorld
                 int idx = link - 1 + child;
                 if ((uint)idx >= (uint)nodesLen) return false;
 #if NET10_0_OR_GREATER
-                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)(baseOff + idx)));
+                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)idx));
 #else
                 link = Volatile.Read(ref nodes[baseOff + idx]);
 #endif

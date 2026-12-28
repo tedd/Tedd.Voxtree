@@ -3,6 +3,9 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 
 namespace Tedd.Voxtree;
 
@@ -397,58 +400,59 @@ internal static class OctreeCodec
     {
         value = default;
         lodLevel = 0;
-        var sideLength = 1 << levels;
 
-        if (storageKind == StorageKind.Uniform)
+        if (storageKind != StorageKind.Tree)
         {
-            var cursor = HeaderSize;
-            if (!TryReadVarUInt(data, ref cursor, out value) || cursor != data.Length)
-                return false;
-            lodLevel = levels;
-            return true;
+            if (storageKind == StorageKind.Uniform && data.Length == HeaderSize + 1)
+            {
+                byte b = data[HeaderSize];
+                if ((sbyte)b >= 0) { value = b; lodLevel = levels; return true; }
+            }
+            return TryGetNonTreeSlow(data, levels, storageKind, x, y, z, out value, out lodLevel);
         }
 
-        if (storageKind == StorageKind.Dense)
-        {
-            var flatIndex = (x * sideLength * sideLength) + (y * sideLength) + z;
-            var byteOffset = HeaderSize + (flatIndex * sizeof(uint));
-            value = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(byteOffset, sizeof(uint)));
-            return true;
-        }
-
-        if (levels == 0 || data.Length < HeaderSize + MinimumNodeSize + 1)
+        int bodyLen = data.Length - 1;
+        if (levels == 0 || bodyLen < HeaderSize + MinimumNodeSize)
             return false;
 
-        var body = data[..^1];
-        var rootLength = data[^1];
-        var nodeOffset = body.Length - rootLength;
-        if (rootLength is < MinimumNodeSize or > MaximumNodeSize ||
+        ref byte bodyRef = ref MemoryMarshal.GetReference(data);
+        int rootLength = Unsafe.Add(ref bodyRef, (nuint)(uint)bodyLen);
+        int nodeOffset = bodyLen - rootLength;
+        if ((uint)(rootLength - MinimumNodeSize) > (uint)(MaximumNodeSize - MinimumNodeSize) ||
             nodeOffset < HeaderSize)
         {
             return false;
         }
 
-        for (var bit = levels - 1; bit >= 0; bit--)
+        for (int bit = levels - 1; bit >= 0; bit--)
         {
-            var nodeStart = nodeOffset;
-            if ((uint)nodeStart >= (uint)body.Length)
+            int nodeStart = nodeOffset;
+            if ((uint)nodeStart >= (uint)bodyLen)
                 return false;
 
-            var cursor = nodeStart;
-            var uniformMask = body[cursor++];
-            var child = (((x >> bit) & 1) << 2) |
+            int cursor = nodeStart + 1;
+            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeStart);
+            int child = (((x >> bit) & 1) << 2) |
                         (((y >> bit) & 1) << 1) |
                         ((z >> bit) & 1);
 
-            for (var index = 0; index < child; index++)
+            uint token;
+            if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
             {
-                if (!TryReadVarUInt(body, ref cursor, out _))
-                    return false;
+                ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+                int shift = child << 3;
+                if ((packed & (0x8080808080808080UL >> (56 - shift))) == 0)
+                {
+                    token = (byte)(packed >> shift);
+                    goto HaveToken;
+                }
             }
 
-            if (!TryReadVarUInt(body, ref cursor, out var token))
-                return false;
+            long slow = ReadChildTokenValidatedSlow(ref bodyRef, bodyLen, cursor, child);
+            if (slow < 0) return false;
+            token = (uint)slow;
 
+        HaveToken:
             if ((uniformMask & (1 << child)) != 0)
             {
                 value = token;
@@ -463,6 +467,212 @@ internal static class OctreeCodec
         }
 
         return false;
+    }
+
+    internal static bool TryGetTrusted(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind storageKind,
+        int x,
+        int y,
+        int z,
+        out uint value)
+        => TryGetTrusted(data, levels, storageKind, x, y, z, out value, out _);
+
+    internal static bool TryGetTrusted(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind storageKind,
+        int x,
+        int y,
+        int z,
+        out uint value,
+        out int lodLevel)
+    {
+        value = default;
+        lodLevel = 0;
+
+        if (storageKind != StorageKind.Tree)
+        {
+            if (storageKind == StorageKind.Uniform && data.Length == HeaderSize + 1)
+            {
+                byte b = data[HeaderSize];
+                if ((sbyte)b >= 0) { value = b; lodLevel = levels; return true; }
+            }
+            return TryGetNonTreeSlow(data, levels, storageKind, x, y, z, out value, out lodLevel);
+        }
+
+        int bodyLen = data.Length - 1;
+        if (levels == 0 || bodyLen < HeaderSize + MinimumNodeSize)
+            return false;
+
+        ref byte bodyRef = ref MemoryMarshal.GetReference(data);
+        int rootLength = Unsafe.Add(ref bodyRef, (nuint)(uint)bodyLen);
+        int nodeOffset = bodyLen - rootLength;
+        if ((uint)(rootLength - MinimumNodeSize) > (uint)(MaximumNodeSize - MinimumNodeSize) ||
+            nodeOffset < HeaderSize)
+        {
+            return false;
+        }
+
+        for (int bit = levels - 1; bit >= 0; bit--)
+        {
+            int nodeStart = nodeOffset;
+            if ((uint)nodeStart >= (uint)bodyLen)
+                return false;
+
+            int cursor = nodeStart + 1;
+            byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeStart);
+            int child = (((x >> bit) & 1) << 2) |
+                        (((y >> bit) & 1) << 1) |
+                        ((z >> bit) & 1);
+
+            uint token;
+            if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
+            {
+                ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+                int shift = child << 3;
+                if ((packed & (0x8080808080808080UL >> (56 - shift))) == 0)
+                {
+                    token = (byte)(packed >> shift);
+                    goto HaveToken;
+                }
+            }
+
+#if NET10_0_OR_GREATER
+            if (Vector128.IsHardwareAccelerated)
+            {
+                int avail = bodyLen - cursor;
+                uint termMask;
+                if (avail >= 16)
+                {
+                    termMask = (~Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)cursor).ExtractMostSignificantBits()) & 0xFFFFu;
+                }
+                else if (bodyLen >= 16)
+                {
+                    uint cont = Vector128.LoadUnsafe(ref bodyRef, (nuint)(uint)(bodyLen - 16)).ExtractMostSignificantBits() >> (16 - avail);
+                    termMask = (~cont) & ((1u << avail) - 1u);
+                }
+                else
+                {
+                    termMask = 0;
+                }
+
+                if (BitOperations.PopCount(termMask) > child)
+                {
+                    int tokOff = cursor;
+                    if (child != 0)
+                    {
+                        uint m = termMask;
+                        for (int s = child - 1; s > 0; s--)
+                            m &= m - 1;
+                        tokOff += BitOperations.TrailingZeroCount(m) + 1;
+                    }
+                    byte b0 = Unsafe.Add(ref bodyRef, (nuint)(uint)tokOff);
+                    if ((sbyte)b0 >= 0)
+                    {
+                        token = b0;
+                        goto HaveToken;
+                    }
+                    byte b1 = Unsafe.Add(ref bodyRef, (nuint)(uint)(tokOff + 1));
+                    if ((sbyte)b1 >= 0)
+                    {
+                        token = (uint)(b0 & 0x7f) | ((uint)b1 << 7);
+                        goto HaveToken;
+                    }
+                    long wide = ReadVarUIntAtSlow(ref bodyRef, bodyLen, tokOff);
+                    if (wide < 0) return false;
+                    token = (uint)wide;
+                    goto HaveToken;
+                }
+            }
+#endif
+
+            long slow = ReadChildTokenTrustedSlow(ref bodyRef, bodyLen, cursor, child);
+            if (slow < 0) return false;
+            token = (uint)slow;
+
+        HaveToken:
+            if ((uniformMask & (1 << child)) != 0)
+            {
+                value = token;
+                lodLevel = bit;
+                return true;
+            }
+
+            if (bit == 0 || token == 0 || token > (uint)(nodeStart - HeaderSize))
+                return false;
+
+            nodeOffset = nodeStart - (int)token;
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryGetNonTreeSlow(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind storageKind,
+        int x,
+        int y,
+        int z,
+        out uint value,
+        out int lodLevel)
+    {
+        value = default;
+        lodLevel = 0;
+        if (storageKind == StorageKind.Uniform)
+        {
+            var cursor = HeaderSize;
+            if (!TryReadVarUInt(data, ref cursor, out value) || cursor != data.Length)
+                return false;
+            lodLevel = levels;
+            return true;
+        }
+
+        var flatIndex = (((x << levels) + y) << levels) + z;
+        var byteOffset = HeaderSize + (flatIndex << 2);
+        value = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(byteOffset, sizeof(uint)));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long ReadVarUIntAtSlow(ref byte bodyRef, int bodyLen, int offset)
+    {
+        var body = MemoryMarshal.CreateReadOnlySpan(ref bodyRef, bodyLen);
+        return TryReadVarUInt(body, ref offset, out var value) ? value : -1L;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long ReadChildTokenTrustedSlow(ref byte bodyRef, int bodyLen, int cursor, int child)
+    {
+        for (int index = 0; index < child; index++)
+        {
+            if ((uint)cursor >= (uint)bodyLen) return -1L;
+            byte b = Unsafe.Add(ref bodyRef, (nuint)(uint)cursor++);
+            if ((sbyte)b < 0)
+            {
+                while (true)
+                {
+                    if ((uint)cursor >= (uint)bodyLen) return -1L;
+                    if ((sbyte)Unsafe.Add(ref bodyRef, (nuint)(uint)cursor++) >= 0) break;
+                }
+            }
+        }
+        var body = MemoryMarshal.CreateReadOnlySpan(ref bodyRef, bodyLen);
+        return TryReadVarUInt(body, ref cursor, out var token) ? token : -1L;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long ReadChildTokenValidatedSlow(ref byte bodyRef, int bodyLen, int cursor, int child)
+    {
+        var body = MemoryMarshal.CreateReadOnlySpan(ref bodyRef, bodyLen);
+        for (int index = 0; index < child; index++)
+        {
+            if (!TryReadVarUInt(body, ref cursor, out _)) return -1L;
+        }
+        return TryReadVarUInt(body, ref cursor, out var token) ? token : -1L;
     }
 
     // A uniform child at the final level represents exactly one voxel. Its

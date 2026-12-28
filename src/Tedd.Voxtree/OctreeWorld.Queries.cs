@@ -28,8 +28,8 @@ public sealed partial class OctreeWorld
                 if (link == 0) return false;
                 if (link == -1) return true;
                 var mask = ChunkSideLength - 1;
-                var data = chunk!.GetChannelData(channel).Span;
-                if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                var data = chunk!.GetChannelSpanUnchecked(channel);
+                if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
                         x & mask, y & mask, z & mask, out value))
                     OctreeThrowHelper.ThrowMalformed();
                 return true;
@@ -53,8 +53,8 @@ public sealed partial class OctreeWorld
             chunk = _chunks.Span[-link - 2]!;
         }
         var mask = ChunkSideLength - 1;
-        var data = chunk.GetChannelData(channel).Span;
-        if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+        var data = chunk.GetChannelSpanUnchecked(channel);
+        if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
                 x & mask, y & mask, z & mask, out value))
             OctreeThrowHelper.ThrowMalformed();
         return true;
@@ -103,8 +103,8 @@ public sealed partial class OctreeWorld
                 if (link == 0) return false;
                 if (link == -1) { lodLevel = regionLevel; return true; }
                 var mask = ChunkSideLength - 1;
-                var data = chunk!.GetChannelData(channel).Span;
-                if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                var data = chunk!.GetChannelSpanUnchecked(channel);
+                if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
                         x & mask, y & mask, z & mask, out value, out lodLevel))
                     OctreeThrowHelper.ThrowMalformed();
                 return true;
@@ -130,8 +130,8 @@ public sealed partial class OctreeWorld
             chunk = _chunks.Span[-link - 2]!;
         }
         var mask = ChunkSideLength - 1;
-        var data = chunk.GetChannelData(channel).Span;
-        if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+        var data = chunk.GetChannelSpanUnchecked(channel);
+        if (!OctreeCodec.TryGetTrusted(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
                 x & mask, y & mask, z & mask, out value, out lodLevel))
             OctreeThrowHelper.ThrowMalformed();
         return true;

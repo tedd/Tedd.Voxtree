@@ -16,6 +16,7 @@ public readonly ref partial struct OctreeSpan
     private readonly ReadOnlySpan<byte> _data;
     private readonly int _levels;
     private readonly StorageKind _storageKind;
+    private readonly bool _trusted;
 
     /// <summary>Creates a view over an exact serialized octree slice.</summary>
     /// <exception cref="FormatException">The header is invalid or unsupported.</exception>
@@ -25,23 +26,26 @@ public readonly ref partial struct OctreeSpan
             throw new FormatException("The octree header is malformed or uses an unsupported format.");
 
         _data = data;
+        _trusted = false;
     }
 
     private OctreeSpan(
         ReadOnlySpan<byte> data,
         int levels,
-        StorageKind storageKind)
+        StorageKind storageKind,
+        bool trusted = false)
     {
         _data = data;
         _levels = levels;
         _storageKind = storageKind;
+        _trusted = trusted;
     }
 
     internal static OctreeSpan CreateTrusted(
         ReadOnlySpan<byte> data,
         int levels,
         StorageKind storageKind) =>
-        new(data, levels, storageKind);
+        new(data, levels, storageKind, trusted: true);
 
     /// <summary>Gets whether this is a non-default view with a supported header.</summary>
     public bool IsValid => !_data.IsEmpty;
@@ -73,14 +77,14 @@ public readonly ref partial struct OctreeSpan
     {
         if (!IsValid)
             return OctreeThrowHelper.ThrowInvalidView();
-        if ((uint)x >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength)
-            return OctreeThrowHelper.ThrowCoordinate(nameof(z), z);
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side)
+            return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
 
-        if (!OctreeCodec.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out var value))
+        bool ok = _trusted
+            ? OctreeCodec.TryGetTrusted(_data, _levels, _storageKind, x, y, z, out var value)
+            : OctreeCodec.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out value);
+        if (!ok)
             return OctreeThrowHelper.ThrowMalformed();
 
         return value;
@@ -99,10 +103,12 @@ public readonly ref partial struct OctreeSpan
     {
         lodLevel = 0;
         if (!IsValid) return OctreeThrowHelper.ThrowInvalidView();
-        if ((uint)x >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(z), z);
-        if (!OctreeCodec.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out var value, out lodLevel))
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
+        bool ok = _trusted
+            ? OctreeCodec.TryGetTrusted(_data, _levels, _storageKind, x, y, z, out var value, out lodLevel)
+            : OctreeCodec.TryGetUnchecked(_data, _levels, _storageKind, x, y, z, out value, out lodLevel);
+        if (!ok)
             return OctreeThrowHelper.ThrowMalformed();
         return value;
     }

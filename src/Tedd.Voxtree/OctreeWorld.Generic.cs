@@ -273,10 +273,11 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         {
             var nodes = _nodesArray;
             if (nodes is null) return false;
-            int baseOff = _nodesOffset;
             int nodesLen = _nodesLength;
 #if NET10_0_OR_GREATER
-            ref int nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+            ref int nodesRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(nodes), (nuint)(uint)_nodesOffset);
+#else
+            int baseOff = _nodesOffset;
 #endif
             int remaining = levels;
             do
@@ -286,7 +287,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
                 int idx = link - 1 + child;
                 if ((uint)idx >= (uint)nodesLen) return false;
 #if NET10_0_OR_GREATER
-                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)(baseOff + idx)));
+                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)idx));
 #else
                 link = Volatile.Read(ref nodes[baseOff + idx]);
 #endif
@@ -510,8 +511,8 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
                 if (link == 0) return false;
                 if (link == -1) return true;
                 var mask = ChunkSideLength - 1;
-                var data = chunk!.GetChannelData(channel).Span;
-                if (!VoxelCodec<T>.TryGetUnchecked(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                var data = chunk!.GetChannelSpanUnchecked(channel);
+                if (!VoxelCodec<T>.TryGetTrusted(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
                         x & mask, y & mask, z & mask, out value))
                     GenericOctreeThrowHelper<T>.ThrowMalformed();
                 return true;
