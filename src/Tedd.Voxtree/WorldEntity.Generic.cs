@@ -164,13 +164,27 @@ public sealed partial class WorldEntity<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGet(int channel, long x, long y, long z, out T value)
     {
-        ValidateChannel(channel);
-        ResolveCoordinates(x, y, z, out var coordinate, out var localX, out var localY, out var localZ);
-        if (_chunks.TryGetValue(coordinate, out var chunk) ||
-            (StorageOptions is not null &&
-             TryGetOrLoadChunk(new ChunkAddress(0, coordinate), out chunk)))
+        if ((uint)channel >= (uint)ChannelCount) ThrowChannelOutOfRange();
+        long cx = x >> ChunkShift, cy = y >> ChunkShift, cz = z >> ChunkShift;
+        if (!_chunks.TryGetBase(cx, cy, cz, out var chunk))
+            return TryGetCold(channel, new ChunkCoordinate(cx, cy, cz), x, y, z, out value);
+        var data = chunk!.GetChannelSpanUnchecked(channel);
+        if (!VoxelCodec<T>.TryGetTrusted(data, ChunkShift, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                (int)(x & _chunkMask), (int)(y & _chunkMask), (int)(z & _chunkMask), out value))
+            GenericOctreeThrowHelper<T>.ThrowMalformed();
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetCold(int channel, ChunkCoordinate coordinate, long x, long y, long z, out T value)
+    {
+        if (StorageOptions is not null &&
+            TryGetOrLoadChunk(new ChunkAddress(0, coordinate), out var chunk))
         {
-            value = chunk!.GetChannel(channel).Get(localX, localY, localZ);
+            var data = chunk!.GetChannelSpanUnchecked(channel);
+            if (!VoxelCodec<T>.TryGetTrusted(data, ChunkShift, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                    (int)(x & _chunkMask), (int)(y & _chunkMask), (int)(z & _chunkMask), out value))
+                GenericOctreeThrowHelper<T>.ThrowMalformed();
             return true;
         }
         value = default;
@@ -231,11 +245,22 @@ public sealed partial class WorldEntity<T> where T : unmanaged
     }
 
     /// <summary>Reads a channel at global voxel coordinates, throwing when its chunk is not loaded.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T Get(int channel, long x, long y, long z)
     {
         if (TryGet(channel, x, y, z, out var value)) return value;
-        throw new InvalidOperationException("The chunk containing the queried voxel is not loaded.");
+        return ThrowChunkNotLoaded();
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T ThrowChunkNotLoaded() =>
+        throw new InvalidOperationException("The chunk containing the queried voxel is not loaded.");
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowChannelOutOfRange() =>
+        throw new ArgumentOutOfRangeException("channel");
 
     /// <summary>Reads an LOD sample at global base-voxel coordinates.</summary>
     public T GetLod(int lodLevel, int channel, long x, long y, long z)

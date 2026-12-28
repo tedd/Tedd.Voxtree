@@ -256,9 +256,9 @@ public sealed partial class WorldEntity
     public bool TryGet(int channel, long x, long y, long z, out uint value)
     {
         if ((uint)channel >= (uint)ChannelCount) ThrowChannelOutOfRange();
-        var coordinate = new ChunkCoordinate(x >> ChunkShift, y >> ChunkShift, z >> ChunkShift);
-        if (!_chunks.TryGetValue(coordinate, out var chunk))
-            return TryGetCold(channel, coordinate, x, y, z, out value);
+        long cx = x >> ChunkShift, cy = y >> ChunkShift, cz = z >> ChunkShift;
+        if (!_chunks.TryGetBase(cx, cy, cz, out var chunk))
+            return TryGetCold(channel, new ChunkCoordinate(cx, cy, cz), x, y, z, out value);
         value = ReadChunkVoxel(chunk!, channel, (int)(x & _chunkMask), (int)(y & _chunkMask), (int)(z & _chunkMask));
         return true;
     }
@@ -266,6 +266,16 @@ public sealed partial class WorldEntity
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint ReadChunkVoxel(OctreeChunk chunk, int channel, int localX, int localY, int localZ)
     {
+        if (chunk.TryGetDirectChannelArray(channel) is { } arr)
+        {
+            if (arr.Length == OctreeCodec.HeaderSize + 1 &&
+                (StorageKind)(arr[1] & 0x03) == StorageKind.Uniform)
+            {
+                byte b = arr[OctreeCodec.HeaderSize];
+                if ((sbyte)b >= 0) return b;
+            }
+            return ReadChunkVoxelArraySlow(arr, ChunkShift, localX, localY, localZ);
+        }
         var data = chunk.GetChannelSpanUnchecked(channel);
         var kind = OctreeCodec.GetStorageKindUnchecked(data);
         if (kind == StorageKind.Uniform && data.Length == OctreeCodec.HeaderSize + 1)
@@ -277,12 +287,12 @@ public sealed partial class WorldEntity
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static uint ReadChunkVoxelSlow(ReadOnlySpan<byte> data, int levels, StorageKind kind, int x, int y, int z)
-    {
-        if (!OctreeCodec.TryGetTrusted(data, levels, kind, x, y, z, out var value))
-            OctreeThrowHelper.ThrowMalformed();
-        return value;
-    }
+    private static uint ReadChunkVoxelArraySlow(byte[] data, int levels, int x, int y, int z) =>
+        OctreeCodec.GetTrustedArray(data, levels, x, y, z);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint ReadChunkVoxelSlow(ReadOnlySpan<byte> data, int levels, StorageKind kind, int x, int y, int z) =>
+        OctreeCodec.GetTrusted(data, levels, kind, x, y, z);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool TryGetCold(int channel, ChunkCoordinate coordinate, long x, long y, long z, out uint value)
@@ -351,6 +361,7 @@ public sealed partial class WorldEntity
     }
 
     /// <summary>Reads a channel at global voxel coordinates, throwing when its chunk is not loaded.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint Get(int channel, long x, long y, long z)
     {
         if (TryGet(channel, x, y, z, out var value)) return value;
@@ -414,6 +425,8 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
     private readonly ReadOnlyDictionary<ChunkCoordinate, TChunk> _readOnlyItems;
     private readonly ReadOnlyDictionary<ChunkAddress, TChunk> _readOnlyAllItems;
     private readonly CacheEntry[] _cache = new CacheEntry[CacheSize];
+    // Zero-write-barrier L0 MRU slot index into _cache: skips 64-bit multiply hash on localized runs with 0 GC barriers (ALG-05).
+    private int _lastSlot;
     private ulong _access;
     private long _estimatedBytes;
 
@@ -443,26 +456,64 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryGetValue(ChunkCoordinate coordinate, out TChunk? value)
+    internal bool TryGetBase(long x, long y, long z, out TChunk? value)
     {
-        int set = GetSetIndex(coordinate.X, coordinate.Y, coordinate.Z, 0);
         var cache = _cache;
+#if NET10_0_OR_GREATER
+        ref var last = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(cache);
+        ref var mru = ref Unsafe.Add(ref last, (nuint)(uint)_lastSlot);
+#else
+        ref var mru = ref cache[_lastSlot];
+#endif
+        var mruVal = mru.Value;
+        if (mruVal is not null && mru.LodLevel == 0 &&
+            mru.Coordinate.X == x && mru.Coordinate.Y == y && mru.Coordinate.Z == z)
+        {
+            mru.State!.LastAccessSequence = ++_access;
+            value = mruVal;
+            return true;
+        }
+        return TryGetBaseL1(x, y, z, out value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryGetBaseL1(long x, long y, long z, out TChunk? value)
+    {
+        int set = GetSetIndex(x, y, z, 0);
+        var cache = _cache;
+#if NET10_0_OR_GREATER
+        ref var c0 = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(cache);
+        ref var e0 = ref Unsafe.Add(ref c0, (nuint)(uint)set);
+#else
         ref var e0 = ref cache[set];
-        if (e0.Value is not null && e0.LodLevel == 0 && e0.Coordinate == coordinate)
+#endif
+        if (e0.Value is not null && e0.LodLevel == 0 &&
+            e0.Coordinate.X == x && e0.Coordinate.Y == y && e0.Coordinate.Z == z)
         {
             e0.State!.LastAccessSequence = ++_access;
+            _lastSlot = set;
             value = e0.Value;
             return true;
         }
+#if NET10_0_OR_GREATER
+        ref var e1 = ref Unsafe.Add(ref c0, (nuint)(uint)(set + 1));
+#else
         ref var e1 = ref cache[set + 1];
-        if (e1.Value is not null && e1.LodLevel == 0 && e1.Coordinate == coordinate)
+#endif
+        if (e1.Value is not null && e1.LodLevel == 0 &&
+            e1.Coordinate.X == x && e1.Coordinate.Y == y && e1.Coordinate.Z == z)
         {
             e1.State!.LastAccessSequence = ++_access;
+            _lastSlot = set + 1;
             value = e1.Value;
             return true;
         }
-        return TryGetValueMiss(coordinate, set, out value);
+        return TryGetValueMiss(new ChunkCoordinate(x, y, z), set, out value);
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetValue(ChunkCoordinate coordinate, out TChunk? value) =>
+        TryGetBase(coordinate.X, coordinate.Y, coordinate.Z, out value);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool TryGetValueMiss(ChunkCoordinate coordinate, int set, out TChunk? value)
@@ -472,7 +523,7 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
             var address = new ChunkAddress(0, coordinate);
             var state = _residency[address];
             state.LastAccessSequence = ++_access;
-            InsertCache(set, address, found, state);
+            _lastSlot = InsertCache(set, address, found, state);
             value = found;
             return true;
         }
@@ -483,12 +534,20 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetValue(ChunkAddress address, out TChunk? value)
     {
-        int set = GetSetIndex(address.X, address.Y, address.Z, address.LodLevel);
         var cache = _cache;
+        ref var mru = ref cache[_lastSlot];
+        if (mru.Value is not null && mru.LodLevel == address.LodLevel && mru.Coordinate == address.Coordinate)
+        {
+            mru.State!.LastAccessSequence = ++_access;
+            value = mru.Value;
+            return true;
+        }
+        int set = GetSetIndex(address.X, address.Y, address.Z, address.LodLevel);
         ref var e0 = ref cache[set];
         if (e0.Value is not null && e0.LodLevel == address.LodLevel && e0.Coordinate == address.Coordinate)
         {
             e0.State!.LastAccessSequence = ++_access;
+            _lastSlot = set;
             value = e0.Value;
             return true;
         }
@@ -496,6 +555,7 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
         if (e1.Value is not null && e1.LodLevel == address.LodLevel && e1.Coordinate == address.Coordinate)
         {
             e1.State!.LastAccessSequence = ++_access;
+            _lastSlot = set + 1;
             value = e1.Value;
             return true;
         }
@@ -509,7 +569,7 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
         {
             var state = _residency[address];
             state.LastAccessSequence = ++_access;
-            InsertCache(set, address, found, state);
+            _lastSlot = InsertCache(set, address, found, state);
             value = found;
             return true;
         }
@@ -551,7 +611,7 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
         _estimatedBytes = nextEstimatedBytes;
 
         int set = GetSetIndex(address.X, address.Y, address.Z, address.LodLevel);
-        InsertCache(set, address, value, state);
+        _lastSlot = InsertCache(set, address, value, state);
     }
 
     internal bool Remove(ChunkAddress address)
@@ -581,6 +641,7 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
         _baseItems.Clear();
         _residency.Clear();
         Array.Clear(_cache, 0, _cache.Length);
+        _lastSlot = 0;
         _access = 0;
         _estimatedBytes = 0;
     }
@@ -625,25 +686,28 @@ internal sealed class RecentChunkMap<TChunk> where TChunk : class
             if (!state.IsImplicitEmpty) state.IsDirty = true;
     }
 
-    private void InsertCache(int set, ChunkAddress address, TChunk value, ResidencyState state)
+    private int InsertCache(int set, ChunkAddress address, TChunk value, ResidencyState state)
     {
         var cache = _cache;
         ref var e0 = ref cache[set];
         if (e0.Value is null || (e0.LodLevel == address.LodLevel && e0.Coordinate == address.Coordinate))
         {
             e0 = new CacheEntry(address, value, state);
-            return;
+            return set;
         }
         ref var e1 = ref cache[set + 1];
         if (e1.Value is null || (e1.LodLevel == address.LodLevel && e1.Coordinate == address.Coordinate))
         {
             e1 = new CacheEntry(address, value, state);
-            return;
+            return set + 1;
         }
         if (e0.State!.LastAccessSequence <= e1.State!.LastAccessSequence)
+        {
             e0 = new CacheEntry(address, value, state);
-        else
-            e1 = new CacheEntry(address, value, state);
+            return set;
+        }
+        e1 = new CacheEntry(address, value, state);
+        return set + 1;
     }
 
     private struct CacheEntry

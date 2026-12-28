@@ -70,6 +70,17 @@ public ref struct DenseVoxelBlockSpan
 /// <summary>Allocation-free indexing and conversion of dense cubic voxel buffers.</summary>
 public static class DenseVoxel
 {
+    // Precomputed 256-entry 3D Morton X-axis table for aligned 2x2x2 cube origins (1 KiB, L1-resident; covers levels 1..9).
+    private static readonly int[] s_mortonAxis2 = CreateMortonAxis2Table();
+
+    private static int[] CreateMortonAxis2Table()
+    {
+        var table = new int[256];
+        for (int i = 0; i < 256; i++)
+            table[i] = (int)global::Tedd.MortonEncoding.Encode((uint)(2 * i), 0u, 0u);
+        return table;
+    }
+
     internal static void Validate(DenseVoxelLayout layout)
     {
         if ((uint)layout > (uint)DenseVoxelLayout.LinearZYX)
@@ -184,15 +195,12 @@ public static class DenseVoxel
         }
 
         // The eight voxels of an aligned 2x2x2 cube are consecutive in Morton order.
-        // Interleave only its origin. Its low three bits select X, Y and Z respectively.
+        // Interleave only its origin using the static L1-resident Morton table (ALG-08).
         int halfSide = side >> 1;
-        int* axis = stackalloc int[halfSide];
-        for (var i = 0; i < halfSide; i++)
-            axis[i] = (int)global::Tedd.MortonEncoding.Encode((uint)(2 * i), 0u, 0u);
-
         var toMorton = destinationLayout == DenseVoxelLayout.Morton;
         var linear = toMorton ? sourceLayout : destinationLayout;
 
+        fixed (int* axis = s_mortonAxis2)
         fixed (T* srcPtr = source)
         fixed (T* dstPtr = destination)
         {

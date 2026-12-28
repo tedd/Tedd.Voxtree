@@ -19,6 +19,67 @@ internal static class ChunkCompressionCodec
         encoder.Write(source);
     }
 
+#if NET10_0_OR_GREATER
+    internal static bool TryGetMaxOneShotCompressedLength(int inputLength, ChunkCompression compression, out int maxLength)
+    {
+        maxLength = 0;
+#if NET11_0_OR_GREATER
+        if (compression == ChunkCompression.Zstandard)
+        {
+            long max = ZstandardEncoder.GetMaxCompressedLength(inputLength);
+            if (max <= int.MaxValue - 64)
+            {
+                maxLength = (int)max;
+                return true;
+            }
+            return false;
+        }
+#endif
+        if (compression == ChunkCompression.Brotli)
+        {
+            int max = BrotliEncoder.GetMaxCompressedLength(inputLength);
+            if (max > 0)
+            {
+                maxLength = max;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool TryCompressOneShot(ReadOnlySpan<byte> source, Span<byte> destination,
+        ChunkCompression compression, CompressionLevel level, out int bytesWritten)
+    {
+        bytesWritten = 0;
+#if NET11_0_OR_GREATER
+        if (compression == ChunkCompression.Zstandard)
+        {
+            int quality = level switch
+            {
+                CompressionLevel.NoCompression => ZstandardCompressionOptions.MinQuality,
+                CompressionLevel.Fastest => 1,
+                CompressionLevel.SmallestSize => 19,
+                _ => ZstandardCompressionOptions.DefaultQuality
+            };
+            return ZstandardEncoder.TryCompress(source, destination, out bytesWritten,
+                quality, ZstandardCompressionOptions.DefaultWindowLog2);
+        }
+#endif
+        if (compression == ChunkCompression.Brotli)
+        {
+            int quality = level switch
+            {
+                CompressionLevel.NoCompression => 0,
+                CompressionLevel.Fastest => 1,
+                CompressionLevel.SmallestSize => 11,
+                _ => 4
+            };
+            return BrotliEncoder.TryCompress(source, destination, out bytesWritten, quality, window: 22);
+        }
+        return false;
+    }
+#endif
+
     internal static ReadOnlyMemory<byte> Decompress(byte[] source, int offset, int length, int expectedLength,
         ChunkCompression compression)
     {
@@ -28,7 +89,27 @@ internal static class ChunkCompressionCodec
             return source.AsMemory(offset, length);
         }
 
+#if NET10_0_OR_GREATER
+        var output = GC.AllocateUninitializedArray<byte>(expectedLength);
+#if NET11_0_OR_GREATER
+        if (compression == ChunkCompression.Zstandard)
+        {
+            if (!ZstandardDecoder.TryDecompress(source.AsSpan(offset, length), output, out int zstdWritten) ||
+                zstdWritten != expectedLength)
+                throw new InvalidDataException("Decompressed chunk length does not match its header.");
+            return output;
+        }
+#endif
+        if (compression == ChunkCompression.Brotli)
+        {
+            if (!BrotliDecoder.TryDecompress(source.AsSpan(offset, length), output, out int brotliWritten) ||
+                brotliWritten != expectedLength)
+                throw new InvalidDataException("Decompressed chunk length does not match its header.");
+            return output;
+        }
+#else
         var output = new byte[expectedLength];
+#endif
         using var input = new MemoryStream(source, offset, length, writable: false, publiclyVisible: true);
         using var decoder = CreateDecoder(input, compression);
         var written = 0;

@@ -2,6 +2,13 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace Tedd.Voxtree;
 
@@ -121,9 +128,72 @@ internal static class ChunkFile
     private const byte LegacyVersion = 1;
     private const byte Version = 2;
     private static readonly uint[] Crc32Table = CreateCrc32Table();
+#if NET10_0_OR_GREATER
+    private static readonly uint s_tempSalt = (uint)Environment.ProcessId ^ (uint)Environment.TickCount;
+    private static long s_tempCounter;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CountInt64Chars(long value)
+    {
+        if (value == 0) return 1;
+        int len = value < 0 ? 1 : 0;
+        ulong v = value < 0 ? unchecked((ulong)(-value)) : (ulong)value;
+        while (v >= 10) { v /= 10; len++; }
+        return len + 1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static char HexDigit(int nibble) => (char)(nibble < 10 ? ('0' + nibble) : ('a' + nibble - 10));
+#endif
 
     internal static string GetPath(ChunkStorageOptions options, ChunkAddress address)
     {
+#if NET10_0_OR_GREATER
+        var dir = options.DirectoryPath;
+        int dirLen = dir.Length;
+        bool hasTrailingSep = dirLen > 0 && (dir[dirLen - 1] == Path.DirectorySeparatorChar || dir[dirLen - 1] == Path.AltDirectorySeparatorChar);
+        int lod = address.LodLevel;
+        int lodLen = lod == 0 ? 0 : (4 + CountInt64Chars(lod) + 1); // "lod-" + lod + sep
+        var c = address.Coordinate;
+        int xLen = CountInt64Chars(c.X);
+        int yLen = CountInt64Chars(c.Y);
+        int zLen = CountInt64Chars(c.Z);
+        // <dir>[sep][lod-<lod><sep>]<xx><sep><zz><sep><X>_<Y>_<Z>.vxc
+        int totalLen = dirLen + (hasTrailingSep ? 0 : 1) + lodLen + 2 + 1 + 2 + 1 + xLen + 1 + yLen + 1 + zLen + 4;
+        return string.Create(totalLen, (dir, hasTrailingSep, lod, c.X, c.Y, c.Z), static (dst, st) =>
+        {
+            char sep = Path.DirectorySeparatorChar;
+            int pos = 0;
+            st.dir.AsSpan().CopyTo(dst);
+            pos += st.dir.Length;
+            if (!st.hasTrailingSep) dst[pos++] = sep;
+            if (st.lod != 0)
+            {
+                "lod-".AsSpan().CopyTo(dst[pos..]);
+                pos += 4;
+                st.lod.TryFormat(dst[pos..], out int lw, default, CultureInfo.InvariantCulture);
+                pos += lw;
+                dst[pos++] = sep;
+            }
+            byte xb = unchecked((byte)st.X);
+            dst[pos++] = HexDigit(xb >> 4);
+            dst[pos++] = HexDigit(xb & 0xF);
+            dst[pos++] = sep;
+            byte zb = unchecked((byte)st.Z);
+            dst[pos++] = HexDigit(zb >> 4);
+            dst[pos++] = HexDigit(zb & 0xF);
+            dst[pos++] = sep;
+            st.X.TryFormat(dst[pos..], out int xw, default, CultureInfo.InvariantCulture);
+            pos += xw;
+            dst[pos++] = '_';
+            st.Y.TryFormat(dst[pos..], out int yw, default, CultureInfo.InvariantCulture);
+            pos += yw;
+            dst[pos++] = '_';
+            st.Z.TryFormat(dst[pos..], out int zw, default, CultureInfo.InvariantCulture);
+            pos += zw;
+            ".vxc".AsSpan().CopyTo(dst[pos..]);
+        });
+#else
         var coordinate = address.Coordinate;
         var xShard = ((byte)coordinate.X).ToString("x2", CultureInfo.InvariantCulture);
         var zShard = ((byte)coordinate.Z).ToString("x2", CultureInfo.InvariantCulture);
@@ -136,6 +206,7 @@ internal static class ChunkFile
             : Path.Combine(options.DirectoryPath,
                 "lod-" + address.LodLevel.ToString(CultureInfo.InvariantCulture));
         return Path.Combine(layerDirectory, xShard, zShard, name);
+#endif
     }
 
     internal static void Save(ChunkStorageOptions options, ChunkAddress address,
@@ -163,6 +234,29 @@ internal static class ChunkFile
             }
             return;
         }
+
+#if NET10_0_OR_GREATER
+        // Zero-stream single-buffer pooled compression for Zstandard (.NET 11+) and Brotli (.NET 10+) (MEM-03).
+        if (ChunkCompressionCodec.TryGetMaxOneShotCompressedLength(packet.Length, compression, out int maxPayload))
+        {
+            int capacity = checked(HeaderSize + maxPayload);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(capacity);
+            try
+            {
+                if (ChunkCompressionCodec.TryCompressOneShot(packet, rented.AsSpan(HeaderSize, maxPayload),
+                        compression, options.CompressionLevel, out int payloadLen))
+                {
+                    WriteHeader(rented.AsSpan(0, HeaderSize), compression, packet.Length, payloadLen, coordinate, crc, address.LodLevel);
+                    WriteAtomically(path, rented, HeaderSize + payloadLen);
+                    return;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+#endif
 
         // Compress straight into a single buffer leaving HeaderSize bytes at the front (MEM-03).
         using var output = new MemoryStream(Math.Min(checked(HeaderSize + packet.Length), 65536));
@@ -248,7 +342,23 @@ internal static class ChunkFile
         var directory = Path.GetDirectoryName(path)!;
         if (!Directory.Exists(directory))
             Directory.CreateDirectory(directory);
+#if NET10_0_OR_GREATER
+        ulong id = (ulong)Interlocked.Increment(ref s_tempCounter);
+        uint salt = s_tempSalt;
+        var temporary = string.Create(path.Length + 1 + 8 + 16 + 4, (path, salt, id), static (dst, st) =>
+        {
+            st.path.AsSpan().CopyTo(dst);
+            int p = st.path.Length;
+            dst[p++] = '.';
+            st.salt.TryFormat(dst[p..], out _, "x8", CultureInfo.InvariantCulture);
+            p += 8;
+            st.id.TryFormat(dst[p..], out _, "x16", CultureInfo.InvariantCulture);
+            p += 16;
+            ".tmp".AsSpan().CopyTo(dst[p..]);
+        });
+#else
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+#endif
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
@@ -270,9 +380,67 @@ internal static class ChunkFile
         }
     }
 
-    private static uint ComputeCrc32(ReadOnlySpan<byte> data)
+    internal static uint ComputeCrc32(ReadOnlySpan<byte> data)
     {
-        var crc = uint.MaxValue;
+        uint crc = uint.MaxValue;
+#if NET10_0_OR_GREATER
+        if (Pclmulqdq.IsSupported && Sse41.IsSupported && BitConverter.IsLittleEndian && data.Length >= 64)
+        {
+            ref byte src = ref MemoryMarshal.GetReference(data);
+            nuint len = (nuint)data.Length;
+            nuint offset = 0;
+
+            // 4-lane PCLMULQDQ folding for bit-reflected IEEE 802.3 CRC-32 (0xedb88320, SIMD-17).
+            Vector128<ulong> x0 = Vector128.LoadUnsafe(ref src, 0).AsUInt64() ^ Vector128.CreateScalar((ulong)crc);
+            Vector128<ulong> x1 = Vector128.LoadUnsafe(ref src, 16).AsUInt64();
+            Vector128<ulong> x2 = Vector128.LoadUnsafe(ref src, 32).AsUInt64();
+            Vector128<ulong> x3 = Vector128.LoadUnsafe(ref src, 48).AsUInt64();
+            offset = 64;
+
+            if (len - offset >= 64)
+            {
+                // k1 = x^(512+64) mod P, k2 = x^512 mod P (bit-reflected, shifted left 1)
+                Vector128<ulong> k1k2 = Vector128.Create(0x154442BD4UL, 0x1C6E41596UL);
+                do
+                {
+                    Vector128<ulong> d0 = Vector128.LoadUnsafe(ref src, offset).AsUInt64();
+                    Vector128<ulong> d1 = Vector128.LoadUnsafe(ref src, offset + 16).AsUInt64();
+                    Vector128<ulong> d2 = Vector128.LoadUnsafe(ref src, offset + 32).AsUInt64();
+                    Vector128<ulong> d3 = Vector128.LoadUnsafe(ref src, offset + 48).AsUInt64();
+                    x0 = Pclmulqdq.CarrylessMultiply(x0, k1k2, 0x00) ^ Pclmulqdq.CarrylessMultiply(x0, k1k2, 0x11) ^ d0;
+                    x1 = Pclmulqdq.CarrylessMultiply(x1, k1k2, 0x00) ^ Pclmulqdq.CarrylessMultiply(x1, k1k2, 0x11) ^ d1;
+                    x2 = Pclmulqdq.CarrylessMultiply(x2, k1k2, 0x00) ^ Pclmulqdq.CarrylessMultiply(x2, k1k2, 0x11) ^ d2;
+                    x3 = Pclmulqdq.CarrylessMultiply(x3, k1k2, 0x00) ^ Pclmulqdq.CarrylessMultiply(x3, k1k2, 0x11) ^ d3;
+                    offset += 64;
+                } while (len - offset >= 64);
+            }
+
+            // Fold 4x128 -> 1x128 using k3 = x^(128+64) mod P, k4 = x^128 mod P.
+            Vector128<ulong> k3k4 = Vector128.Create(0x1751997D0UL, 0x0CCAA009EUL);
+            x1 ^= Pclmulqdq.CarrylessMultiply(x0, k3k4, 0x00) ^ Pclmulqdq.CarrylessMultiply(x0, k3k4, 0x11);
+            x2 ^= Pclmulqdq.CarrylessMultiply(x1, k3k4, 0x00) ^ Pclmulqdq.CarrylessMultiply(x1, k3k4, 0x11);
+            x3 ^= Pclmulqdq.CarrylessMultiply(x2, k3k4, 0x00) ^ Pclmulqdq.CarrylessMultiply(x2, k3k4, 0x11);
+
+            while (len - offset >= 16)
+            {
+                Vector128<ulong> d = Vector128.LoadUnsafe(ref src, offset).AsUInt64();
+                x3 = Pclmulqdq.CarrylessMultiply(x3, k3k4, 0x00) ^ Pclmulqdq.CarrylessMultiply(x3, k3k4, 0x11) ^ d;
+                offset += 16;
+            }
+
+            // Fold 128 -> 64 -> 32 via Barrett reduction.
+            Vector128<ulong> mask32 = Vector128.Create(0xFFFFFFFFUL, 0UL);
+            Vector128<ulong> r = Pclmulqdq.CarrylessMultiply(x3, k3k4, 0x10) ^ Sse2.ShiftRightLogical128BitLane(x3, 8);
+            Vector128<ulong> k5 = Vector128.Create(0x163CD6124UL, 0UL);
+            r = Pclmulqdq.CarrylessMultiply(r & mask32, k5, 0x00) ^ Sse2.ShiftRightLogical128BitLane(r, 4);
+
+            Vector128<ulong> barrett = Vector128.Create(0x1F7011641UL, 0x1DB710641UL);
+            Vector128<ulong> t1 = Pclmulqdq.CarrylessMultiply(r & mask32, barrett, 0x00);
+            Vector128<ulong> t2 = Pclmulqdq.CarrylessMultiply(t1 & mask32, barrett, 0x10);
+            crc = (r ^ t2).AsUInt32().GetElement(1);
+            data = data[(int)offset..];
+        }
+#endif
         // Each table accounts for one byte and the zero bytes that follow it.
         // Eight independent lookups replace eight dependent checksum updates.
         var tables = Crc32Table;
