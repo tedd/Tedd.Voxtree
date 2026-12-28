@@ -206,8 +206,8 @@ public sealed partial class OctreeWorld
             long parallelTotal = emptyCount;
             var localTasks = tasks;
 #if NET10_0_OR_GREATER
-            var workState = new CountParallelState(localTasks, channel, filter, &parallelTotal);
-            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &CountParallelWorker, (nint)(&workState));
+            var workState = new CountParallelState(channel, filter, &parallelTotal);
+            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &CountParallelWorker, localTasks, (nint)(&workState));
 #else
             VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, idx =>
             {
@@ -229,21 +229,21 @@ public sealed partial class OctreeWorld
 #if NET10_0_OR_GREATER
     private readonly unsafe struct CountParallelState
     {
-        public readonly ChunkLeafTask[] Tasks;
         public readonly int Channel;
         public readonly VoxelFilter Filter;
         public readonly long* Total;
 
-        public CountParallelState(ChunkLeafTask[] tasks, int channel, VoxelFilter filter, long* total)
+        public CountParallelState(int channel, VoxelFilter filter, long* total)
         {
-            Tasks = tasks; Channel = channel; Filter = filter; Total = total;
+            Channel = channel; Filter = filter; Total = total;
         }
     }
 
-    private static unsafe void CountParallelWorker(nint statePtr, int idx)
+    private static unsafe void CountParallelWorker(object? tasksObj, nint statePtr, int idx)
     {
+        var tasks = (ChunkLeafTask[])tasksObj!;
         ref readonly var s = ref Unsafe.AsRef<CountParallelState>((void*)statePtr);
-        ref readonly var t = ref s.Tasks[idx];
+        ref readonly var t = ref tasks[idx];
         int c = t.Chunk.GetChannel(s.Channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), s.Filter);
         if (c != 0) Interlocked.Add(ref *s.Total, c);
     }
@@ -411,8 +411,8 @@ public sealed partial class OctreeWorld
             fixed (uint* dstPtr = destination)
             {
 #if NET10_0_OR_GREATER
-                var copyState = new CopyParallelState(localTasks, taskCount, firstChannel, channelVoxelCount, dstPtr, box, layout);
-                VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, &CopyParallelWorker, (nint)(&copyState));
+                var copyState = new CopyParallelState(taskCount, firstChannel, channelVoxelCount, dstPtr, box, layout);
+                VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, &CopyParallelWorker, localTasks, (nint)(&copyState));
 #else
                 var p = dstPtr;
                 VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, workIdx =>
@@ -443,7 +443,6 @@ public sealed partial class OctreeWorld
 #if NET10_0_OR_GREATER
     private readonly unsafe struct CopyParallelState
     {
-        public readonly ChunkLeafTask[] Tasks;
         public readonly int TaskCount;
         public readonly int FirstChannel;
         public readonly int ChannelVoxelCount;
@@ -451,20 +450,21 @@ public sealed partial class OctreeWorld
         public readonly VoxelBox Box;
         public readonly DenseVoxelLayout Layout;
 
-        public CopyParallelState(ChunkLeafTask[] tasks, int taskCount, int firstChannel,
+        public CopyParallelState(int taskCount, int firstChannel,
             int channelVoxelCount, uint* dstPtr, VoxelBox box, DenseVoxelLayout layout)
         {
-            Tasks = tasks; TaskCount = taskCount; FirstChannel = firstChannel;
+            TaskCount = taskCount; FirstChannel = firstChannel;
             ChannelVoxelCount = channelVoxelCount; DstPtr = dstPtr; Box = box; Layout = layout;
         }
     }
 
-    private static unsafe void CopyParallelWorker(nint statePtr, int workIdx)
+    private static unsafe void CopyParallelWorker(object? tasksObj, nint statePtr, int workIdx)
     {
+        var tasks = (ChunkLeafTask[])tasksObj!;
         ref readonly var s = ref Unsafe.AsRef<CopyParallelState>((void*)statePtr);
         int cOffset = workIdx / s.TaskCount;
         int tIdx = workIdx - cOffset * s.TaskCount;
-        ref readonly var t = ref s.Tasks[tIdx];
+        ref readonly var t = ref tasks[tIdx];
         var dstSlice = new Span<uint>(s.DstPtr + cOffset * s.ChannelVoxelCount, s.ChannelVoxelCount);
         var state = new OctreeQueries.State(OctreeQueries.QueryKind.Copy,
             Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), default)
