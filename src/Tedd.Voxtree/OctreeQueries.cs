@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Tedd.Voxtree;
 
@@ -63,10 +65,87 @@ internal static class OctreeQueries
         }
         var body = data[..^1];
         var root = body.Length - data[^1];
+        if (state.Kind == QueryKind.Count && tree.Levels >= 6 &&
+            state.Box.MinX == 0 && state.Box.MinY == 0 && state.Box.MinZ == 0 &&
+            state.Box.MaxX == tree.SideLength && state.Box.MaxY == tree.SideLength && state.Box.MaxZ == tree.SideLength &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(8, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            state.Count += CountWholeParallel8(body, root, tree.Levels, state.Filter);
+            return;
+        }
         if (state.Kind == QueryKind.Count || state.Kind == QueryKind.Any)
             VisitMatches(body, root, tree.Levels, 0, 0, 0, ref state);
         else
             Visit(body, root, tree.Levels, 0, 0, 0, ref state);
+    }
+
+    private readonly unsafe struct ParallelCountState
+    {
+        public readonly byte* Body;
+        public readonly int BodyLength;
+        public readonly int RootOffset;
+        public readonly int Levels;
+        public readonly byte UniformMask;
+        public readonly uint* Tokens;
+        public readonly VoxelFilter Filter;
+        public readonly int* Counts;
+        public readonly int* Malformed;
+
+        public ParallelCountState(byte* body, int bodyLength, int rootOffset, int levels,
+            byte uniformMask, uint* tokens, VoxelFilter filter, int* counts, int* malformed)
+        {
+            Body = body; BodyLength = bodyLength; RootOffset = rootOffset; Levels = levels;
+            UniformMask = uniformMask; Tokens = tokens; Filter = filter; Counts = counts; Malformed = malformed;
+        }
+    }
+
+    private static unsafe void CountOctantWorker(object? _, nint statePtr, int child)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ParallelCountState>((void*)statePtr);
+        if ((s.UniformMask & (1 << child)) != 0)
+        {
+            s.Counts[child] = s.Filter.Matches(s.Tokens[child]) ? (1 << ((s.Levels - 1) * 3)) : 0;
+            return;
+        }
+        uint distance = s.Tokens[child];
+        if (distance == 0 || distance > (uint)(s.RootOffset - OctreeCodec.HeaderSize))
+        {
+            Volatile.Write(ref *s.Malformed, 1);
+            return;
+        }
+        try
+        {
+            var body = new ReadOnlySpan<byte>(s.Body, s.BodyLength);
+            s.Counts[child] = CountWhole(body, s.RootOffset - (int)distance, s.Levels - 1, s.Filter);
+        }
+        catch (FormatException)
+        {
+            Volatile.Write(ref *s.Malformed, 1);
+        }
+    }
+
+    private static unsafe int CountWholeParallel8(ReadOnlySpan<byte> body, int rootOffset, int levels, VoxelFilter filter)
+    {
+        uint* tokens = stackalloc uint[8];
+        var mask = ReadNode(body, rootOffset, levels, new Span<uint>(tokens, 8));
+        if (mask == byte.MaxValue)
+            return filter.CountIn(new ReadOnlySpan<uint>(tokens, 8)) << ((levels - 1) * 3);
+
+        int* counts = stackalloc int[8];
+        int malformed = 0;
+        fixed (byte* bodyPtr = body)
+        {
+            var state = new ParallelCountState(bodyPtr, body.Length, rootOffset, levels, mask, tokens, filter, counts, &malformed);
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(8, VoxelWorkProfile.ComputeHeavy, &CountOctantWorker, null, (nint)(&state));
+#else
+            nint stateAddr = (nint)(&state);
+            VoxelWorkScheduler.Execute(8, VoxelWorkProfile.ComputeHeavy, c => CountOctantWorker(null, stateAddr, c));
+#endif
+        }
+        if (malformed != 0)
+            throw new FormatException("Malformed child offset.");
+        return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] + counts[7];
     }
 
     // Covered subtrees need values and volumes, not per-child geometry. Keep the
@@ -192,22 +271,39 @@ internal static class OctreeQueries
         if (level <= 0 || offset < OctreeCodec.HeaderSize || offset >= data.Length)
             throw new FormatException("Malformed tree node.");
         var size = 1 << level;
-        if (state.Kind == QueryKind.Copy && state.OutputLayout == DenseVoxelLayout.Morton && state.RingSide == 0 &&
-            state.Box.Contains(new VoxelBox(x, y, z, x + size, y + size, z + size)) &&
-            (((x - state.CopyBounds.MinX) | (y - state.CopyBounds.MinY) | (z - state.CopyBounds.MinZ)) & (size - 1)) == 0)
+        if (state.Kind == QueryKind.Copy && state.RingSide == 0 &&
+            state.Box.MinX <= x && state.Box.MinY <= y && state.Box.MinZ <= z &&
+            state.Box.MaxX >= x + size && state.Box.MaxY >= y + size && state.Box.MaxZ >= z + size)
         {
-            var start = DenseVoxel.Index(x - state.CopyBounds.MinX, y - state.CopyBounds.MinY,
-                z - state.CopyBounds.MinZ, state.CopyBounds.MaxX - state.CopyBounds.MinX, DenseVoxelLayout.Morton);
-            if (!OctreeCodec.TryDecodeMortonNode(data, offset, level, state.Values.Slice(start, size * size * size)))
-                throw new FormatException("Malformed tree node.");
-            return;
+            if (state.OutputLayout == DenseVoxelLayout.Morton)
+            {
+                if ((((x - state.CopyBounds.MinX) | (y - state.CopyBounds.MinY) | (z - state.CopyBounds.MinZ)) & (size - 1)) == 0)
+                {
+                    var start = DenseVoxel.Index(x - state.CopyBounds.MinX, y - state.CopyBounds.MinY,
+                        z - state.CopyBounds.MinZ, state.CopyBounds.MaxX - state.CopyBounds.MinX, DenseVoxelLayout.Morton);
+                    if (!OctreeCodec.TryDecodeMortonNode(data, offset, level, state.Values.Slice(start, size * size * size)))
+                        throw new FormatException("Malformed tree node.");
+                    return;
+                }
+            }
+            else
+            {
+                int dstSide = state.CopyBounds.MaxX - state.CopyBounds.MinX;
+                if (dstSide == state.CopyBounds.MaxY - state.CopyBounds.MinY &&
+                    dstSide == state.CopyBounds.MaxZ - state.CopyBounds.MinZ)
+                {
+                    int dstBase = state.RowOffset(x, y, z);
+                    var strides = state.OutputLayout == DenseVoxelLayout.Linear
+                        ? new LinearStrides(DenseVoxelLayout.Linear, dstSide)
+                        : state.Strides;
+                    if (!OctreeCodec.TryDecodeNode(data, offset, level, dstSide, dstBase, in strides, state.Values))
+                        throw new FormatException("Malformed tree node.");
+                    return;
+                }
+            }
         }
-        var cursor = offset;
-        var mask = data[cursor++];
         Span<uint> tokens = stackalloc uint[8];
-        for (var child = 0; child < 8; child++)
-            if (!OctreeCodec.TryReadVarUInt(data, ref cursor, out tokens[child]))
-                throw new FormatException("Malformed tree token.");
+        var mask = ReadNode(data, offset, level, tokens);
 
         var half = 1 << (level - 1);
         // Visit the octant containing the center first to tighten nearest bounds early.
@@ -462,7 +558,7 @@ internal static class OctreeQueries
             }
         }
 
-        private int RowOffset(int x, int y, int z)
+        internal int RowOffset(int x, int y, int z)
         {
             if (OutputLayout == DenseVoxelLayout.Morton)
                 return DenseVoxel.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ,

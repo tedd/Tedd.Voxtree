@@ -184,7 +184,7 @@ public readonly ref partial struct OctreeSpan
             throw new ArgumentException($"Destination must contain at least {Count} elements.", nameof(destination));
         if (MemoryMarshal.AsBytes(destination[..Count]).Overlaps(_data))
             throw new ArgumentException("Destination must not overlap the encoded octree.", nameof(destination));
-        if (!OctreeCodec.TryCopyTo(_data, _levels, _storageKind, destination, layout))
+        if (!OctreeCodec.TryCopyTo(_data, _levels, _storageKind, destination, layout, trusted: _trusted))
             throw new FormatException("The octree data is malformed.");
     }
 
@@ -195,7 +195,7 @@ public readonly ref partial struct OctreeSpan
     public bool TryCopyTo(Span<uint> destination, DenseVoxelLayout layout)
     {
         DenseVoxel.Validate(layout);
-        return IsValid && OctreeCodec.TryCopyTo(_data, _levels, _storageKind, destination, layout);
+        return IsValid && OctreeCodec.TryCopyTo(_data, _levels, _storageKind, destination, layout, trusted: _trusted);
     }
 
     /// <summary>Performs allocation-free structural and primitive-encoding validation.</summary>

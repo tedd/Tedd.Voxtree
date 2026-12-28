@@ -24,19 +24,27 @@ internal static class MaskedVoxelSearch<T> where T : unmanaged, IBinaryInteger<T
             var targets = Vector256.Create(expected);
             if (typeof(T) == typeof(uint) && values.Length >= 128)
             {
-                // Each true lane is all ones. Subtracting it counts one match,
-                // and even an all-match span fits in a 32-bit accumulator.
-                var even = Vector256<T>.Zero;
-                var odd = Vector256<T>.Zero;
+                // 4 independent vector accumulators saturate AVX2 execution ports (JIT-09 / SIMD-09).
+                var a0 = Vector256<T>.Zero;
+                var a1 = Vector256<T>.Zero;
+                var a2 = Vector256<T>.Zero;
+                var a3 = Vector256<T>.Zero;
                 nuint width = (nuint)Vector256<T>.Count;
+                nuint stride = width * 4;
                 nuint offset = 0;
-                for (; offset <= (nuint)values.Length - 2 * width; offset += 2 * width)
+                if ((nuint)values.Length >= stride)
                 {
-                    even -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset) & masks, targets);
-                    odd -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset + width) & masks, targets);
+                    nuint limit4 = (nuint)values.Length - stride;
+                    for (; offset <= limit4; offset += stride)
+                    {
+                        a0 -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset) & masks, targets);
+                        a1 -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset + width) & masks, targets);
+                        a2 -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset + width * 2) & masks, targets);
+                        a3 -= Vector256.Equals(Vector256.LoadUnsafe(ref start, offset + width * 3) & masks, targets);
+                    }
                 }
                 i = (int)offset;
-                count = (int)Vector256.Sum((even + odd).AsUInt32());
+                count = (int)Vector256.Sum(((a0 + a1) + (a2 + a3)).AsUInt32());
             }
             for (; i <= values.Length - Vector256<T>.Count; i += Vector256<T>.Count)
             {

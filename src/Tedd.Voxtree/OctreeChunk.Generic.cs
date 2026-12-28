@@ -287,8 +287,48 @@ public sealed class OctreeChunk<T> where T : unmanaged
         foreach (var channel in _channels)
             if (MemoryMarshal.AsBytes(destination).Overlaps(channel.Span))
                 throw new ArgumentException("Destination overlaps a channel encoding.");
+        if (ChannelCount >= 2 && total >= 32768 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(ChannelCount, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            CopyBlockChannelsParallel(x, y, z, levels, count, destination, layout);
+            return;
+        }
         for (var index = 0; index < ChannelCount; index++)
             GetChannel(index).CopyBlockTo(x, y, z, levels, destination.Slice(index * count, count), layout);
+    }
+
+    private readonly unsafe struct ChannelCopyState
+    {
+        public readonly T* Destination;
+        public readonly int X, Y, Z, Levels, Count;
+        public readonly DenseVoxelLayout Layout;
+
+        public ChannelCopyState(T* destination, int x, int y, int z, int levels, int count, DenseVoxelLayout layout)
+        {
+            Destination = destination; X = x; Y = y; Z = z; Levels = levels; Count = count; Layout = layout;
+        }
+    }
+
+    private static unsafe void CopyChannelWorker(object? chunkObj, nint statePtr, int ch)
+    {
+        var chunk = (OctreeChunk<T>)chunkObj!;
+        ref readonly var s = ref Unsafe.AsRef<ChannelCopyState>((void*)statePtr);
+        chunk.GetChannel(ch).CopyBlockTo(s.X, s.Y, s.Z, s.Levels, new Span<T>(s.Destination + (long)ch * s.Count, s.Count), s.Layout);
+    }
+
+    private unsafe void CopyBlockChannelsParallel(int x, int y, int z, int levels, int count,
+        Span<T> destination, DenseVoxelLayout layout)
+    {
+        fixed (T* dstPtr = destination)
+        {
+            var state = new ChannelCopyState(dstPtr, x, y, z, levels, count, layout);
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(ChannelCount, VoxelWorkProfile.ComputeHeavy, &CopyChannelWorker, this, (nint)(&state));
+#else
+            nint stateAddr = (nint)(&state);
+            VoxelWorkScheduler.Execute(ChannelCount, VoxelWorkProfile.ComputeHeavy, ch => CopyChannelWorker(this, stateAddr, ch));
+#endif
+        }
     }
 
     /// <summary>Gets the byte count for the versioned chunk packet, including side channels.</summary>

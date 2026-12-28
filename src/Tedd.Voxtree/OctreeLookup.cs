@@ -17,6 +17,7 @@ public sealed class OctreeLookup
     private const int NodeWords = 9;
     private readonly uint[]? _nodes;
     private readonly ReadOnlyMemory<byte> _dense;
+    private readonly byte[]? _denseArray;
     private readonly uint _uniform;
 
     internal OctreeLookup(ReadOnlySpan<byte> encoded, ReadOnlyMemory<byte> ownedEncoding)
@@ -28,6 +29,8 @@ public sealed class OctreeLookup
         if (kind == StorageKind.Dense)
         {
             _dense = ownedEncoding.IsEmpty ? encoded.ToArray() : ownedEncoding;
+            if (MemoryMarshal.TryGetArray(_dense, out var seg) && seg.Offset == 0)
+                _denseArray = seg.Array;
             return;
         }
         if (kind == StorageKind.Uniform)
@@ -50,6 +53,7 @@ public sealed class OctreeLookup
             CompileDense(body, root, Levels, SideLength, 0,
                 MemoryMarshal.Cast<byte, uint>(dense.AsSpan(OctreeCodec.HeaderSize)));
             _dense = dense;
+            _denseArray = dense;
             return;
         }
         _nodes = new uint[checked(nodeCount * NodeWords)];
@@ -73,9 +77,8 @@ public sealed class OctreeLookup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint Get(int x, int y, int z)
     {
-        if ((uint)x >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(z), z);
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
         return GetUnchecked(x, y, z);
     }
 
@@ -89,9 +92,8 @@ public sealed class OctreeLookup
     public uint Get(int x, int y, int z, out int lodLevel)
     {
         lodLevel = 0;
-        if ((uint)x >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(x), x);
-        if ((uint)y >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(y), y);
-        if ((uint)z >= (uint)SideLength) return OctreeThrowHelper.ThrowCoordinate(nameof(z), z);
+        var side = SideLength;
+        if ((uint)(x | y | z) >= (uint)side) return OctreeThrowHelper.ThrowInvalidCoordinate(x, y, z, side);
         return GetUnchecked(x, y, z, out lodLevel);
     }
 
@@ -128,8 +130,54 @@ public sealed class OctreeLookup
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint GetUnchecked(int x, int y, int z)
-        => GetUnchecked(x, y, z, out _);
+    {
+        var nodes = _nodes;
+        if (nodes is null)
+            return GetNonTreeUnchecked(x, y, z);
+
+#if NET10_0_OR_GREATER
+        ref uint nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+        nuint offset = 0;
+        for (int bit = Levels - 1; bit >= 0; bit--)
+        {
+            int child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            uint mask = Unsafe.Add(ref nodesRef, offset);
+            uint token = Unsafe.Add(ref nodesRef, offset + (nuint)(uint)child + 1);
+            if ((mask & (1u << child)) != 0)
+                return token;
+            offset = token;
+        }
+#else
+        var offset = 0;
+        for (var bit = Levels - 1; bit >= 0; bit--)
+        {
+            var child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            var token = nodes[offset + child + 1];
+            if ((nodes[offset] & (1u << child)) != 0)
+                return token;
+            offset = (int)token;
+        }
+#endif
+        return OctreeThrowHelper.ThrowMalformed();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private uint GetNonTreeUnchecked(int x, int y, int z)
+    {
+        var denseArr = _denseArray;
+        if (denseArr is not null)
+        {
+            var index = (((x << Levels) + y) << Levels) + z;
+            return BinaryPrimitives.ReadUInt32LittleEndian(denseArr.AsSpan(OctreeCodec.HeaderSize + (index << 2), sizeof(uint)));
+        }
+        if (_dense.IsEmpty)
+            return _uniform;
+        var flat = (((x << Levels) + y) << Levels) + z;
+        return BinaryPrimitives.ReadUInt32LittleEndian(_dense.Span.Slice(
+            OctreeCodec.HeaderSize + (flat << 2), sizeof(uint)));
+    }
 
     private uint GetUnchecked(int x, int y, int z, out int lodLevel)
     {
@@ -142,10 +190,24 @@ public sealed class OctreeLookup
                 lodLevel = Levels;
                 return _uniform;
             }
-            var index = ((x << Levels) + y) * SideLength + z;
-            return BinaryPrimitives.ReadUInt32LittleEndian(_dense.Span.Slice(
-                OctreeCodec.HeaderSize + index * sizeof(uint), sizeof(uint)));
+            return GetNonTreeUnchecked(x, y, z);
         }
+#if NET10_0_OR_GREATER
+        ref uint nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+        nuint offset = 0;
+        for (int bit = Levels - 1; bit >= 0; bit--)
+        {
+            int child = (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
+            uint mask = Unsafe.Add(ref nodesRef, offset);
+            uint token = Unsafe.Add(ref nodesRef, offset + (nuint)(uint)child + 1);
+            if ((mask & (1u << child)) != 0)
+            {
+                lodLevel = bit;
+                return token;
+            }
+            offset = token;
+        }
+#else
         var offset = 0;
         for (var bit = Levels - 1; bit >= 0; bit--)
         {
@@ -158,7 +220,7 @@ public sealed class OctreeLookup
             }
             offset = (int)token;
         }
-        // Construction validates the complete source before compiling the private index.
+#endif
         return OctreeThrowHelper.ThrowMalformed();
     }
 
