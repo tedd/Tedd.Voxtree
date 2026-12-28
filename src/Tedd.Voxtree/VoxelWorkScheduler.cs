@@ -69,9 +69,15 @@ public static class VoxelParallelOptions
 /// <summary>
 /// Zero-allocation steady-state, L3-cache-domain-aware persistent shard worker pool with dynamic
 /// adaptation to hardware topology, workload size, nested/concurrent callers, and external host load.
+/// Uses per-worker 128B-padded monotonic slot handshakes and direct 1:1 / direct-first item assignment
+/// to eliminate shared-counter cache-line bouncing across cores and CCDs (PAR-01, PAR-05, PAR-05b).
 /// </summary>
 internal static unsafe class VoxelWorkScheduler
 {
+    private const long StateActive = 1L;
+    private const long StateDone = 2L;
+    private const long StateCancelled = 3L;
+
     [ThreadStatic]
     private static bool t_isPoolWorker;
 
@@ -88,6 +94,7 @@ internal static unsafe class VoxelWorkScheduler
     // Dedicated background shard helpers = min(logicalCores - 1, 63); caller participates as well.
     private static readonly int s_maxWorkers = Math.Max(0, Math.Min(s_logicalCores - 1, 63));
     private static readonly int s_lastL3WorkerBoundary = Math.Min(s_maxWorkers, Math.Max(1, s_lastL3Physical));
+    private static readonly int[] s_physicalFirstOrder = s_topology.BuildPhysicalFirstWorkerOrder(s_maxWorkers);
 
     private static readonly object s_initGate = new();
     private static volatile bool s_initialized;
@@ -95,9 +102,10 @@ internal static unsafe class VoxelWorkScheduler
     private static object[]? s_workerGates;
     private static (ushort Group, ulong Mask)[]? s_affinities;
 
-    private static JobState? s_activeJob;
+    private static readonly JobState s_primaryJob = new();
+    private static int s_primaryBusy;
     private static int s_activeCallers;
-    private static int s_dispatchEpoch;
+    private static long s_dispatchEpoch;
     private static int s_affinityGeneration;
 
     // Dynamic load adaptation telemetry with hysteresis.
@@ -105,10 +113,7 @@ internal static unsafe class VoxelWorkScheduler
     private static int s_highLatencyStreak;
     private static int s_lowLatencyStreak;
     private static readonly long s_highWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 2000); // ~0.5 ms stall
-    private static readonly long s_lowWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 8000); // ~0.125 ms clean wake
-
-    // Fixed ring of pre-allocated JobState instances (zero steady-state allocation, immune to reuse races).
-    private static readonly JobState[] s_jobRing = [new(), new(), new(), new()];
+    private static readonly long s_lowWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 4000); // ~0.25 ms clean wake
 
     internal static bool IsWidenedForLoad => s_widenedForLoad != 0;
 
@@ -185,7 +190,7 @@ internal static unsafe class VoxelWorkScheduler
             return;
         }
 
-        ExecuteCore(itemCount, concurrency, body, fnPtr: null, managedState: null, state: IntPtr.Zero);
+        ExecuteCore(itemCount, concurrency, profile, body, fnPtr: null, managedState: null, state: IntPtr.Zero);
     }
 
 #if NET10_0_OR_GREATER
@@ -205,11 +210,11 @@ internal static unsafe class VoxelWorkScheduler
             return;
         }
 
-        ExecuteCore(itemCount, concurrency, body: null, fnPtr: fnPtr, managedState: managedState, state: nativeState);
+        ExecuteCore(itemCount, concurrency, profile, body: null, fnPtr: fnPtr, managedState: managedState, state: nativeState);
     }
 #endif
 
-    private static void ExecuteCore(int itemCount, int concurrency,
+    private static void ExecuteCore(int itemCount, int concurrency, VoxelWorkProfile profile,
         Action<int>? body,
 #if NET10_0_OR_GREATER
         delegate*<object?, nint, int, void> fnPtr,
@@ -234,41 +239,40 @@ internal static unsafe class VoxelWorkScheduler
 
             EnsureInitialized();
 
-            int epoch = Interlocked.Increment(ref s_dispatchEpoch);
-            var job = s_jobRing[epoch & 3];
-            if (Volatile.Read(ref job.ActiveHelpers) != 0)
-                SpinWaitNoSleep1(ref job.ActiveHelpers);
-
-            int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
-            if (Interlocked.CompareExchange(ref s_activeJob, job, null) == null)
+            if (Interlocked.CompareExchange(ref s_primaryBusy, 1, 0) == 0)
             {
-                job.Reset(epoch, itemCount, helperCount, body, fnPtr, managedState, state);
-                Interlocked.MemoryBarrier();
+                long epoch = ++s_dispatchEpoch;
+                var job = s_primaryJob;
+                int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
+                bool usePhysicalFirst = profile == VoxelWorkProfile.ComputeHeavy &&
+                                        VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                                        helperCount > s_lastL3Physical;
+                bool trackWakeStats = VoxelParallelOptions.DynamicLoadAdaptation &&
+                                      VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                                      helperCount > 0;
+                int stealMode = itemCount > helperCount + 1 ? 1 : 0;
+
+                job.Reset(epoch, itemCount, helperCount, trackWakeStats, body, fnPtr, managedState, state);
                 try
                 {
-                    PublishToWorkers(helperCount, epoch);
+                    PublishToWorkers(helperCount, epoch, stealMode, usePhysicalFirst);
 
-                    // Caller participates directly on the shared work-stealing counter.
-                    RunWorkerLoop(job, isHelper: false);
+                    // Caller directly executes item 0 (zero NextIndex RMW!) and steals extras when itemCount > concurrency.
+                    ExecuteWorkerAssigned(job, directItem: 0, stealMode);
                 }
                 finally
                 {
-                    // Strict Dekker shutdown handshake: mark finished + full barrier BEFORE checking ActiveHelpers.
-                    Volatile.Write(ref job.Finished, 1);
-                    Volatile.Write(ref s_activeJob, null);
-                    Interlocked.MemoryBarrier();
+                    DrainAndStealPreemptedWorkers(job, helperCount, epoch, usePhysicalFirst, trackWakeStats,
+                        out long maxJoinDelay, out int helpersJoined);
 
-                    if (Volatile.Read(ref job.ActiveHelpers) > 0)
-                        SpinWaitNoSleep1(ref job.ActiveHelpers);
-
-                    long elapsedTicks = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
-                    long maxJoinDelay = Volatile.Read(ref job.MaxJoinDelayTicks);
-                    int helpersJoined = Volatile.Read(ref job.HelpersJoined);
+                    long elapsedTicks = trackWakeStats ? Stopwatch.GetTimestamp() - job.DispatchTimestamp : 0;
                     var ex = job.Exception;
                     job.ClearReferences();
+                    // All helpers are provably in Done or Cancelled state for this epoch; safe to release primary slot.
+                    Volatile.Write(ref s_primaryBusy, 0);
 
-                    if (VoxelParallelOptions.DynamicLoadAdaptation && helperCount > 0)
-                        UpdateLoadAdaptation(maxJoinDelay, elapsedTicks, helpersJoined);
+                    if (trackWakeStats)
+                        UpdateLoadAdaptation(maxJoinDelay, elapsedTicks, helpersJoined, helperCount);
 
                     if (ex is not null)
                         ExceptionDispatchInfo.Capture(ex).Throw();
@@ -281,25 +285,6 @@ internal static unsafe class VoxelWorkScheduler
         finally
         {
             Interlocked.Decrement(ref s_activeCallers);
-        }
-    }
-
-    // Never invokes Thread.Sleep(1) (which causes 15.6ms stalls on Windows default timer resolution!).
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SpinWaitNoSleep1(ref int activeHelpers)
-    {
-        int spins = 0;
-        while (Volatile.Read(ref activeHelpers) > 0)
-        {
-            if (spins < 64)
-            {
-                Thread.SpinWait(16);
-                spins++;
-            }
-            else
-            {
-                Thread.Yield();
-            }
         }
     }
 
@@ -324,39 +309,153 @@ internal static unsafe class VoxelWorkScheduler
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PublishToWorkers(int helperCount, int epoch)
+    private static void PublishToWorkers(int helperCount, long epoch, int stealMode, bool usePhysicalFirst)
     {
         var workers = s_workers!;
         var gates = s_workerGates!;
-        // First publish all epochs with zero locks so already-spinning workers launch immediately in parallel!
+        if (!usePhysicalFirst)
+        {
+            // Confined linear order (0..helperCount-1): stays strictly inside last L3 domain while <= lastL3Logical.
+            for (int i = 0; i < helperCount; i++)
+            {
+                workers[i].DirectItemIndex = i + 1;
+                workers[i].StealMode = stealMode;
+                Volatile.Write(ref workers[i].TargetEpoch, epoch);
+            }
+
+            // Dekker StoreLoad barrier paired with worker's IsParked=1 -> MemoryBarrier -> Read(TargetEpoch).
+            Interlocked.MemoryBarrier();
+
+            for (int i = 0; i < helperCount; i++)
+            {
+                if (Volatile.Read(ref workers[i].IsParked) != 0)
+                {
+                    var gate = gates[i];
+                    lock (gate) Monitor.Pulse(gate);
+                }
+            }
+            return;
+        }
+
+        // Physical-cores-first dual-CCD order for Adaptive ComputeHeavy > lastL3Physical.
+        var order = s_physicalFirstOrder;
         for (int i = 0; i < helperCount; i++)
-            Volatile.Write(ref workers[i].TargetEpoch, epoch);
+        {
+            int wid = order[i];
+            workers[wid].DirectItemIndex = i + 1;
+            workers[wid].StealMode = stealMode;
+            Volatile.Write(ref workers[wid].TargetEpoch, epoch);
+        }
 
         Interlocked.MemoryBarrier();
 
-        // Only pulse individual worker gates for workers that were actually parked (zero shared-gate convoy!).
         for (int i = 0; i < helperCount; i++)
         {
-            if (Volatile.Read(ref workers[i].IsParked) != 0)
+            int wid = order[i];
+            if (Volatile.Read(ref workers[wid].IsParked) != 0)
             {
-                var gate = gates[i];
-                lock (gate)
+                var gate = gates[wid];
+                lock (gate) Monitor.Pulse(gate);
+            }
+        }
+    }
+
+    private static void DrainAndStealPreemptedWorkers(JobState job, int helperCount, long epoch,
+        bool usePhysicalFirst, bool trackWakeStats, out long maxJoinDelay, out int helpersJoined)
+    {
+        var workers = s_workers!;
+        var order = s_physicalFirstOrder;
+        long baseThreshold = epoch << 2;
+        long activeState = baseThreshold | StateActive;
+        long doneState = baseThreshold | StateDone;
+        long cancelledState = baseThreshold | StateCancelled;
+
+        maxJoinDelay = 0;
+        helpersJoined = 0;
+        bool anyActive = false;
+
+        // Pass 1: Harvest already-done helpers (zero atomics!) and CAS-cancel unstarted/preempted helpers,
+        // executing their pre-assigned items directly on the caller while active helpers run in parallel.
+        for (int k = 0; k < helperCount; k++)
+        {
+            int wid = usePhysicalFirst ? order[k] : k;
+            long s = Volatile.Read(ref workers[wid].SlotState);
+            if (s == doneState)
+            {
+                helpersJoined++;
+                if (trackWakeStats)
                 {
-                    Monitor.Pulse(gate);
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+                continue;
+            }
+            if (s < baseThreshold)
+            {
+                long prev = Interlocked.CompareExchange(ref workers[wid].SlotState, cancelledState, s);
+                if (prev == s)
+                {
+                    // Worker is locked out of this epoch; caller safely steals its direct item.
+                    if (Volatile.Read(ref job.Aborted.Value) == 0)
+                        ExecuteSingleItem(job, k + 1);
+                    continue;
+                }
+                s = prev;
+            }
+            if (s == doneState)
+            {
+                helpersJoined++;
+                if (trackWakeStats)
+                {
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+            }
+            else
+            {
+                anyActive = true;
+            }
+        }
+
+        // Pass 2: Wait for every active helper to write StateDone (strictly guarantees fixed-span validity).
+        if (anyActive)
+        {
+            for (int k = 0; k < helperCount; k++)
+            {
+                int wid = usePhysicalFirst ? order[k] : k;
+                long s = Volatile.Read(ref workers[wid].SlotState);
+                if (s == activeState)
+                {
+                    int spins = 0;
+                    do
+                    {
+                        if (spins < 64) { Thread.SpinWait(8); spins++; }
+                        else Thread.Yield();
+                        s = Volatile.Read(ref workers[wid].SlotState);
+                    } while (s == activeState);
+
+                    helpersJoined++;
+                    if (trackWakeStats)
+                    {
+                        long d = workers[wid].LastWakeDelayTicks;
+                        if (d > maxJoinDelay) maxJoinDelay = d;
+                    }
                 }
             }
         }
     }
 
-    private static void UpdateLoadAdaptation(long maxJoinDelayTicks, long jobElapsedTicks, int helpersJoined)
+    private static void UpdateLoadAdaptation(long maxJoinDelayTicks, long jobElapsedTicks,
+        int helpersJoined, int helperCount)
     {
         if (VoxelParallelOptions.PlacementMode != VoxelThreadPlacementMode.Adaptive)
             return;
 
-        // Detect external contention on the confined L3 domain either via slow helper wakeups
-        // or complete helper starvation on a non-trivial job.
+        // Detect external contention on the confined L3 domain via slow helper wakeups
+        // or helper starvation during a non-trivial dispatch.
         bool stalled = maxJoinDelayTicks > s_highWakeThresholdTicks ||
-                       (helpersJoined == 0 && jobElapsedTicks > s_highWakeThresholdTicks);
+                       (helpersJoined == 0 && jobElapsedTicks > s_highWakeThresholdTicks) ||
+                       (helperCount >= 4 && helpersJoined * 2 < helperCount && jobElapsedTicks > s_highWakeThresholdTicks);
 
         if (stalled)
         {
@@ -393,16 +492,40 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    private static void RunWorkerLoop(JobState job, bool isHelper)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExecuteSingleItem(JobState job, int index)
     {
-        if (isHelper)
+        try
         {
-            Interlocked.Increment(ref job.HelpersJoined);
-            long delay = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
-            if (delay > Volatile.Read(ref job.MaxJoinDelayTicks))
-                Volatile.Write(ref job.MaxJoinDelayTicks, delay);
+#if NET10_0_OR_GREATER
+            var fnPtr = job.FnPtr;
+            if (fnPtr != null) fnPtr(job.ManagedState, job.State, index);
+            else job.Body!(index);
+#else
+            job.Body!(index);
+#endif
         }
+        catch (Exception ex)
+        {
+            Interlocked.CompareExchange(ref job.Exception, ex, null);
+            Volatile.Write(ref job.Aborted.Value, 1);
+        }
+    }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExecuteWorkerAssigned(JobState job, int directItem, int stealMode)
+    {
+        if (stealMode == 0)
+        {
+            if (Volatile.Read(ref job.Aborted.Value) == 0)
+                ExecuteSingleItem(job, directItem);
+            return;
+        }
+        ExecuteWorkerStealLoop(job, directItem);
+    }
+
+    private static void ExecuteWorkerStealLoop(JobState job, int directItem)
+    {
         int count = job.ItemCount;
         var body = job.Body;
 #if NET10_0_OR_GREATER
@@ -412,11 +535,19 @@ internal static unsafe class VoxelWorkScheduler
 #endif
         try
         {
+            if (Volatile.Read(ref job.Aborted.Value) != 0)
+                return;
+#if NET10_0_OR_GREATER
+            if (fnPtr != null) fnPtr(managedState, state, directItem);
+            else body!(directItem);
+#else
+            body!(directItem);
+#endif
             while (true)
             {
-                if (Volatile.Read(ref job.Aborted) != 0)
+                if (Volatile.Read(ref job.Aborted.Value) != 0)
                     return;
-                int index = Interlocked.Increment(ref job.NextIndex) - 1;
+                int index = Interlocked.Increment(ref job.NextIndex.Value) - 1;
                 if (index >= count)
                     return;
 #if NET10_0_OR_GREATER
@@ -430,7 +561,7 @@ internal static unsafe class VoxelWorkScheduler
         catch (Exception ex)
         {
             Interlocked.CompareExchange(ref job.Exception, ex, null);
-            Volatile.Write(ref job.Aborted, 1);
+            Volatile.Write(ref job.Aborted.Value, 1);
         }
     }
 
@@ -571,7 +702,7 @@ internal static unsafe class VoxelWorkScheduler
         var workers = s_workers!;
         var gate = s_workerGates![workerId];
         int appliedGen = -1;
-        int lastHandledEpoch = 0;
+        long lastHandledEpoch = 0;
 
         while (true)
         {
@@ -582,28 +713,43 @@ internal static unsafe class VoxelWorkScheduler
                 appliedGen = gen;
             }
 
-            int targetEpoch = Volatile.Read(ref workers[workerId].TargetEpoch);
+            long targetEpoch = Volatile.Read(ref workers[workerId].TargetEpoch);
             if (targetEpoch != lastHandledEpoch)
             {
                 lastHandledEpoch = targetEpoch;
-                var job = Volatile.Read(ref s_activeJob);
-                if (job is not null && workerId < job.HelperCount)
+                long baseThreshold = targetEpoch << 2;
+                long activeState = baseThreshold | StateActive;
+                long cur = Volatile.Read(ref workers[workerId].SlotState);
+                bool claimed = false;
+                while (cur < baseThreshold)
                 {
-                    Interlocked.Increment(ref job.ActiveHelpers);
+                    long prev = Interlocked.CompareExchange(ref workers[workerId].SlotState, activeState, cur);
+                    if (prev == cur)
+                    {
+                        claimed = true;
+                        break;
+                    }
+                    cur = prev;
+                }
+
+                if (claimed)
+                {
+                    int directItem = workers[workerId].DirectItemIndex;
+                    int stealMode = workers[workerId].StealMode;
+                    var job = s_primaryJob;
                     try
                     {
                         if (job.Epoch == targetEpoch)
                         {
-                            long wakeDelay = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
-                            if (wakeDelay > Volatile.Read(ref job.MaxJoinDelayTicks))
-                                Volatile.Write(ref job.MaxJoinDelayTicks, wakeDelay);
-                            if (Volatile.Read(ref job.Finished) == 0)
-                                RunWorkerLoop(job, isHelper: true);
+                            if (job.TrackWakeStats)
+                                workers[workerId].LastWakeDelayTicks = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
+                            ExecuteWorkerAssigned(job, directItem, stealMode);
                         }
                     }
                     finally
                     {
-                        Interlocked.Decrement(ref job.ActiveHelpers);
+                        // Plain release store (no LOCK prefix!): informs caller worker has exited cleanly.
+                        Volatile.Write(ref workers[workerId].SlotState, baseThreshold | StateDone);
                     }
                 }
                 continue;
@@ -622,7 +768,7 @@ internal static unsafe class VoxelWorkScheduler
             }
             if (woke) continue;
 
-            // Per-worker private gate: ZERO wake convoy across workers and ZERO missed wakeups!
+            // Per-worker private gate: ZERO wake convoy across workers and ZERO missed wakeups.
             lock (gate)
             {
                 Volatile.Write(ref workers[workerId].IsParked, 1);
@@ -662,19 +808,33 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    // 128-byte cache-line-padded per-worker slot eliminates false sharing across sibling cores/CCDs (PAR-01).
+    // 128-byte cache-line-padded per-worker slot:
+    //   Line 0 (0..63): caller-written dispatch fields (read-only by worker).
+    //   Line 1 (64..127): worker-written completion/telemetry/parked state (zero write-write false sharing!).
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     private struct WorkerSlot
     {
-        [FieldOffset(0)] public int TargetEpoch;
-        [FieldOffset(64)] public int IsParked;
+        [FieldOffset(0)] public long TargetEpoch;
+        [FieldOffset(8)] public int DirectItemIndex;
+        [FieldOffset(12)] public int StealMode;
+        [FieldOffset(64)] public long SlotState;
+        [FieldOffset(72)] public long LastWakeDelayTicks;
+        [FieldOffset(80)] public int IsParked;
+    }
+
+    // Dedicated 128-byte padded atomic counter prevents false sharing between hot JobState counters (PAR-01).
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct PaddedInt
+    {
+        [FieldOffset(64)] public int Value;
     }
 
     private sealed class JobState
     {
-        public int Epoch;
+        public long Epoch;
         public int ItemCount;
         public int HelperCount;
+        public bool TrackWakeStats;
         public Action<int>? Body;
 #if NET10_0_OR_GREATER
         public delegate*<object?, nint, int, void> FnPtr;
@@ -682,16 +842,12 @@ internal static unsafe class VoxelWorkScheduler
         public nint State;
 #endif
         public long DispatchTimestamp;
-        public int NextIndex;
-        public int ActiveHelpers;
-        public int HelpersJoined;
-        public int Finished;
-        public int Aborted;
-        public long MaxJoinDelayTicks;
         public Exception? Exception;
+        public PaddedInt NextIndex;
+        public PaddedInt Aborted;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Reset(int epoch, int itemCount, int helperCount, Action<int>? body,
+        public void Reset(long epoch, int itemCount, int helperCount, bool trackWakeStats, Action<int>? body,
 #if NET10_0_OR_GREATER
             delegate*<object?, nint, int, void> fnPtr,
 #else
@@ -703,18 +859,17 @@ internal static unsafe class VoxelWorkScheduler
             Epoch = epoch;
             ItemCount = itemCount;
             HelperCount = helperCount;
+            TrackWakeStats = trackWakeStats;
             Body = body;
 #if NET10_0_OR_GREATER
             FnPtr = fnPtr;
             ManagedState = managedState;
             State = state;
 #endif
-            DispatchTimestamp = Stopwatch.GetTimestamp();
-            NextIndex = 0;
-            HelpersJoined = 0;
-            Finished = 0;
-            Aborted = 0;
-            MaxJoinDelayTicks = 0;
+            DispatchTimestamp = trackWakeStats ? Stopwatch.GetTimestamp() : 0;
+            // Caller takes 0, helpers take 1..helperCount; dynamic stealing starts at helperCount + 1.
+            NextIndex.Value = helperCount + 1;
+            Aborted.Value = 0;
             Exception = null;
         }
 
