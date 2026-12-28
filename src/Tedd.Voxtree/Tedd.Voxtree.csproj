@@ -6,7 +6,7 @@
     <LangVersion Condition="'$(TargetFramework)' != 'net11.0'">14.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version>3.0.1</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
@@ -26,6 +26,10 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tedd.Voxtree.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Tedd.MortonEncoding" Version="1.1.29" />
