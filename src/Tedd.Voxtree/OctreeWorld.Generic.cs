@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -54,7 +55,13 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     private readonly Memory<int> _nodes;
     private readonly Memory<int> _slotNext;
     private readonly Memory<OctreeChunk<T>?> _chunks;
-    private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.SupportsRecursion);
+    private readonly int[]? _nodesArray;
+    private readonly int _nodesOffset;
+    private readonly int _nodesLength;
+    private readonly OctreeChunk<T>?[]? _chunksArray;
+    private readonly int _chunksOffset;
+    private readonly int _chunksLength;
+    private readonly ScalableWorldLock _lock = new();
     private int _root, _nextNode, _freeBranch, _freeBranchCount, _freeSlot;
     private int _residentChunkCount, _branchCount;
     private ulong _revision;
@@ -83,6 +90,18 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         _nodes = workspace[..(branchCapacity * 8)];
         _slotNext = workspace.Slice(branchCapacity * 8, chunks.Length);
         _chunks = chunks;
+        if (MemoryMarshal.TryGetArray<int>(_nodes, out var nodesSeg))
+        {
+            _nodesArray = nodesSeg.Array;
+            _nodesOffset = nodesSeg.Offset;
+            _nodesLength = nodesSeg.Count;
+        }
+        if (MemoryMarshal.TryGetArray<OctreeChunk<T>?>(_chunks, out var chunksSeg))
+        {
+            _chunksArray = chunksSeg.Array;
+            _chunksOffset = chunksSeg.Offset;
+            _chunksLength = chunksSeg.Count;
+        }
         _nodes.Span.Clear();
         _chunks.Span.Clear();
         for (var index = 0; index < chunks.Length; index++) _slotNext.Span[index] = index + 1;
@@ -127,23 +146,77 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     /// <summary>The outer branch capacity.</summary>
     public int BranchCapacity => _nodes.Length / 8;
     /// <summary>The resident nonempty chunk count.</summary>
-    public int ResidentChunkCount { get { using var scope = ReadLock(); return _residentChunkCount; } }
+    public int ResidentChunkCount
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var count = Volatile.Read(ref _residentChunkCount);
+                if (_lock.ValidateOptimisticRead(seq)) return count;
+            }
+            using var scope = ReadLock();
+            return _residentChunkCount;
+        }
+    }
     /// <summary>The live branch count.</summary>
-    public int BranchCount { get { using var scope = ReadLock(); return _branchCount; } }
+    public int BranchCount
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var count = Volatile.Read(ref _branchCount);
+                if (_lock.ValidateOptimisticRead(seq)) return count;
+            }
+            using var scope = ReadLock();
+            return _branchCount;
+        }
+    }
     /// <summary>The mutation revision.</summary>
-    public ulong Revision { get { using var scope = ReadLock(); return _revision; } }
+    public ulong Revision
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var rev = Volatile.Read(ref _revision);
+                if (_lock.ValidateOptimisticRead(seq)) return rev;
+            }
+            using var scope = ReadLock();
+            return _revision;
+        }
+    }
     private int AvailableBranches => (_nodes.Length - _nextNode) / 8 + _freeBranchCount;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ValidatePoint(int x, int y, int z)
     {
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            throw new ArgumentOutOfRangeException(nameof(x), "Voxel coordinates must be inside the world.");
+        if ((uint)(x | y | z) >= (uint)SideLength)
+            ThrowPointOutOfRange();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ValidateChannel(int channel)
     {
-        if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
+        if ((uint)channel >= (uint)ChannelCount)
+            ThrowChannelOutOfRange();
     }
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowPointOutOfRange() =>
+        throw new ArgumentOutOfRangeException("x", "Voxel coordinates must be inside the world.");
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowChannelOutOfRange() =>
+        throw new ArgumentOutOfRangeException("channel");
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowUnloadedVoxel() =>
+        throw new InvalidOperationException("The queried voxel is unloaded.");
 
     private void ValidateRegion(int x, int y, int z, int levels)
     {
@@ -189,9 +262,64 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         return link;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryFindOptimistic(int x, int y, int z, out int link, out int levels, out OctreeChunk<T>? chunk)
+    {
+        chunk = null;
+        levels = Levels;
+        link = Volatile.Read(ref _root);
+        if (link > 0)
+        {
+            var nodes = _nodesArray;
+            if (nodes is null) return false;
+            int baseOff = _nodesOffset;
+            int nodesLen = _nodesLength;
+#if NET10_0_OR_GREATER
+            ref int nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+#endif
+            int remaining = levels;
+            do
+            {
+                if (--remaining < 0) return false;
+                int child = (((x >> remaining) & 1) << 2) | (((y >> remaining) & 1) << 1) | ((z >> remaining) & 1);
+                int idx = link - 1 + child;
+                if ((uint)idx >= (uint)nodesLen) return false;
+#if NET10_0_OR_GREATER
+                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)(baseOff + idx)));
+#else
+                link = Volatile.Read(ref nodes[baseOff + idx]);
+#endif
+            } while (link > 0);
+            levels = remaining;
+        }
+        if (link < -1)
+        {
+            var chunks = _chunksArray;
+            if (chunks is null) return false;
+            int slot = -link - 2;
+            if ((uint)slot >= (uint)_chunksLength) return false;
+            chunk = Volatile.Read(ref chunks[_chunksOffset + slot]);
+            if (chunk is null) return false;
+        }
+        return true;
+    }
+
     /// <summary>Gets the stored region containing a voxel.</summary>
     public OctreeWorldRegion<T> GetRegion(int x, int y, int z)
     {
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidatePoint(x, y, z);
+            if (TryFindOptimistic(x, y, z, out var optLink, out var optLevels, out var optChunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                return new OctreeWorldRegion<T>(
+                    (x >> optLevels) << optLevels, (y >> optLevels) << optLevels, (z >> optLevels) << optLevels,
+                    optLevels,
+                    optLink == 0 ? OctreeRegionKind.Unloaded : optLink == -1 ? OctreeRegionKind.Empty : OctreeRegionKind.Loaded,
+                    optChunk);
+            }
+        }
         using var scope = ReadLock();
         ValidatePoint(x, y, z);
         var link = Find(x, y, z, out var levels);
@@ -206,6 +334,16 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     /// <summary>Gets a resident chunk by chunk coordinates.</summary>
     public bool TryGetChunk(int chunkX, int chunkY, int chunkZ, out OctreeChunk<T>? chunk)
     {
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ChunkOrigin(chunkX, chunkY, chunkZ, out var ox, out var oy, out var oz);
+            if (TryFindOptimistic(ox, oy, oz, out _, out _, out var optChunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                chunk = optChunk;
+                return chunk is not null;
+            }
+        }
         using var scope = ReadLock();
         ChunkOrigin(chunkX, chunkY, chunkZ, out var x, out var y, out var z);
         var link = Find(x, y, z, out _);
@@ -357,27 +495,60 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     }
 
     /// <summary>Reads a channel voxel; false means out of bounds or unloaded.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGet(int channel, int x, int y, int z, out T value)
     {
-        using var scope = ReadLock();
-        ValidateChannel(channel);
-        value = default;
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            return false;
-        var link = Find(x, y, z, out _);
-        if (link == 0) return false;
-        if (link == -1) return true;
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidateChannel(channel);
+            value = default;
+            if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            if (TryFindOptimistic(x, y, z, out var link, out _, out var chunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                if (link == 0) return false;
+                if (link == -1) return true;
+                var mask = ChunkSideLength - 1;
+                var data = chunk!.GetChannelData(channel).Span;
+                if (!VoxelCodec<T>.TryGetUnchecked(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                        x & mask, y & mask, z & mask, out value))
+                    GenericOctreeThrowHelper<T>.ThrowMalformed();
+                return true;
+            }
+        }
+        return TryGetSlow(channel, x, y, z, out value);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetSlow(int channel, int x, int y, int z, out T value)
+    {
+        OctreeChunk<T>? chunk;
+        using (ReadLock())
+        {
+            ValidateChannel(channel);
+            value = default;
+            if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            var link = Find(x, y, z, out _);
+            if (link == 0) return false;
+            if (link == -1) return true;
+            chunk = _chunks.Span[-link - 2]!;
+        }
         var mask = ChunkSideLength - 1;
-        value = _chunks.Span[-link - 2]!.GetChannel(channel).Get(x & mask, y & mask, z & mask);
+        var data = chunk.GetChannelData(channel).Span;
+        if (!VoxelCodec<T>.TryGetUnchecked(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                x & mask, y & mask, z & mask, out value))
+            GenericOctreeThrowHelper<T>.ThrowMalformed();
         return true;
     }
 
     /// <summary>Reads a channel voxel, throwing for unloaded data.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T Get(int channel, int x, int y, int z)
     {
         ValidatePoint(x, y, z);
         if (TryGet(channel, x, y, z, out var value)) return value;
-        throw new InvalidOperationException("The queried voxel is unloaded.");
+        ThrowUnloadedVoxel();
+        return default;
     }
 
     /// <summary>Reads a channel value and its stored leaf LOD level.</summary>
@@ -401,17 +572,50 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     /// <summary>Reads a channel value and leaf LOD; false means outside the world or unloaded, with default outputs.</summary>
     public bool TryGet(int channel, int x, int y, int z, out T value, out int lodLevel)
     {
-        using var scope = ReadLock();
-        ValidateChannel(channel);
-        value = default;
-        lodLevel = 0;
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            return false;
-        var link = Find(x, y, z, out var regionLevel);
-        if (link == 0) return false;
-        if (link == -1) { lodLevel = regionLevel; return true; }
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidateChannel(channel);
+            value = default;
+            lodLevel = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength)
+                return false;
+            if (TryFindOptimistic(x, y, z, out var link, out var regionLevel, out var chunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                if (link == 0) return false;
+                if (link == -1) { lodLevel = regionLevel; return true; }
+                var mask = ChunkSideLength - 1;
+                var data = chunk!.GetChannelData(channel).Span;
+                if (!VoxelCodec<T>.TryGetUnchecked(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                        x & mask, y & mask, z & mask, out value, out lodLevel))
+                    GenericOctreeThrowHelper<T>.ThrowMalformed();
+                return true;
+            }
+        }
+        return TryGetLodSlow(channel, x, y, z, out value, out lodLevel);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetLodSlow(int channel, int x, int y, int z, out T value, out int lodLevel)
+    {
+        OctreeChunk<T>? chunk;
+        using (ReadLock())
+        {
+            ValidateChannel(channel);
+            value = default;
+            lodLevel = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength)
+                return false;
+            var link = Find(x, y, z, out var regionLevel);
+            if (link == 0) return false;
+            if (link == -1) { lodLevel = regionLevel; return true; }
+            chunk = _chunks.Span[-link - 2]!;
+        }
         var mask = ChunkSideLength - 1;
-        value = _chunks.Span[-link - 2]!.GetChannel(channel).Get(x & mask, y & mask, z & mask, out lodLevel);
+        var data = chunk.GetChannelData(channel).Span;
+        if (!VoxelCodec<T>.TryGetUnchecked(data, ChunkLevels, VoxelCodec<T>.GetStorageKindUnchecked(data),
+                x & mask, y & mask, z & mask, out value, out lodLevel))
+            GenericOctreeThrowHelper<T>.ThrowMalformed();
         return true;
     }
 
@@ -652,17 +856,17 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     /// <summary>A stack-only, thread-affine world lock scope.</summary>
     public ref struct Batch
     {
-        private ReaderWriterLockSlim? _owner;
+        private ScalableWorldLock? _owner;
         private readonly bool _write;
         private readonly int _threadId, _readDepth, _writeDepth;
 
-        internal Batch(ReaderWriterLockSlim owner, bool write)
+        internal Batch(ScalableWorldLock owner, bool write)
         {
             _owner = owner;
             _write = write;
             _threadId = Environment.CurrentManagedThreadId;
-            _readDepth = owner.RecursiveReadCount;
-            _writeDepth = owner.RecursiveWriteCount;
+            _readDepth = owner.GetRecursiveReadCount();
+            _writeDepth = owner.GetRecursiveWriteCount();
         }
 
         /// <summary>Releases this batch's lock.</summary>
@@ -671,7 +875,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             var owner = _owner;
             if (owner is null) return;
             if (Environment.CurrentManagedThreadId != _threadId ||
-                owner.RecursiveReadCount != _readDepth || owner.RecursiveWriteCount != _writeDepth)
+                owner.GetRecursiveReadCount() != _readDepth || owner.GetRecursiveWriteCount() != _writeDepth)
                 throw new SynchronizationLockException(
                     "Dispose batches on their creating thread in reverse acquisition order; do not copy them.");
             if (_write) owner.ExitWriteLock();
@@ -683,33 +887,33 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private OperationLock ReadLock()
     {
-        if (_lock.IsReadLockHeld || _lock.IsWriteLockHeld) return default;
-        _lock.EnterReadLock();
-        return new OperationLock(_lock, write: false);
+        int slot = _lock.EnterOperationRead();
+        return slot >= 0 ? new OperationLock(_lock, slot) : default;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private OperationLock WriteLock()
     {
-        if (_lock.IsWriteLockHeld) return default;
+        if (_lock.IsWriteLockHeldByCurrentThread()) return default;
         _lock.EnterWriteLock();
-        return new OperationLock(_lock, write: true);
+        return new OperationLock(_lock, slot: -2);
     }
 
     private readonly struct OperationLock : IDisposable
     {
-        private readonly ReaderWriterLockSlim? _owner;
-        private readonly bool _write;
-        internal OperationLock(ReaderWriterLockSlim owner, bool write)
+        private readonly ScalableWorldLock? _owner;
+        private readonly int _slot;
+        internal OperationLock(ScalableWorldLock owner, int slot)
         {
             _owner = owner;
-            _write = write;
+            _slot = slot;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dispose()
         {
             if (_owner is null) return;
-            if (_write) _owner.ExitWriteLock();
-            else _owner.ExitReadLock();
+            if (_slot == -2) _owner.ExitWriteLock();
+            else _owner.ExitOperationRead(_slot);
         }
     }
 

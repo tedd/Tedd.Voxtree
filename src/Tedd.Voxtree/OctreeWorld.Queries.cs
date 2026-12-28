@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Tedd.Voxtree;
@@ -11,24 +12,60 @@ public sealed partial class OctreeWorld
             throw new ArgumentOutOfRangeException(nameof(box));
     }
     /// <summary>Reads a channel voxel; false means outside the world or unloaded. Known-empty regions return zero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGet(int channel, int x, int y, int z, out uint value)
     {
-        using var scope = ReadLock();
-        ValidateChannel(channel); value = 0;
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength) return false;
-        var link = Find(x, y, z, out _);
-        if (link == 0) return false;
-        if (link == -1) return true;
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidateChannel(channel);
+            value = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            if (TryFindOptimistic(x, y, z, out var link, out _, out var chunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                if (link == 0) return false;
+                if (link == -1) return true;
+                var mask = ChunkSideLength - 1;
+                var data = chunk!.GetChannelData(channel).Span;
+                if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                        x & mask, y & mask, z & mask, out value))
+                    OctreeThrowHelper.ThrowMalformed();
+                return true;
+            }
+        }
+        return TryGetSlow(channel, x, y, z, out value);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetSlow(int channel, int x, int y, int z, out uint value)
+    {
+        OctreeChunk? chunk;
+        int link;
+        using (ReadLock())
+        {
+            ValidateChannel(channel); value = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength) return false;
+            link = Find(x, y, z, out _);
+            if (link == 0) return false;
+            if (link == -1) return true;
+            chunk = _chunks.Span[-link - 2]!;
+        }
         var mask = ChunkSideLength - 1;
-        value = _chunks.Span[-link - 2]!.GetChannel(channel).Get(x & mask, y & mask, z & mask);
+        var data = chunk.GetChannelData(channel).Span;
+        if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                x & mask, y & mask, z & mask, out value))
+            OctreeThrowHelper.ThrowMalformed();
         return true;
     }
+
     /// <summary>Reads a channel voxel, throwing for out-of-bounds or unloaded data.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint Get(int channel, int x, int y, int z)
     {
         ValidatePoint(x, y, z);
         if (TryGet(channel, x, y, z, out var value)) return value;
-        throw new InvalidOperationException("The queried voxel is unloaded.");
+        ThrowUnloadedVoxel();
+        return 0;
     }
     /// <summary>Reads a channel value and its stored leaf LOD level.</summary>
     /// <remarks>LOD zero is one voxel; LOD N covers an aligned cube with side 2^N.
@@ -51,17 +88,50 @@ public sealed partial class OctreeWorld
     /// <summary>Reads a channel value and leaf LOD; false means outside the world or unloaded, with zero outputs.</summary>
     public bool TryGet(int channel, int x, int y, int z, out uint value, out int lodLevel)
     {
-        using var scope = ReadLock();
-        ValidateChannel(channel);
-        value = default;
-        lodLevel = 0;
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            return false;
-        var link = Find(x, y, z, out var regionLevel);
-        if (link == 0) return false;
-        if (link == -1) { lodLevel = regionLevel; return true; }
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidateChannel(channel);
+            value = default;
+            lodLevel = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength)
+                return false;
+            if (TryFindOptimistic(x, y, z, out var link, out var regionLevel, out var chunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                if (link == 0) return false;
+                if (link == -1) { lodLevel = regionLevel; return true; }
+                var mask = ChunkSideLength - 1;
+                var data = chunk!.GetChannelData(channel).Span;
+                if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                        x & mask, y & mask, z & mask, out value, out lodLevel))
+                    OctreeThrowHelper.ThrowMalformed();
+                return true;
+            }
+        }
+        return TryGetLodSlow(channel, x, y, z, out value, out lodLevel);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetLodSlow(int channel, int x, int y, int z, out uint value, out int lodLevel)
+    {
+        OctreeChunk? chunk;
+        using (ReadLock())
+        {
+            ValidateChannel(channel);
+            value = default;
+            lodLevel = 0;
+            if ((uint)(x | y | z) >= (uint)SideLength)
+                return false;
+            var link = Find(x, y, z, out var regionLevel);
+            if (link == 0) return false;
+            if (link == -1) { lodLevel = regionLevel; return true; }
+            chunk = _chunks.Span[-link - 2]!;
+        }
         var mask = ChunkSideLength - 1;
-        value = _chunks.Span[-link - 2]!.GetChannel(channel).Get(x & mask, y & mask, z & mask, out lodLevel);
+        var data = chunk.GetChannelData(channel).Span;
+        if (!OctreeCodec.TryGetUnchecked(data, ChunkLevels, OctreeCodec.GetStorageKindUnchecked(data),
+                x & mask, y & mask, z & mask, out value, out lodLevel))
+            OctreeThrowHelper.ThrowMalformed();
         return true;
     }
 

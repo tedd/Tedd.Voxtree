@@ -1,4 +1,8 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Tedd.Voxtree;
 
@@ -59,6 +63,12 @@ public sealed partial class OctreeWorld
     private readonly Memory<int> _nodes;
     private readonly Memory<int> _slotNext;
     private readonly Memory<OctreeChunk?> _chunks;
+    private readonly int[]? _nodesArray;
+    private readonly int _nodesOffset;
+    private readonly int _nodesLength;
+    private readonly OctreeChunk?[]? _chunksArray;
+    private readonly int _chunksOffset;
+    private readonly int _chunksLength;
     // Links: 0 unknown, -1 empty, -(slot+2) resident, positive = eight-child offset + 1.
     private int _root, _nextNode, _freeBranch, _freeBranchCount, _freeSlot;
     private int _residentChunkCount, _branchCount;
@@ -89,6 +99,18 @@ public sealed partial class OctreeWorld
         Levels = levels; ChunkLevels = chunkLevels; ChannelCount = channelCount;
         _nodes = workspace[..(branchCapacity * 8)];
         _slotNext = workspace.Slice(branchCapacity * 8, chunks.Length); _chunks = chunks;
+        if (MemoryMarshal.TryGetArray<int>(_nodes, out var nodesSeg))
+        {
+            _nodesArray = nodesSeg.Array;
+            _nodesOffset = nodesSeg.Offset;
+            _nodesLength = nodesSeg.Count;
+        }
+        if (MemoryMarshal.TryGetArray<OctreeChunk?>(_chunks, out var chunksSeg))
+        {
+            _chunksArray = chunksSeg.Array;
+            _chunksOffset = chunksSeg.Offset;
+            _chunksLength = chunksSeg.Count;
+        }
         _nodes.Span.Clear(); _chunks.Span.Clear();
         for (var i = 0; i < chunks.Length; i++) _slotNext.Span[i] = i + 1;
         _root = initiallyEmpty ? -1 : 0;
@@ -128,22 +150,73 @@ public sealed partial class OctreeWorld
     /// <summary>Maximum eight-child branches.</summary>
     public int BranchCapacity => _nodes.Length / 8;
     /// <summary>Number of retained nonempty chunk payloads.</summary>
-    public int ResidentChunkCount { get { using var scope = ReadLock(); return _residentChunkCount; } }
+    public int ResidentChunkCount
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var count = Volatile.Read(ref _residentChunkCount);
+                if (_lock.ValidateOptimisticRead(seq)) return count;
+            }
+            using var scope = ReadLock();
+            return _residentChunkCount;
+        }
+    }
     /// <summary>Number of live branches; collapsed/released branches are reusable.</summary>
-    public int BranchCount { get { using var scope = ReadLock(); return _branchCount; } }
+    public int BranchCount
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var count = Volatile.Read(ref _branchCount);
+                if (_lock.ValidateOptimisticRead(seq)) return count;
+            }
+            using var scope = ReadLock();
+            return _branchCount;
+        }
+    }
     /// <summary>Changes after successful mutations. Useful for invalidating application-level caches.</summary>
-    public ulong Revision { get { using var scope = ReadLock(); return _revision; } }
+    public ulong Revision
+    {
+        get
+        {
+            if (_lock.TryBeginOptimisticRead(out var seq))
+            {
+                var rev = Volatile.Read(ref _revision);
+                if (_lock.ValidateOptimisticRead(seq)) return rev;
+            }
+            using var scope = ReadLock();
+            return _revision;
+        }
+    }
     private int AvailableBranches => (_nodes.Length - _nextNode) / 8 + _freeBranchCount;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ValidatePoint(int x, int y, int z)
     {
-        if ((uint)x >= (uint)SideLength || (uint)y >= (uint)SideLength || (uint)z >= (uint)SideLength)
-            throw new ArgumentOutOfRangeException(nameof(x), "Voxel coordinates must be inside the world.");
+        if ((uint)(x | y | z) >= (uint)SideLength)
+            ThrowPointOutOfRange();
     }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ValidateChannel(int channel)
     {
-        if ((uint)channel >= (uint)ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
+        if ((uint)channel >= (uint)ChannelCount)
+            ThrowChannelOutOfRange();
     }
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowPointOutOfRange() =>
+        throw new ArgumentOutOfRangeException("x", "Voxel coordinates must be inside the world.");
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowChannelOutOfRange() =>
+        throw new ArgumentOutOfRangeException("channel");
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowUnloadedVoxel() =>
+        throw new InvalidOperationException("The queried voxel is unloaded.");
     private void ValidateRegion(int x, int y, int z, int levels)
     {
         if (levels < ChunkLevels || levels > Levels) throw new ArgumentOutOfRangeException(nameof(levels));
@@ -158,6 +231,7 @@ public sealed partial class OctreeWorld
             throw new ArgumentOutOfRangeException(nameof(cx), "Chunk coordinates must be inside the world.");
         x = cx << ChunkLevels; y = cy << ChunkLevels; z = cz << ChunkLevels;
     }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Child(int x, int y, int z, int bit) =>
         (((x >> bit) & 1) << 2) | (((y >> bit) & 1) << 1) | ((z >> bit) & 1);
     private int Find(int x, int y, int z, out int levels)
@@ -165,14 +239,74 @@ public sealed partial class OctreeWorld
         var link = _root; levels = Levels;
         if (link > 0)
         {
-            var nodes = _nodes.Span;
+            var nodes = _nodesArray is not null
+                ? _nodesArray.AsSpan(_nodesOffset, _nodesLength)
+                : _nodes.Span;
             do { levels--; link = nodes[link - 1 + Child(x, y, z, levels)]; } while (link > 0);
         }
         return link;
     }
+
+    // Speculative lock-free traversal paired with ScalableWorldLock optimistic sequence check.
+    // Bounds-checks every link so concurrent in-flight writes cannot throw before sequence validation catches them.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryFindOptimistic(int x, int y, int z, out int link, out int levels, out OctreeChunk? chunk)
+    {
+        chunk = null;
+        levels = Levels;
+        link = Volatile.Read(ref _root);
+        if (link > 0)
+        {
+            var nodes = _nodesArray;
+            if (nodes is null) return false;
+            int baseOff = _nodesOffset;
+            int nodesLen = _nodesLength;
+#if NET10_0_OR_GREATER
+            ref int nodesRef = ref MemoryMarshal.GetArrayDataReference(nodes);
+#endif
+            int remaining = levels;
+            do
+            {
+                if (--remaining < 0) return false;
+                int child = (((x >> remaining) & 1) << 2) | (((y >> remaining) & 1) << 1) | ((z >> remaining) & 1);
+                int idx = link - 1 + child;
+                if ((uint)idx >= (uint)nodesLen) return false;
+#if NET10_0_OR_GREATER
+                link = Volatile.Read(ref Unsafe.Add(ref nodesRef, (nuint)(uint)(baseOff + idx)));
+#else
+                link = Volatile.Read(ref nodes[baseOff + idx]);
+#endif
+            } while (link > 0);
+            levels = remaining;
+        }
+        if (link < -1)
+        {
+            var chunks = _chunksArray;
+            if (chunks is null) return false;
+            int slot = -link - 2;
+            if ((uint)slot >= (uint)_chunksLength) return false;
+            chunk = Volatile.Read(ref chunks[_chunksOffset + slot]);
+            if (chunk is null) return false;
+        }
+        return true;
+    }
+
     /// <summary>Gets the stored region containing a voxel, including its unloaded/empty state.</summary>
     public OctreeWorldRegion GetRegion(int x, int y, int z)
     {
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ValidatePoint(x, y, z);
+            if (TryFindOptimistic(x, y, z, out var optLink, out var optLevels, out var optChunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                return new OctreeWorldRegion(
+                    (x >> optLevels) << optLevels, (y >> optLevels) << optLevels, (z >> optLevels) << optLevels,
+                    optLevels,
+                    optLink == 0 ? OctreeRegionKind.Unloaded : optLink == -1 ? OctreeRegionKind.Empty : OctreeRegionKind.Loaded,
+                    optChunk);
+            }
+        }
         using var scope = ReadLock();
         ValidatePoint(x, y, z); var link = Find(x, y, z, out var levels);
         return Region(link, (x >> levels) << levels, (y >> levels) << levels, (z >> levels) << levels, levels);
@@ -183,6 +317,16 @@ public sealed partial class OctreeWorld
     /// <summary>Gets a resident payload by chunk coordinates; false also covers known-empty chunks.</summary>
     public bool TryGetChunk(int chunkX, int chunkY, int chunkZ, out OctreeChunk? chunk)
     {
+        if (_lock.TryBeginOptimisticRead(out var seq))
+        {
+            ChunkOrigin(chunkX, chunkY, chunkZ, out var ox, out var oy, out var oz);
+            if (TryFindOptimistic(ox, oy, oz, out _, out _, out var optChunk) &&
+                _lock.ValidateOptimisticRead(seq))
+            {
+                chunk = optChunk;
+                return chunk is not null;
+            }
+        }
         using var scope = ReadLock();
         ChunkOrigin(chunkX, chunkY, chunkZ, out var x, out var y, out var z);
         var link = Find(x, y, z, out _);
