@@ -760,7 +760,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         }
     }
 
-    private bool TryCountMatchesParallel(VoxelBox box, int channel, VoxelFilter<T> filter, out long count)
+    private unsafe bool TryCountMatchesParallel(VoxelBox box, int channel, VoxelFilter<T> filter, out long count)
     {
         var tasks = ArrayPool<ChunkLeafTask>.Shared.Rent(Math.Max(8, _residentChunkCount));
         int taskCount = 0;
@@ -782,12 +782,43 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
 
             long parallelTotal = emptyCount;
             var localTasks = tasks;
-            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, idx =>
+            int[]? rentedCounts = null;
+#if NET10_0_OR_GREATER
+            Span<int> countsSpan = taskCount <= 256
+                ? stackalloc int[taskCount]
+                : (rentedCounts = ArrayPool<int>.Shared.Rent(taskCount)).AsSpan(0, taskCount);
+            try
             {
-                ref readonly var t = ref localTasks[idx];
-                int c = t.Chunk.GetChannel(channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), filter);
-                if (c != 0) Interlocked.Add(ref parallelTotal, c);
-            });
+                fixed (int* countsPtr = countsSpan)
+                {
+                    var workState = new CountParallelState(channel, filter, countsPtr);
+                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &CountParallelWorker, localTasks, (nint)(&workState));
+                }
+                for (int i = 0; i < taskCount; i++)
+                    parallelTotal += countsSpan[i];
+            }
+            finally
+            {
+                if (rentedCounts is not null) ArrayPool<int>.Shared.Return(rentedCounts);
+            }
+#else
+            rentedCounts = ArrayPool<int>.Shared.Rent(taskCount);
+            try
+            {
+                var localCounts = rentedCounts;
+                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, idx =>
+                {
+                    ref readonly var t = ref localTasks[idx];
+                    localCounts[idx] = t.Chunk.GetChannel(channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), filter);
+                });
+                for (int i = 0; i < taskCount; i++)
+                    parallelTotal += localCounts[i];
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(rentedCounts);
+            }
+#endif
             count = parallelTotal;
             return !unknown;
         }
@@ -797,6 +828,79 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             ArrayPool<ChunkLeafTask>.Shared.Return(tasks);
         }
     }
+
+#if NET10_0_OR_GREATER
+    private readonly unsafe struct CountParallelState
+    {
+        public readonly int Channel;
+        public readonly VoxelFilter<T> Filter;
+        public readonly int* Counts;
+
+        public CountParallelState(int channel, VoxelFilter<T> filter, int* counts)
+        {
+            Channel = channel; Filter = filter; Counts = counts;
+        }
+    }
+
+    private static unsafe void CountParallelWorker(object? tasksObj, nint statePtr, int idx)
+    {
+        var tasks = (ChunkLeafTask[])tasksObj!;
+        ref readonly var s = ref Unsafe.AsRef<CountParallelState>((void*)statePtr);
+        ref readonly var t = ref tasks[idx];
+        s.Counts[idx] = t.Chunk.GetChannel(s.Channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), s.Filter);
+    }
+
+    private readonly unsafe struct ClearChannelState
+    {
+        public readonly T* DstPtr;
+        public readonly int ChannelVoxelCount;
+        public ClearChannelState(T* dstPtr, int channelVoxelCount)
+        {
+            DstPtr = dstPtr; ChannelVoxelCount = channelVoxelCount;
+        }
+    }
+
+    private static unsafe void ClearChannelWorker(object? _, nint statePtr, int c)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ClearChannelState>((void*)statePtr);
+        new Span<T>(s.DstPtr + (long)c * s.ChannelVoxelCount, s.ChannelVoxelCount).Clear();
+    }
+
+    private readonly unsafe struct CopyParallelState
+    {
+        public readonly int TaskCount;
+        public readonly int FirstChannel;
+        public readonly int ChannelVoxelCount;
+        public readonly T* DstPtr;
+        public readonly VoxelBox Box;
+        public readonly DenseVoxelLayout Layout;
+
+        public CopyParallelState(int taskCount, int firstChannel,
+            int channelVoxelCount, T* dstPtr, VoxelBox box, DenseVoxelLayout layout)
+        {
+            TaskCount = taskCount; FirstChannel = firstChannel;
+            ChannelVoxelCount = channelVoxelCount; DstPtr = dstPtr; Box = box; Layout = layout;
+        }
+    }
+
+    private static unsafe void CopyParallelWorker(object? tasksObj, nint statePtr, int workIdx)
+    {
+        var tasks = (ChunkLeafTask[])tasksObj!;
+        ref readonly var s = ref Unsafe.AsRef<CopyParallelState>((void*)statePtr);
+        int cOffset = workIdx / s.TaskCount;
+        int tIdx = workIdx - cOffset * s.TaskCount;
+        ref readonly var t = ref tasks[tIdx];
+        var dstSlice = new Span<T>(s.DstPtr + (long)cOffset * s.ChannelVoxelCount, s.ChannelVoxelCount);
+        var state = new GenericOctreeQueries<T>.State(GenericOctreeQueries<T>.QueryKind.Copy,
+            Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), default)
+        {
+            Values = dstSlice,
+            CopyBounds = Translate(s.Box, t.OriginX, t.OriginY, t.OriginZ),
+            OutputLayout = s.Layout
+        };
+        GenericOctreeQueries<T>.Run(t.Chunk.GetChannel(s.FirstChannel + cOffset), ref state);
+    }
+#endif
 
     private void CollectCountTasks(int link, int level, int x, int y, int z, VoxelBox box, VoxelFilter<T> filter,
         ref ChunkLeafTask[] tasks, ref int taskCount, ref long emptyCount, ref bool unknown)
@@ -961,9 +1065,14 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
                 {
                     fixed (T* dstPtr = destination)
                     {
+#if NET10_0_OR_GREATER
+                        var clearState = new ClearChannelState(dstPtr, channelVoxelCount);
+                        VoxelWorkScheduler.Execute(channelCount, VoxelWorkProfile.BandwidthBound, &ClearChannelWorker, null, (nint)(&clearState));
+#else
                         var p = dstPtr;
                         VoxelWorkScheduler.Execute(channelCount, VoxelWorkProfile.BandwidthBound, c =>
                             new Span<T>(p + c * channelVoxelCount, channelVoxelCount).Clear());
+#endif
                     }
                 }
                 else
@@ -977,6 +1086,10 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             var localTasks = tasks;
             fixed (T* dstPtr = destination)
             {
+#if NET10_0_OR_GREATER
+                var copyState = new CopyParallelState(taskCount, firstChannel, channelVoxelCount, dstPtr, box, layout);
+                VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, &CopyParallelWorker, localTasks, (nint)(&copyState));
+#else
                 var p = dstPtr;
                 VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, workIdx =>
                 {
@@ -993,6 +1106,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
                     };
                     GenericOctreeQueries<T>.Run(t.Chunk.GetChannel(firstChannel + cOffset), ref state);
                 });
+#endif
             }
         }
         finally
