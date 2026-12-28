@@ -92,13 +92,8 @@ internal static unsafe class VoxelWorkScheduler
     private static readonly object s_initGate = new();
     private static volatile bool s_initialized;
     private static WorkerSlot[]? s_workers;
+    private static object[]? s_workerGates;
     private static (ushort Group, ulong Mask)[]? s_affinities;
-
-    // Two-tier condition-variable wake gates:
-    // Tier 0 = last-L3 confined shard threads (avoids Core 0 DPCs & cross-CCD Infinity Fabric bouncing).
-    // Tier 1 = multi-CCD spillover threads (stay parked at 0% CPU until load exceeds last L3 domain).
-    private static readonly WakeTier s_lastL3Tier = new();
-    private static readonly WakeTier s_spilloverTier = new();
 
     private static JobState? s_activeJob;
     private static int s_activeCallers;
@@ -122,8 +117,16 @@ internal static unsafe class VoxelWorkScheduler
         if (!s_initialized) return;
         s_affinities = s_topology.BuildWorkerAffinities(s_maxWorkers, VoxelParallelOptions.PlacementMode);
         Interlocked.Increment(ref s_affinityGeneration);
-        s_lastL3Tier.PulseIfParked();
-        s_spilloverTier.PulseIfParked();
+        var workers = s_workers;
+        var gates = s_workerGates;
+        if (workers is null || gates is null) return;
+        for (int i = 0; i < workers.Length; i++)
+        {
+            if (Volatile.Read(ref workers[i].IsParked) != 0)
+            {
+                lock (gates[i]) Monitor.Pulse(gates[i]);
+            }
+        }
     }
 
     /// <summary>
@@ -148,8 +151,10 @@ internal static unsafe class VoxelWorkScheduler
                 : Math.Min(itemCount, s_physicalCores),
             // Bandwidth-bound sweeps peak near physical core count without SMT contention.
             VoxelWorkProfile.BandwidthBound => Math.Min(itemCount, s_physicalCores),
-            // Compute-heavy work (varint codecs, Zstd, octrees) scales across all cores and SMT.
-            _ => Math.Min(itemCount, s_logicalCores)
+            // Compute-heavy work (varint codecs, Zstd, octrees) scales across all physical cores (and SMT if abundant work).
+            _ => itemCount >= s_logicalCores * 2
+                ? Math.Min(itemCount, s_logicalCores)
+                : Math.Min(itemCount, s_physicalCores)
         };
 
         if (configuredMax > 0 && maxByProfile > configuredMax)
@@ -230,19 +235,13 @@ internal static unsafe class VoxelWorkScheduler
 
             int epoch = Interlocked.Increment(ref s_dispatchEpoch);
             var job = s_jobRing[epoch & 3];
-            // Ensure this ring slot has zero lingering workers (guaranteed if <4 overlapping cycles, wait if ever needed).
             if (Volatile.Read(ref job.ActiveHelpers) != 0)
-            {
-                var spin = new SpinWait();
-                while (Volatile.Read(ref job.ActiveHelpers) != 0)
-                    spin.SpinOnce();
-            }
+                SpinWaitNoSleep1(ref job.ActiveHelpers);
 
             int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
             if (Interlocked.CompareExchange(ref s_activeJob, job, null) == null)
             {
                 job.Reset(epoch, itemCount, helperCount, body, fnPtr, state);
-                // Publish barrier: ensure job fields are visible before signaling worker epochs.
                 Interlocked.MemoryBarrier();
                 try
                 {
@@ -254,17 +253,12 @@ internal static unsafe class VoxelWorkScheduler
                 finally
                 {
                     // Strict Dekker shutdown handshake: mark finished + full barrier BEFORE checking ActiveHelpers.
-                    // Guarantees NO worker can enter RunWorkerLoop after we leave this finally block.
                     Volatile.Write(ref job.Finished, 1);
                     Volatile.Write(ref s_activeJob, null);
                     Interlocked.MemoryBarrier();
 
                     if (Volatile.Read(ref job.ActiveHelpers) > 0)
-                    {
-                        var spin = new SpinWait();
-                        while (Volatile.Read(ref job.ActiveHelpers) > 0)
-                            spin.SpinOnce();
-                    }
+                        SpinWaitNoSleep1(ref job.ActiveHelpers);
 
                     long maxJoinDelay = job.MaxJoinDelayTicks;
                     var ex = job.Exception;
@@ -279,13 +273,30 @@ internal static unsafe class VoxelWorkScheduler
                 return;
             }
 
-            // Another caller currently owns the primary fast slot: use work-stealing ThreadPool fallback
-            // without touching ThreadPool thread affinities or blocking on s_activeJob.
             ExecuteConcurrentFallback(itemCount, concurrency, body, fnPtr, state);
         }
         finally
         {
             Interlocked.Decrement(ref s_activeCallers);
+        }
+    }
+
+    // Never invokes Thread.Sleep(1) (which causes 15.6ms stalls on Windows default timer resolution!).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SpinWaitNoSleep1(ref int activeHelpers)
+    {
+        int spins = 0;
+        while (Volatile.Read(ref activeHelpers) > 0)
+        {
+            if (spins < 64)
+            {
+                Thread.SpinWait(16);
+                spins++;
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 
@@ -312,14 +323,25 @@ internal static unsafe class VoxelWorkScheduler
     private static void PublishToWorkers(int helperCount, int epoch)
     {
         var workers = s_workers!;
+        var gates = s_workerGates!;
+        // First publish all epochs with zero locks so already-spinning workers launch immediately in parallel!
         for (int i = 0; i < helperCount; i++)
             Volatile.Write(ref workers[i].TargetEpoch, epoch);
 
-        // Full barrier ensures TargetEpoch stores are visible before reading ParkedCount.
         Interlocked.MemoryBarrier();
-        s_lastL3Tier.PulseIfParked();
-        if (helperCount > s_lastL3WorkerBoundary)
-            s_spilloverTier.PulseIfParked();
+
+        // Only pulse individual worker gates for workers that were actually parked (zero shared-gate convoy!).
+        for (int i = 0; i < helperCount; i++)
+        {
+            if (Volatile.Read(ref workers[i].IsParked) != 0)
+            {
+                var gate = gates[i];
+                lock (gate)
+                {
+                    Monitor.Pulse(gate);
+                }
+            }
+        }
     }
 
     private static void UpdateLoadAdaptation(long maxJoinDelayTicks)
@@ -493,7 +515,10 @@ internal static unsafe class VoxelWorkScheduler
             if (s_initialized) return;
             s_affinities = s_topology.BuildWorkerAffinities(s_maxWorkers, VoxelParallelOptions.PlacementMode);
             var workers = new WorkerSlot[s_maxWorkers];
+            var gates = new object[s_maxWorkers];
+            for (int i = 0; i < s_maxWorkers; i++) gates[i] = new object();
             s_workers = workers;
+            s_workerGates = gates;
             for (int i = 0; i < s_maxWorkers; i++)
             {
                 int workerId = i;
@@ -514,9 +539,8 @@ internal static unsafe class VoxelWorkScheduler
     {
         t_isPoolWorker = true;
         var workers = s_workers!;
+        var gate = s_workerGates![workerId];
         int appliedGen = -1;
-        bool isLastL3Tier = workerId < s_lastL3WorkerBoundary;
-        var tier = isLastL3Tier ? s_lastL3Tier : s_spilloverTier;
         int lastHandledEpoch = 0;
 
         while (true)
@@ -535,7 +559,6 @@ internal static unsafe class VoxelWorkScheduler
                 var job = Volatile.Read(ref s_activeJob);
                 if (job is not null && workerId < job.HelperCount)
                 {
-                    // Dekker entry handshake: increment ActiveHelpers BEFORE reading Finished & Epoch.
                     Interlocked.Increment(ref job.ActiveHelpers);
                     try
                     {
@@ -550,12 +573,11 @@ internal static unsafe class VoxelWorkScheduler
                 continue;
             }
 
-            // Adaptive bounded spin (~40 us) for bursty back-to-back calls, then park cleanly at 0% CPU.
-            var spin = new SpinWait();
+            // Pure PAUSE spin (~50 us) with ZERO Thread.Sleep(1), then park cleanly at 0% idle CPU.
             bool woke = false;
-            for (int s = 0; s < 32; s++)
+            for (int s = 0; s < 256; s++)
             {
-                spin.SpinOnce();
+                Thread.SpinWait(16);
                 if (Volatile.Read(ref workers[workerId].TargetEpoch) != lastHandledEpoch)
                 {
                     woke = true;
@@ -564,9 +586,24 @@ internal static unsafe class VoxelWorkScheduler
             }
             if (woke) continue;
 
-            // Park under tier monitor lock with exact predicate re-check (zero missed wakeups).
-            tier.ParkUntilEpochOrGenChanges(ref workers[workerId].TargetEpoch, lastHandledEpoch,
-                ref s_affinityGeneration, appliedGen);
+            // Per-worker private gate: ZERO wake convoy across workers and ZERO missed wakeups!
+            lock (gate)
+            {
+                Volatile.Write(ref workers[workerId].IsParked, 1);
+                Interlocked.MemoryBarrier();
+                try
+                {
+                    while (Volatile.Read(ref workers[workerId].TargetEpoch) == lastHandledEpoch &&
+                           Volatile.Read(ref s_affinityGeneration) == appliedGen)
+                    {
+                        Monitor.Wait(gate);
+                    }
+                }
+                finally
+                {
+                    Volatile.Write(ref workers[workerId].IsParked, 0);
+                }
+            }
         }
     }
 
@@ -589,50 +626,12 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    private sealed class WakeTier
-    {
-        private readonly object _gate = new();
-        private int _parkedCount;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void PulseIfParked()
-        {
-            if (Volatile.Read(ref _parkedCount) == 0)
-                return;
-            lock (_gate)
-            {
-                if (_parkedCount > 0)
-                    Monitor.PulseAll(_gate);
-            }
-        }
-
-        public void ParkUntilEpochOrGenChanges(ref int workerEpoch, int lastEpoch,
-            ref int affinityGen, int appliedGen)
-        {
-            lock (_gate)
-            {
-                Interlocked.Increment(ref _parkedCount);
-                try
-                {
-                    while (Volatile.Read(ref workerEpoch) == lastEpoch &&
-                           Volatile.Read(ref affinityGen) == appliedGen)
-                    {
-                        Monitor.Wait(_gate);
-                    }
-                }
-                finally
-                {
-                    Interlocked.Decrement(ref _parkedCount);
-                }
-            }
-        }
-    }
-
     // 128-byte cache-line-padded per-worker slot eliminates false sharing across sibling cores/CCDs (PAR-01).
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     private struct WorkerSlot
     {
         [FieldOffset(0)] public int TargetEpoch;
+        [FieldOffset(64)] public int IsParked;
     }
 
     private sealed class JobState

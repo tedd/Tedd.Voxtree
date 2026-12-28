@@ -248,8 +248,9 @@ internal sealed class ScalableWorldLock : IDisposable
             try
             {
                 var slots = _slots;
+                int activeSlots = Math.Min(slots.Length, Volatile.Read(ref s_nextThreadSlot) + 1);
                 var spin = new SpinWait();
-                for (int i = 0; i < slots.Length; i++)
+                for (int i = 0; i < activeSlots; i++)
                 {
                     while (Volatile.Read(ref slots[i].Count) != 0)
                         spin.SpinOnce();
@@ -288,7 +289,8 @@ internal sealed class ScalableWorldLock : IDisposable
         // Mark sequence EVEN: all mutations are now atomically visible to optimistic readers.
         Interlocked.Increment(ref w.WriteSeq);
         Interlocked.Decrement(ref w.WritersWaiting);
-        Monitor.PulseAll(w.Gate);
+        if (Volatile.Read(ref w.ParkedReaders) > 0)
+            Monitor.PulseAll(w.Gate);
         Monitor.Exit(w.Gate);
     }
 
@@ -304,8 +306,16 @@ internal sealed class ScalableWorldLock : IDisposable
         }
         lock (w.Gate)
         {
-            while (Volatile.Read(ref w.WritersWaiting) != 0 && w.Disposed == 0)
-                Monitor.Wait(w.Gate);
+            Interlocked.Increment(ref w.ParkedReaders);
+            try
+            {
+                while (Volatile.Read(ref w.WritersWaiting) != 0 && w.Disposed == 0)
+                    Monitor.Wait(w.Gate);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref w.ParkedReaders);
+            }
         }
     }
 
@@ -349,6 +359,7 @@ internal sealed class ScalableWorldLock : IDisposable
         public volatile int WriterThreadId;
         public int WriterRecursion;
         public int WritersWaiting;
+        public int ParkedReaders;
         public volatile int Disposed;
         public readonly object Gate = new();
         private long _pad8, _pad9, _pad10, _pad11, _pad12, _pad13, _pad14, _pad15;

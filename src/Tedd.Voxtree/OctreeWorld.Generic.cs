@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -648,10 +649,98 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         using var scope = ReadLock();
         ValidateBox(box);
         ValidateChannel(channel);
+        long volume = (long)(box.MaxX - box.MinX) * (box.MaxY - box.MinY) * (box.MaxZ - box.MinZ);
+        if (_residentChunkCount >= 2 && volume >= 32768L &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(_residentChunkCount, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            return TryCountMatchesParallel(box, channel, filter, out count);
+        }
         var state = new WorldQuery { Channel = channel, Filter = filter, Counting = true };
         Visit(_root, Levels, 0, 0, 0, box, ref state);
         count = state.Count;
         return !state.Unknown;
+    }
+
+    private readonly struct ChunkLeafTask
+    {
+        public readonly OctreeChunk<T> Chunk;
+        public readonly VoxelBox Clipped;
+        public readonly int OriginX, OriginY, OriginZ;
+
+        public ChunkLeafTask(OctreeChunk<T> chunk, VoxelBox clipped, int ox, int oy, int oz)
+        {
+            Chunk = chunk; Clipped = clipped; OriginX = ox; OriginY = oy; OriginZ = oz;
+        }
+    }
+
+    private bool TryCountMatchesParallel(VoxelBox box, int channel, VoxelFilter<T> filter, out long count)
+    {
+        var tasks = ArrayPool<ChunkLeafTask>.Shared.Rent(Math.Max(8, _residentChunkCount));
+        int taskCount = 0;
+        long emptyCount = 0;
+        bool unknown = false;
+        try
+        {
+            CollectCountTasks(_root, Levels, 0, 0, 0, box, filter, ref tasks, ref taskCount, ref emptyCount, ref unknown);
+            if (taskCount <= 1)
+            {
+                if (taskCount == 1)
+                {
+                    ref readonly var t = ref tasks[0];
+                    emptyCount += t.Chunk.GetChannel(channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), filter);
+                }
+                count = emptyCount;
+                return !unknown;
+            }
+
+            long parallelTotal = emptyCount;
+            var localTasks = tasks;
+            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, idx =>
+            {
+                ref readonly var t = ref localTasks[idx];
+                int c = t.Chunk.GetChannel(channel).CountMatches(Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), filter);
+                if (c != 0) Interlocked.Add(ref parallelTotal, c);
+            });
+            count = parallelTotal;
+            return !unknown;
+        }
+        finally
+        {
+            Array.Clear(tasks, 0, taskCount);
+            ArrayPool<ChunkLeafTask>.Shared.Return(tasks);
+        }
+    }
+
+    private void CollectCountTasks(int link, int level, int x, int y, int z, VoxelBox box, VoxelFilter<T> filter,
+        ref ChunkLeafTask[] tasks, ref int taskCount, ref long emptyCount, ref bool unknown)
+    {
+        var clipped = box.Intersect(NodeBox(x, y, z, level));
+        if (clipped.IsEmpty) return;
+        if (link > 0)
+        {
+            var half = 1 << (level - 1);
+            for (var i = 0; i < 8; i++)
+                CollectCountTasks(_nodes.Span[link - 1 + i], level - 1, x + (i >> 2) * half,
+                    y + ((i >> 1) & 1) * half, z + (i & 1) * half, clipped, filter,
+                    ref tasks, ref taskCount, ref emptyCount, ref unknown);
+            return;
+        }
+        if (link == 0) { unknown = true; return; }
+        if (link == -1)
+        {
+            if (filter.Matches(default))
+                emptyCount += (long)(clipped.MaxX - clipped.MinX) * (clipped.MaxY - clipped.MinY) * (clipped.MaxZ - clipped.MinZ);
+            return;
+        }
+        if (taskCount == tasks.Length)
+        {
+            var grown = ArrayPool<ChunkLeafTask>.Shared.Rent(tasks.Length * 2);
+            Array.Copy(tasks, grown, taskCount);
+            Array.Clear(tasks, 0, taskCount);
+            ArrayPool<ChunkLeafTask>.Shared.Return(tasks);
+            tasks = grown;
+        }
+        tasks[taskCount++] = new ChunkLeafTask(_chunks.Span[-link - 2]!, clipped, x, y, z);
     }
 
     private struct WorldQuery
@@ -740,7 +829,14 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         using var scope = ReadLock();
         var box = DenseBox(x, y, z, levels, layout);
         var count = OctreeCodec.GetVoxelCount(levels);
-        PrepareCopy(box, destination, 0, ChannelCount, checked(count * ChannelCount));
+        var totalCount = checked(count * ChannelCount);
+        PrepareCopy(box, destination, 0, ChannelCount, totalCount);
+        if (totalCount >= 32768 && (ChannelCount > 1 || _residentChunkCount > 1) &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(Math.Max(ChannelCount, _residentChunkCount), VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            CopyChannelsParallel(box, 0, ChannelCount, count, destination[..totalCount], layout);
+            return;
+        }
         for (var channel = 0; channel < ChannelCount; channel++)
             CopyChannel(box, channel, destination.Slice(channel * count, count), layout);
     }
@@ -754,7 +850,94 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         var box = DenseBox(x, y, z, levels, layout);
         var count = OctreeCodec.GetVoxelCount(levels);
         PrepareCopy(box, destination, channel, 1, count);
+        if (count >= 32768 && _residentChunkCount > 1 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(_residentChunkCount, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            CopyChannelsParallel(box, channel, 1, count, destination[..count], layout);
+            return;
+        }
         CopyChannel(box, channel, destination[..count], layout);
+    }
+
+    private unsafe void CopyChannelsParallel(VoxelBox box, int firstChannel, int channelCount, int channelVoxelCount,
+        Span<T> destination, DenseVoxelLayout layout)
+    {
+        var tasks = ArrayPool<ChunkLeafTask>.Shared.Rent(Math.Max(8, _residentChunkCount));
+        int taskCount = 0;
+        bool hasEmpty = false;
+        try
+        {
+            CollectCopyTasks(_root, Levels, 0, 0, 0, box, ref tasks, ref taskCount, ref hasEmpty);
+            if (hasEmpty || taskCount == 0)
+            {
+                if (channelCount > 1)
+                {
+                    fixed (T* dstPtr = destination)
+                    {
+                        var p = dstPtr;
+                        VoxelWorkScheduler.Execute(channelCount, VoxelWorkProfile.BandwidthBound, c =>
+                            new Span<T>(p + c * channelVoxelCount, channelVoxelCount).Clear());
+                    }
+                }
+                else
+                {
+                    destination.Clear();
+                }
+            }
+            if (taskCount == 0) return;
+
+            int totalWork = taskCount * channelCount;
+            var localTasks = tasks;
+            fixed (T* dstPtr = destination)
+            {
+                var p = dstPtr;
+                VoxelWorkScheduler.Execute(totalWork, VoxelWorkProfile.ComputeHeavy, workIdx =>
+                {
+                    int cOffset = workIdx / taskCount;
+                    int tIdx = workIdx - cOffset * taskCount;
+                    ref readonly var t = ref localTasks[tIdx];
+                    var dstSlice = new Span<T>(p + cOffset * channelVoxelCount, channelVoxelCount);
+                    var state = new GenericOctreeQueries<T>.State(GenericOctreeQueries<T>.QueryKind.Copy,
+                        Translate(t.Clipped, t.OriginX, t.OriginY, t.OriginZ), default)
+                    {
+                        Values = dstSlice,
+                        CopyBounds = Translate(box, t.OriginX, t.OriginY, t.OriginZ),
+                        OutputLayout = layout
+                    };
+                    GenericOctreeQueries<T>.Run(t.Chunk.GetChannel(firstChannel + cOffset), ref state);
+                });
+            }
+        }
+        finally
+        {
+            Array.Clear(tasks, 0, taskCount);
+            ArrayPool<ChunkLeafTask>.Shared.Return(tasks);
+        }
+    }
+
+    private void CollectCopyTasks(int link, int level, int x, int y, int z, VoxelBox box,
+        ref ChunkLeafTask[] tasks, ref int taskCount, ref bool hasEmpty)
+    {
+        var clipped = box.Intersect(NodeBox(x, y, z, level));
+        if (clipped.IsEmpty) return;
+        if (link is >= -1 and <= 0) { hasEmpty = true; return; }
+        if (link < -1)
+        {
+            if (taskCount == tasks.Length)
+            {
+                var grown = ArrayPool<ChunkLeafTask>.Shared.Rent(tasks.Length * 2);
+                Array.Copy(tasks, grown, taskCount);
+                Array.Clear(tasks, 0, taskCount);
+                ArrayPool<ChunkLeafTask>.Shared.Return(tasks);
+                tasks = grown;
+            }
+            tasks[taskCount++] = new ChunkLeafTask(_chunks.Span[-link - 2]!, clipped, x, y, z);
+            return;
+        }
+        var half = 1 << (level - 1);
+        for (var i = 0; i < 8; i++)
+            CollectCopyTasks(_nodes.Span[link - 1 + i], level - 1, x + (i >> 2) * half,
+                y + ((i >> 1) & 1) * half, z + (i & 1) * half, box, ref tasks, ref taskCount, ref hasEmpty);
     }
 
     /// <summary>Extracts an arbitrary one-channel box into packed linear storage.</summary>
