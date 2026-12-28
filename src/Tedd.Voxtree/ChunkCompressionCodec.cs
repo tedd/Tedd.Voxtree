@@ -8,8 +8,15 @@ internal static class ChunkCompressionCodec
         CompressionLevel level)
     {
         using var output = new MemoryStream();
-        using (var encoder = CreateEncoder(output, compression, level)) encoder.Write(source);
+        CompressToStream(source, output, compression, level);
         return output.ToArray();
+    }
+
+    internal static void CompressToStream(ReadOnlySpan<byte> source, Stream output, ChunkCompression compression,
+        CompressionLevel level)
+    {
+        using var encoder = CreateEncoder(output, compression, level);
+        encoder.Write(source);
     }
 
     internal static ReadOnlyMemory<byte> Decompress(byte[] source, int offset, int length, int expectedLength,

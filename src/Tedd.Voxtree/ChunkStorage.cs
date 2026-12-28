@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
@@ -143,22 +144,51 @@ internal static class ChunkFile
         var compression = options.Compression;
         ValidateCompression(compression, storedValue: false);
         var coordinate = address.Coordinate;
-        ReadOnlySpan<byte> payload = compression == ChunkCompression.Direct
-            ? packet
-            : ChunkCompressionCodec.Compress(packet, compression, options.CompressionLevel);
-        var file = new byte[checked(HeaderSize + payload.Length)];
-        file[0] = (byte)'T'; file[1] = (byte)'V'; file[2] = (byte)'C'; file[3] = (byte)'F';
-        file[4] = Version; file[5] = (byte)compression;
-        file[6] = 0; file[7] = HeaderSize;
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(8), packet.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(12), payload.Length);
-        BinaryPrimitives.WriteInt64LittleEndian(file.AsSpan(16), coordinate.X);
-        BinaryPrimitives.WriteInt64LittleEndian(file.AsSpan(24), coordinate.Y);
-        BinaryPrimitives.WriteInt64LittleEndian(file.AsSpan(32), coordinate.Z);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(40), ComputeCrc32(packet));
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(44), address.LodLevel);
-        payload.CopyTo(file.AsSpan(HeaderSize));
-        WriteAtomically(GetPath(options, address), file);
+        var path = GetPath(options, address);
+        uint crc = ComputeCrc32(packet);
+
+        if (compression == ChunkCompression.Direct)
+        {
+            int totalLength = checked(HeaderSize + packet.Length);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(totalLength);
+            try
+            {
+                WriteHeader(rented.AsSpan(0, HeaderSize), compression, packet.Length, packet.Length, coordinate, crc, address.LodLevel);
+                packet.CopyTo(rented.AsSpan(HeaderSize, packet.Length));
+                WriteAtomically(path, rented, totalLength);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+            return;
+        }
+
+        // Compress straight into a single buffer leaving HeaderSize bytes at the front (MEM-03).
+        using var output = new MemoryStream(Math.Min(checked(HeaderSize + packet.Length), 65536));
+        output.SetLength(HeaderSize);
+        output.Position = HeaderSize;
+        ChunkCompressionCodec.CompressToStream(packet, output, compression, options.CompressionLevel);
+        int total = checked((int)output.Length);
+        int payloadLength = total - HeaderSize;
+        byte[] buffer = output.GetBuffer();
+        WriteHeader(buffer.AsSpan(0, HeaderSize), compression, packet.Length, payloadLength, coordinate, crc, address.LodLevel);
+        WriteAtomically(path, buffer, total);
+    }
+
+    private static void WriteHeader(Span<byte> header, ChunkCompression compression,
+        int packetLength, int payloadLength, ChunkCoordinate coordinate, uint crc, int lodLevel)
+    {
+        header[0] = (byte)'T'; header[1] = (byte)'V'; header[2] = (byte)'C'; header[3] = (byte)'F';
+        header[4] = Version; header[5] = (byte)compression;
+        header[6] = 0; header[7] = HeaderSize;
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..], packetLength);
+        BinaryPrimitives.WriteInt32LittleEndian(header[12..], payloadLength);
+        BinaryPrimitives.WriteInt64LittleEndian(header[16..], coordinate.X);
+        BinaryPrimitives.WriteInt64LittleEndian(header[24..], coordinate.Y);
+        BinaryPrimitives.WriteInt64LittleEndian(header[32..], coordinate.Z);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[40..], crc);
+        BinaryPrimitives.WriteInt32LittleEndian(header[44..], lodLevel);
     }
 
     internal static ReadOnlyMemory<byte> Load(ChunkStorageOptions options, ChunkAddress address, int maximumPacketLength)
@@ -213,21 +243,26 @@ internal static class ChunkFile
             throw new PlatformNotSupportedException($"{compression} compression is unavailable on this target framework.");
     }
 
-    private static void WriteAtomically(string path, byte[] data)
+    private static void WriteAtomically(string path, byte[] data, int length)
     {
         var directory = Path.GetDirectoryName(path)!;
-        Directory.CreateDirectory(directory);
+        if (!Directory.Exists(directory))
+            Directory.CreateDirectory(directory);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
                        FileShare.None, 64 * 1024, FileOptions.WriteThrough))
             {
-                stream.Write(data, 0, data.Length);
+                stream.Write(data, 0, length);
                 stream.Flush();
             }
+#if NET10_0_OR_GREATER
+            File.Move(temporary, path, overwrite: true);
+#else
             if (File.Exists(path)) File.Replace(temporary, path, null);
             else File.Move(temporary, path);
+#endif
         }
         finally
         {

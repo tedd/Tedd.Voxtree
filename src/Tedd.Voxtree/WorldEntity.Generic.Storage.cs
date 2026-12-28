@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Runtime.ExceptionServices;
+
 namespace Tedd.Voxtree;
 
 public sealed partial class WorldEntity<T> where T : unmanaged
@@ -92,14 +95,63 @@ public sealed partial class WorldEntity<T> where T : unmanaged
     /// <summary>Saves every dirty resident chunk and returns the number written.</summary>
     public int SaveAllChunks()
     {
-        var saved = 0;
+        List<(ChunkAddress Address, OctreeChunk<T> Chunk)>? dirty = null;
         foreach (var pair in _chunks.Entries)
         {
             if (!_chunks.TryPeekEntry(pair.Key, out _, out var isDirty) || !isDirty) continue;
-            SaveChunkCore(pair.Key, pair.Value);
-            saved++;
+            dirty ??= new List<(ChunkAddress, OctreeChunk<T>)>();
+            dirty.Add((pair.Key, pair.Value));
         }
-        return saved;
+        if (dirty is null || dirty.Count == 0) return 0;
+
+        var storage = RequireStorage();
+        if (dirty.Count == 1 || VoxelWorkScheduler.ComputeTargetConcurrency(dirty.Count, VoxelWorkProfile.ComputeHeavy) <= 1)
+        {
+            var saved = 0;
+            for (int i = 0; i < dirty.Count; i++)
+            {
+                SaveChunkCore(dirty[i].Address, dirty[i].Chunk);
+                saved++;
+            }
+            return saved;
+        }
+
+        int maxSide = storage.MaximumSideChannelBytes;
+        for (int i = 0; i < dirty.Count; i++)
+        {
+            if (dirty[i].Chunk.SideChannelSerializedLength > maxSide)
+                throw new InvalidOperationException("The chunk exceeds the configured side-channel storage limit.");
+        }
+
+        var succeeded = new bool[dirty.Count];
+        Exception? firstError = null;
+        var items = dirty;
+        VoxelWorkScheduler.Execute(items.Count, VoxelWorkProfile.ComputeHeavy, idx =>
+        {
+            try
+            {
+                var (addr, chunk) = items[idx];
+                SaveChunkPayload(storage, addr, chunk);
+                succeeded[idx] = true;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref firstError, ex, null);
+            }
+        });
+
+        int written = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (succeeded[i])
+            {
+                _chunks.MarkClean(items[i].Address, items[i].Chunk);
+                written++;
+            }
+        }
+        if (firstError is not null)
+            ExceptionDispatchInfo.Capture(firstError).Throw();
+        return written;
     }
 
     /// <summary>Loads and validates a stored base-layer chunk. False means no file exists.</summary>
@@ -210,14 +262,28 @@ public sealed partial class WorldEntity<T> where T : unmanaged
         var storage = RequireStorage();
         if (chunk.SideChannelSerializedLength > storage.MaximumSideChannelBytes)
             throw new InvalidOperationException("The chunk exceeds the configured side-channel storage limit.");
-        if (!chunk.TryGetSerializedData(out var packet))
-        {
-            var buffer = new byte[chunk.SerializedLength];
-            chunk.CopyEncodedTo(buffer);
-            packet = buffer;
-        }
-        ChunkFile.Save(storage, address, packet.Span);
+        SaveChunkPayload(storage, address, chunk);
         _chunks.MarkClean(address, chunk);
+    }
+
+    private static void SaveChunkPayload(ChunkStorageOptions storage, ChunkAddress address, OctreeChunk<T> chunk)
+    {
+        if (chunk.TryGetSerializedData(out var packet))
+        {
+            ChunkFile.Save(storage, address, packet.Span);
+            return;
+        }
+        int length = chunk.SerializedLength;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            chunk.CopyEncodedTo(rented.AsSpan(0, length));
+            ChunkFile.Save(storage, address, rented.AsSpan(0, length));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     private ChunkStorageOptions RequireStorage() => StorageOptions ??
