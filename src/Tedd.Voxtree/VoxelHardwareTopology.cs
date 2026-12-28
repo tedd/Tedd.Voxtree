@@ -243,47 +243,114 @@ public sealed class VoxelHardwareTopology
         }
 
         // Rule: when last L3 domain has enough logical threads (PopCount(mask) >= shardCount),
-        // confine all primary shard threads to the last L3 domain mask!
+        // confine all primary shard threads to the last L3 domain mask (physical cores first)!
         if (TryGetLastL3Confinement(maxWorkers, out ushort lastGroup, out ulong lastMask))
         {
+            ref readonly var lastDom = ref DomainsArray[LastL3DomainIndex];
+            ulong lastPhys = lastMask & lastDom.PhysicalMask;
+            if (lastPhys == 0) lastPhys = lastMask;
+            int physCap = PopCount(lastPhys);
             for (int i = 0; i < maxWorkers; i++)
-                result[i] = (lastGroup, lastMask);
+                result[i] = (lastGroup, i < physCap ? lastPhys : lastMask);
             return result;
         }
 
         // Spillover across L3 domains from LAST L3 down to FIRST L3:
-        // Confine workers 0 .. PopCount(lastL3Mask)-1 strictly inside the last L3 domain so any
-        // concurrency <= PopCount(lastL3Mask) avoids Core 0 DPCs and cross-CCD Infinity Fabric bouncing.
-        // Only workers beyond last-L3 capacity spill to earlier L3 domains (keeping Core 0 last).
+        // Confine workers 0 .. PopCount(lastL3Mask)-1 strictly inside the last L3 domain (physical cores first,
+        // then SMT siblings) so any concurrency <= PopCount(lastL3Mask) avoids Core 0 DPCs and cross-CCD
+        // Infinity Fabric bouncing. Earlier L3 domains also place non-CPU0 physical cores ahead of SMT siblings
+        // so dual-CCD ComputeHeavy dispatch can engage all distinct physical cores before waking SMT threads.
         int assigned = 0;
         for (int d = DomainsArray.Length - 1; d >= 0 && assigned < maxWorkers; d--)
         {
             ref readonly var dom = ref DomainsArray[d];
             ulong domainMask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
-            int capacity = PopCount(domainMask);
-            ulong effectiveMask = domainMask;
-            if (d == 0 && dom.ProcessorGroup == 0 && (effectiveMask & 1UL) != 0)
+            ulong physMask = domainMask & dom.PhysicalMask;
+            if (physMask == 0) physMask = domainMask;
+
+            if (d == 0 && dom.ProcessorGroup == 0 && (domainMask & 1UL) != 0)
             {
-                ulong withoutCpu0 = effectiveMask & ~1UL;
-                int withoutCpu0Cap = PopCount(withoutCpu0);
-                if (withoutCpu0Cap > 0)
-                {
-                    // Place non-CPU0 workers first, leaving CPU 0 only for the final spillover slot.
-                    for (int k = 0; k < withoutCpu0Cap && assigned < maxWorkers; k++)
-                        result[assigned++] = (dom.ProcessorGroup, withoutCpu0);
-                    if (assigned < maxWorkers)
-                        result[assigned++] = (dom.ProcessorGroup, effectiveMask);
-                    continue;
-                }
+                ulong physNoCpu0 = physMask & ~1UL;
+                int physNoCpu0Cap = PopCount(physNoCpu0);
+                ulong logNoCpu0 = domainMask & ~1UL;
+                int logNoCpu0Cap = PopCount(logNoCpu0);
+                int totalCap = PopCount(domainMask);
+
+                for (int k = 0; k < physNoCpu0Cap && assigned < maxWorkers; k++)
+                    result[assigned++] = (dom.ProcessorGroup, physNoCpu0);
+                int smtNoCpu0Cap = Math.Max(0, logNoCpu0Cap - physNoCpu0Cap);
+                for (int k = 0; k < smtNoCpu0Cap && assigned < maxWorkers; k++)
+                    result[assigned++] = (dom.ProcessorGroup, logNoCpu0);
+                int cpu0Cap = Math.Max(0, totalCap - logNoCpu0Cap);
+                for (int k = 0; k < cpu0Cap && assigned < maxWorkers; k++)
+                    result[assigned++] = (dom.ProcessorGroup, domainMask);
+                continue;
             }
-            for (int k = 0; k < capacity && assigned < maxWorkers; k++)
-                result[assigned++] = (dom.ProcessorGroup, effectiveMask);
+
+            int domPhysCap = PopCount(physMask);
+            int domTotalCap = PopCount(domainMask);
+            for (int k = 0; k < domPhysCap && assigned < maxWorkers; k++)
+                result[assigned++] = (dom.ProcessorGroup, physMask);
+            int domSmtCap = Math.Max(0, domTotalCap - domPhysCap);
+            for (int k = 0; k < domSmtCap && assigned < maxWorkers; k++)
+                result[assigned++] = (dom.ProcessorGroup, domainMask);
         }
 
-        // Any remainder falls back to the full last-L3 mask or unpinned.
+        // Any remainder falls back to unpinned.
         while (assigned < maxWorkers)
             result[assigned++] = (0, 0UL);
         return result;
+    }
+
+    /// <summary>
+    /// Computes the physical-cores-first wake order matching <see cref="BuildWorkerAffinities"/> in Adaptive mode:
+    /// last-L3 physical workers first, then earlier-L3 non-CPU0 physical workers, then last-L3 SMT workers,
+    /// then earlier-L3 SMT and Core 0 workers last.
+    /// </summary>
+    internal int[] BuildPhysicalFirstWorkerOrder(int maxWorkers)
+    {
+        var order = new int[Math.Max(0, maxWorkers)];
+        if (maxWorkers <= 0) return order;
+        if (DomainsArray.Length <= 1 || TryGetLastL3Confinement(maxWorkers, out _, out _))
+        {
+            for (int i = 0; i < maxWorkers; i++) order[i] = i;
+            return order;
+        }
+
+        var isPhysical = new bool[maxWorkers];
+        int assigned = 0;
+        for (int d = DomainsArray.Length - 1; d >= 0 && assigned < maxWorkers; d--)
+        {
+            ref readonly var dom = ref DomainsArray[d];
+            ulong domainMask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
+            ulong physMask = domainMask & dom.PhysicalMask;
+            if (physMask == 0) physMask = domainMask;
+
+            if (d == 0 && dom.ProcessorGroup == 0 && (domainMask & 1UL) != 0)
+            {
+                int physNoCpu0Cap = PopCount(physMask & ~1UL);
+                int totalCap = PopCount(domainMask);
+                for (int k = 0; k < physNoCpu0Cap && assigned < maxWorkers; k++)
+                    isPhysical[assigned++] = true;
+                for (int k = physNoCpu0Cap; k < totalCap && assigned < maxWorkers; k++)
+                    isPhysical[assigned++] = false;
+                continue;
+            }
+
+            int domPhysCap = PopCount(physMask);
+            int domTotalCap = PopCount(domainMask);
+            for (int k = 0; k < domPhysCap && assigned < maxWorkers; k++)
+                isPhysical[assigned++] = true;
+            for (int k = domPhysCap; k < domTotalCap && assigned < maxWorkers; k++)
+                isPhysical[assigned++] = false;
+        }
+
+        int pos = 0;
+        for (int i = 0; i < maxWorkers; i++)
+            if (isPhysical[i]) order[pos++] = i;
+        for (int i = 0; i < maxWorkers; i++)
+            if (!isPhysical[i]) order[pos++] = i;
+        return order;
     }
 
     internal static bool TrySetCurrentThreadAffinity(ushort group, ulong mask, out GroupAffinity previous)
