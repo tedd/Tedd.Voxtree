@@ -252,29 +252,32 @@ public sealed class VoxelHardwareTopology
         }
 
         // Spillover across L3 domains from LAST L3 down to FIRST L3:
-        // First pass: assign physical-core capacity of each domain; second pass: SMT siblings.
+        // Confine workers 0 .. PopCount(lastL3Mask)-1 strictly inside the last L3 domain so any
+        // concurrency <= PopCount(lastL3Mask) avoids Core 0 DPCs and cross-CCD Infinity Fabric bouncing.
+        // Only workers beyond last-L3 capacity spill to earlier L3 domains (keeping Core 0 last).
         int assigned = 0;
-        for (int pass = 0; pass < 2 && assigned < maxWorkers; pass++)
+        for (int d = DomainsArray.Length - 1; d >= 0 && assigned < maxWorkers; d--)
         {
-            for (int d = DomainsArray.Length - 1; d >= 0 && assigned < maxWorkers; d--)
+            ref readonly var dom = ref DomainsArray[d];
+            ulong domainMask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
+            int capacity = PopCount(domainMask);
+            ulong effectiveMask = domainMask;
+            if (d == 0 && dom.ProcessorGroup == 0 && (effectiveMask & 1UL) != 0)
             {
-                ref readonly var dom = ref DomainsArray[d];
-                ulong domainMask = IsHybrid && pass == 0 ? dom.HighEfficiencyMask : dom.LogicalMask;
-                int capacity = pass == 0
-                    ? PopCount(domainMask & dom.PhysicalMask)
-                    : Math.Max(0, PopCount(domainMask) - PopCount(domainMask & dom.PhysicalMask));
-                // Confine each worker to its owning L3 domain mask (not a single rigid core) so the OS can
-                // schedule cleanly across all cores within that L3 domain without bouncing across CCDs!
-                ulong effectiveMask = domainMask;
-                if (d == 0 && dom.ProcessorGroup == 0 && (effectiveMask & 1UL) != 0 && pass == 0)
+                ulong withoutCpu0 = effectiveMask & ~1UL;
+                int withoutCpu0Cap = PopCount(withoutCpu0);
+                if (withoutCpu0Cap > 0)
                 {
-                    ulong withoutCpu0 = effectiveMask & ~1UL;
-                    if (PopCount(withoutCpu0) >= capacity)
-                        effectiveMask = withoutCpu0;
+                    // Place non-CPU0 workers first, leaving CPU 0 only for the final spillover slot.
+                    for (int k = 0; k < withoutCpu0Cap && assigned < maxWorkers; k++)
+                        result[assigned++] = (dom.ProcessorGroup, withoutCpu0);
+                    if (assigned < maxWorkers)
+                        result[assigned++] = (dom.ProcessorGroup, effectiveMask);
+                    continue;
                 }
-                for (int k = 0; k < capacity && assigned < maxWorkers; k++)
-                    result[assigned++] = (dom.ProcessorGroup, effectiveMask);
             }
+            for (int k = 0; k < capacity && assigned < maxWorkers; k++)
+                result[assigned++] = (dom.ProcessorGroup, effectiveMask);
         }
 
         // Any remainder falls back to the full last-L3 mask or unpinned.

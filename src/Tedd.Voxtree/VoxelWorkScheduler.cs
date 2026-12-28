@@ -104,8 +104,8 @@ internal static unsafe class VoxelWorkScheduler
     private static volatile int s_widenedForLoad; // 0 = confined, 1 = widened under external host load
     private static int s_highLatencyStreak;
     private static int s_lowLatencyStreak;
-    private static readonly long s_highWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 400); // ~2.5 ms stall
-    private static readonly long s_lowWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 4000); // ~0.25 ms clean wake
+    private static readonly long s_highWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 2000); // ~0.5 ms stall
+    private static readonly long s_lowWakeThresholdTicks = Math.Max(1, Stopwatch.Frequency / 8000); // ~0.125 ms clean wake
 
     // Fixed ring of pre-allocated JobState instances (zero steady-state allocation, immune to reuse races).
     private static readonly JobState[] s_jobRing = [new(), new(), new(), new()];
@@ -261,12 +261,14 @@ internal static unsafe class VoxelWorkScheduler
                     if (Volatile.Read(ref job.ActiveHelpers) > 0)
                         SpinWaitNoSleep1(ref job.ActiveHelpers);
 
-                    long maxJoinDelay = job.MaxJoinDelayTicks;
+                    long elapsedTicks = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
+                    long maxJoinDelay = Volatile.Read(ref job.MaxJoinDelayTicks);
+                    int helpersJoined = Volatile.Read(ref job.HelpersJoined);
                     var ex = job.Exception;
                     job.ClearReferences();
 
                     if (VoxelParallelOptions.DynamicLoadAdaptation && helperCount > 0)
-                        UpdateLoadAdaptation(maxJoinDelay);
+                        UpdateLoadAdaptation(maxJoinDelay, elapsedTicks, helpersJoined);
 
                     if (ex is not null)
                         ExceptionDispatchInfo.Capture(ex).Throw();
@@ -346,27 +348,47 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    private static void UpdateLoadAdaptation(long maxJoinDelayTicks)
+    private static void UpdateLoadAdaptation(long maxJoinDelayTicks, long jobElapsedTicks, int helpersJoined)
     {
         if (VoxelParallelOptions.PlacementMode != VoxelThreadPlacementMode.Adaptive)
             return;
 
-        if (maxJoinDelayTicks > s_highWakeThresholdTicks)
+        // Detect external contention on the confined L3 domain either via slow helper wakeups
+        // or complete helper starvation on a non-trivial job.
+        bool stalled = maxJoinDelayTicks > s_highWakeThresholdTicks ||
+                       (helpersJoined == 0 && jobElapsedTicks > s_highWakeThresholdTicks);
+
+        if (stalled)
         {
             s_lowLatencyStreak = 0;
-            if (Interlocked.Increment(ref s_highLatencyStreak) >= 4 && s_widenedForLoad == 0)
+            if (Interlocked.Increment(ref s_highLatencyStreak) >= 3 && s_widenedForLoad == 0)
             {
                 s_widenedForLoad = 1;
-                Interlocked.Increment(ref s_affinityGeneration);
+                SignalAffinityRefresh();
             }
         }
-        else if (maxJoinDelayTicks > 0 && maxJoinDelayTicks < s_lowWakeThresholdTicks)
+        else if (helpersJoined > 0 && maxJoinDelayTicks < s_lowWakeThresholdTicks)
         {
             s_highLatencyStreak = 0;
-            if (s_widenedForLoad != 0 && Interlocked.Increment(ref s_lowLatencyStreak) >= 16)
+            if (s_widenedForLoad != 0 && Interlocked.Increment(ref s_lowLatencyStreak) >= 12)
             {
                 s_widenedForLoad = 0;
-                Interlocked.Increment(ref s_affinityGeneration);
+                SignalAffinityRefresh();
+            }
+        }
+    }
+
+    private static void SignalAffinityRefresh()
+    {
+        Interlocked.Increment(ref s_affinityGeneration);
+        var workers = s_workers;
+        var gates = s_workerGates;
+        if (workers is null || gates is null) return;
+        for (int i = 0; i < workers.Length; i++)
+        {
+            if (Volatile.Read(ref workers[i].IsParked) != 0)
+            {
+                lock (gates[i]) Monitor.Pulse(gates[i]);
             }
         }
     }
@@ -375,6 +397,7 @@ internal static unsafe class VoxelWorkScheduler
     {
         if (isHelper)
         {
+            Interlocked.Increment(ref job.HelpersJoined);
             long delay = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
             if (delay > Volatile.Read(ref job.MaxJoinDelayTicks))
                 Volatile.Write(ref job.MaxJoinDelayTicks, delay);
@@ -569,8 +592,14 @@ internal static unsafe class VoxelWorkScheduler
                     Interlocked.Increment(ref job.ActiveHelpers);
                     try
                     {
-                        if (Volatile.Read(ref job.Finished) == 0 && job.Epoch == targetEpoch)
-                            RunWorkerLoop(job, isHelper: true);
+                        if (job.Epoch == targetEpoch)
+                        {
+                            long wakeDelay = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
+                            if (wakeDelay > Volatile.Read(ref job.MaxJoinDelayTicks))
+                                Volatile.Write(ref job.MaxJoinDelayTicks, wakeDelay);
+                            if (Volatile.Read(ref job.Finished) == 0)
+                                RunWorkerLoop(job, isHelper: true);
+                        }
                     }
                     finally
                     {
@@ -655,6 +684,7 @@ internal static unsafe class VoxelWorkScheduler
         public long DispatchTimestamp;
         public int NextIndex;
         public int ActiveHelpers;
+        public int HelpersJoined;
         public int Finished;
         public int Aborted;
         public long MaxJoinDelayTicks;
@@ -681,6 +711,7 @@ internal static unsafe class VoxelWorkScheduler
 #endif
             DispatchTimestamp = Stopwatch.GetTimestamp();
             NextIndex = 0;
+            HelpersJoined = 0;
             Finished = 0;
             Aborted = 0;
             MaxJoinDelayTicks = 0;
