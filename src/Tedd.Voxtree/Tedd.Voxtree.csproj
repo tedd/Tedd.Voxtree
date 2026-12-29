@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>3.2.0</Version>
+    <Version>3.3.0</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
     <Description>Compact span-backed voxel octrees with allocation-free queries, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>

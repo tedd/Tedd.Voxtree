@@ -1,0 +1,197 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace Tedd.Voxtree;
+
+/// <summary>The top-level representation stored inside a <see cref="Tree64{T}"/> or <see cref="Tree64"/> packet.</summary>
+public enum Tree64StorageKind : byte
+{
+    /// <summary>Every voxel in the volume is zero / <c>default(T)</c> (16-byte header only).</summary>
+    Empty = 0,
+    /// <summary>Every voxel in the volume shares one non-zero value.</summary>
+    Uniform = 1,
+    /// <summary>Word-aligned hierarchical 64-tree (<c>4x4x4</c> branching factor with 64-bit child and leaf masks).</summary>
+    Tree = 2,
+    /// <summary>Raw linear X/Y/Z-major dense voxel table following the 16-byte header.</summary>
+    Dense = 3
+}
+
+/// <summary>
+/// A 24-byte (six <see cref="uint"/> words) GPU- and SIMD-aligned 64-tree node describing a <c>4x4x4</c> grid
+/// of child sub-cubes (each of side <c>1 &lt;&lt; childShift</c>).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Child slot index <c>b</c> in <c>0..63</c> is <c>((cx &lt;&lt; 4) | (cy &lt;&lt; 2) | cz)</c> where <c>cx, cy, cz</c> are in <c>0..3</c>.
+/// <see cref="ChildMask"/> and <see cref="LeafMask"/> are disjoint (<c>(ChildMask &amp; LeafMask) == 0</c>):
+/// </para>
+/// <list type="bullet">
+/// <item><description>Neither bit set: the entire <c>(1 &lt;&lt; childShift)^3</c> sub-cube is empty (<c>default(T)</c> / zero) and occupies zero payload bytes.</description></item>
+/// <item><description><see cref="LeafMask"/> bit <c>b</c> set: the sub-cube is a uniform non-zero leaf whose value is stored at <c>Values[FirstValueIndex + popcnt(LeafMask &amp; ((1UL &lt;&lt; b) - 1))]</c>.</description></item>
+/// <item><description><see cref="ChildMask"/> bit <c>b</c> set: the sub-cube is subdivided into child node <c>Nodes[FirstChildIndex + popcnt(ChildMask &amp; ((1UL &lt;&lt; b) - 1))]</c>.</description></item>
+/// </list>
+/// </remarks>
+[StructLayout(LayoutKind.Sequential, Size = 24)]
+public readonly struct Tree64Node : IEquatable<Tree64Node>
+{
+    /// <summary>Size of one encoded node in bytes.</summary>
+    public const int ByteSize = 24;
+
+    /// <summary>Size of one encoded node in 32-bit words.</summary>
+    public const int WordCount = 6;
+
+    /// <summary>Low 32 bits of the 64-bit subdivided-child bitmask.</summary>
+    public readonly uint ChildMaskLo;
+    /// <summary>High 32 bits of the 64-bit subdivided-child bitmask.</summary>
+    public readonly uint ChildMaskHi;
+    /// <summary>Low 32 bits of the 64-bit uniform non-zero leaf bitmask.</summary>
+    public readonly uint LeafMaskLo;
+    /// <summary>High 32 bits of the 64-bit uniform non-zero leaf bitmask.</summary>
+    public readonly uint LeafMaskHi;
+    /// <summary>Index in the node array of the first subdivided child.</summary>
+    public readonly uint FirstChildIndex;
+    /// <summary>Index in the value array of the first uniform non-zero leaf value.</summary>
+    public readonly uint FirstValueIndex;
+
+    /// <summary>Creates a 64-tree node from 64-bit masks and contiguous base indices.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Tree64Node(ulong childMask, ulong leafMask, uint firstChildIndex, uint firstValueIndex)
+    {
+        ChildMaskLo = (uint)childMask;
+        ChildMaskHi = (uint)(childMask >> 32);
+        LeafMaskLo = (uint)leafMask;
+        LeafMaskHi = (uint)(leafMask >> 32);
+        FirstChildIndex = firstChildIndex;
+        FirstValueIndex = firstValueIndex;
+    }
+
+    /// <summary>Gets the 64-bit subdivided-child bitmask.</summary>
+    public ulong ChildMask
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ChildMaskLo | ((ulong)ChildMaskHi << 32);
+    }
+
+    /// <summary>Gets the 64-bit uniform non-zero leaf bitmask.</summary>
+    public ulong LeafMask
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => LeafMaskLo | ((ulong)LeafMaskHi << 32);
+    }
+
+    /// <summary>Returns whether two nodes have identical bitmasks and base indices.</summary>
+    public bool Equals(Tree64Node other) =>
+        ChildMaskLo == other.ChildMaskLo &&
+        ChildMaskHi == other.ChildMaskHi &&
+        LeafMaskLo == other.LeafMaskLo &&
+        LeafMaskHi == other.LeafMaskHi &&
+        FirstChildIndex == other.FirstChildIndex &&
+        FirstValueIndex == other.FirstValueIndex;
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is Tree64Node other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(ChildMaskLo, ChildMaskHi, LeafMaskLo, LeafMaskHi, FirstChildIndex, FirstValueIndex);
+
+    /// <summary>Equality operator.</summary>
+    public static bool operator ==(Tree64Node left, Tree64Node right) => left.Equals(right);
+
+    /// <summary>Inequality operator.</summary>
+    public static bool operator !=(Tree64Node left, Tree64Node right) => !left.Equals(right);
+}
+
+/// <summary>Hit information returned by hierarchical 64-tree DDA ray traversal.</summary>
+/// <typeparam name="T">Unmanaged voxel value type.</typeparam>
+public readonly struct Tree64RayHit<T> where T : unmanaged
+{
+    /// <summary>Creates a ray hit result.</summary>
+    public Tree64RayHit(
+        float distance,
+        int x,
+        int y,
+        int z,
+        int lodLevel,
+        sbyte normalX,
+        sbyte normalY,
+        sbyte normalZ,
+        T value,
+        int steps)
+    {
+        Distance = distance;
+        X = x;
+        Y = y;
+        Z = z;
+        LodLevel = lodLevel;
+        NormalX = normalX;
+        NormalY = normalY;
+        NormalZ = normalZ;
+        Value = value;
+        Steps = steps;
+    }
+
+    /// <summary>Ray parameter <c>t &gt;= 0</c> along <c>origin + direction * t</c> at entry into the hit leaf.</summary>
+    public float Distance { get; }
+    /// <summary>Voxel X coordinate at entry into the hit leaf.</summary>
+    public int X { get; }
+    /// <summary>Voxel Y coordinate at entry into the hit leaf.</summary>
+    public int Y { get; }
+    /// <summary>Voxel Z coordinate at entry into the hit leaf.</summary>
+    public int Z { get; }
+    /// <summary>Log2 side length of the hit leaf (<c>0</c> for a <c>1^3</c> voxel, <c>2</c> for a <c>4^3</c> coarse leaf, etc.).</summary>
+    public int LodLevel { get; }
+    /// <summary>Side length in voxels (<c>1 &lt;&lt; LodLevel</c>) of the hit leaf cube.</summary>
+    public int LeafSize => 1 << LodLevel;
+    /// <summary>Outward unit face normal X component (<c>-1</c>, <c>0</c>, or <c>1</c>; <c>0</c> if the ray started inside a solid leaf).</summary>
+    public sbyte NormalX { get; }
+    /// <summary>Outward unit face normal Y component (<c>-1</c>, <c>0</c>, or <c>1</c>).</summary>
+    public sbyte NormalY { get; }
+    /// <summary>Outward unit face normal Z component (<c>-1</c>, <c>0</c>, or <c>1</c>).</summary>
+    public sbyte NormalZ { get; }
+    /// <summary>Non-zero voxel value of the hit leaf.</summary>
+    public T Value { get; }
+    /// <summary>Number of DDA leaf/empty steps visited before terminating.</summary>
+    public int Steps { get; }
+}
+
+/// <summary>
+/// Struct-constrained top-down procedural classifier for building a <see cref="Tree64{T}"/> directly
+/// without allocating or evaluating a dense voxel array.
+/// </summary>
+/// <typeparam name="T">Unmanaged voxel value type of size 1, 2, 4, 8, or 16 bytes.</typeparam>
+public interface ITree64Sampler<T> where T : unmanaged
+{
+    /// <summary>
+    /// Classifies the active <c>4x4x4</c> (or <c>2x2x2</c> at an odd-depth root) child sub-cubes of a parent node
+    /// rooted at <c>(parentX, parentY, parentZ)</c>, where each child has side <c>1 &lt;&lt; childShift</c>.
+    /// </summary>
+    /// <param name="parentX">Base X voxel coordinate of the parent node.</param>
+    /// <param name="parentY">Base Y voxel coordinate of the parent node.</param>
+    /// <param name="parentZ">Base Z voxel coordinate of the parent node.</param>
+    /// <param name="childShift">Bit-shift of each child sub-cube (<c>childSide = 1 &lt;&lt; childShift</c>). Zero means <c>1x1x1</c> leaf voxels.</param>
+    /// <param name="activeSlotsMask">64-bit mask of valid child slots <c>b = (cx &lt;&lt; 4) | (cy &lt;&lt; 2) | cz</c> inside the volume.</param>
+    /// <param name="subdivideMask">
+    /// Output bitmask (subset of <paramref name="activeSlotsMask"/>) of child slots that must descend to finer nodes.
+    /// Must be zero when <paramref name="childShift"/> is zero.
+    /// </param>
+    /// <param name="leafMask">
+    /// Output bitmask (subset of <paramref name="activeSlotsMask"/> and disjoint from <paramref name="subdivideMask"/>)
+    /// of child slots that are uniform non-zero leaves of side <c>1 &lt;&lt; childShift</c>.
+    /// Slots absent from both masks are treated as uniform zero (<c>default(T)</c> / empty air).
+    /// </param>
+    /// <param name="slotValues">
+    /// Scratch span of length 64. For every bit <c>b</c> set in <paramref name="leafMask"/>, <c>slotValues[b]</c>
+    /// must be written with that slot's non-zero uniform value.
+    /// </param>
+    void ClassifyNode(
+        int parentX,
+        int parentY,
+        int parentZ,
+        int childShift,
+        ulong activeSlotsMask,
+        out ulong subdivideMask,
+        out ulong leafMask,
+        Span<T> slotValues);
+}

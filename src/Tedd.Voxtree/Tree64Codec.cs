@@ -1,0 +1,1475 @@
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace Tedd.Voxtree;
+
+internal static class Tree64BitOps
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int PopCount(ulong value)
+    {
+#if NET10_0_OR_GREATER
+        return BitOperations.PopCount(value);
+#else
+        value -= (value >> 1) & 0x5555555555555555UL;
+        value = (value & 0x3333333333333333UL) + ((value >> 2) & 0x3333333333333333UL);
+        return (int)(unchecked(((value + (value >> 4)) & 0x0F0F0F0F0F0F0F0FUL) * 0x0101010101010101UL) >> 56);
+#endif
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int PopCountPrefix(ulong mask, int bit) =>
+        PopCount(mask & ((1UL << bit) - 1UL));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int TrailingZeroCount(ulong value)
+    {
+#if NET10_0_OR_GREATER
+        return BitOperations.TrailingZeroCount(value);
+#else
+        if (value == 0) return 64;
+        ulong isolated = value & (0UL - value);
+        return PopCount(isolated - 1UL);
+#endif
+    }
+}
+
+internal static class Tree64Codec
+{
+    internal const byte Magic = 0x56; // 'V'
+    internal const byte FormatVersion = 1;
+    internal const int HeaderSize = 16;
+    internal const int MaxLevels = 10; // up to 1024^3 sparse 64-tree
+
+    // 8 valid child slots (cx, cy, cz in 0..1) inside a 4x4x4 node at an odd-depth root:
+    // slots { 0, 1, 4, 5, 16, 17, 20, 21 } = 0x0000_0000_0033_0033UL.
+    internal const ulong OddRootActiveMask = 0x0000_0000_0033_0033UL;
+    internal const ulong FullActiveMask = ulong.MaxValue;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ValidateLevels(int levels)
+    {
+        if ((uint)levels > MaxLevels)
+            throw new ArgumentOutOfRangeException(nameof(levels), levels,
+                $"Levels must be in the inclusive range 0 through {MaxLevels}.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int AlignUp(int value, int alignment) =>
+        checked((value + (alignment - 1)) & ~(alignment - 1));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int RootShift(int levels) =>
+        levels <= 1 ? 0 : ((levels - 1) & ~1);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong RootActiveMask(int levels) =>
+        levels == 0 ? 1UL : ((levels & 1) != 0 ? OddRootActiveMask : FullActiveMask);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WriteHeader(
+        Span<byte> destination,
+        byte sizeCode,
+        int levels,
+        Tree64StorageKind kind,
+        uint nodeCount,
+        uint valueCount,
+        uint valuesByteOffset)
+    {
+        uint word0 = Magic
+            | ((uint)(FormatVersion | (sizeCode << 4)) << 8)
+            | ((uint)(byte)levels << 16)
+            | ((uint)kind << 24);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination, word0);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(4, 4), nodeCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(8, 4), valueCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(12, 4), valuesByteOffset);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryReadHeader(
+        ReadOnlySpan<byte> data,
+        byte expectedSizeCode,
+        out int levels,
+        out Tree64StorageKind kind,
+        out uint nodeCount,
+        out uint valueCount,
+        out uint valuesByteOffset)
+    {
+        levels = 0;
+        kind = default;
+        nodeCount = 0;
+        valueCount = 0;
+        valuesByteOffset = 0;
+
+        if (data.Length < HeaderSize || (data.Length & 3) != 0)
+            return false;
+
+        uint word0 = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        if ((byte)word0 != Magic)
+            return false;
+
+        byte verAndSize = (byte)(word0 >> 8);
+        if ((verAndSize & 0x0F) != FormatVersion || (verAndSize >> 4) != expectedSizeCode)
+            return false;
+
+        levels = (int)((word0 >> 16) & 0xFF);
+        if ((uint)levels > MaxLevels)
+            return false;
+
+        byte rawKind = (byte)(word0 >> 24);
+        if (rawKind > (byte)Tree64StorageKind.Dense)
+            return false;
+
+        kind = (Tree64StorageKind)rawKind;
+        nodeCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4, 4));
+        valueCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
+        valuesByteOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Tree64Node ReadNodeUnchecked(ReadOnlySpan<byte> data, uint nodeIndex)
+    {
+        int byteOffset = HeaderSize + (int)nodeIndex * Tree64Node.ByteSize;
+        if (BitConverter.IsLittleEndian)
+        {
+            return Unsafe.ReadUnaligned<Tree64Node>(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(data), byteOffset));
+        }
+
+        var slice = data.Slice(byteOffset, Tree64Node.ByteSize);
+        ulong childMask = BinaryPrimitives.ReadUInt32LittleEndian(slice)
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(4, 4)) << 32);
+        ulong leafMask = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(8, 4))
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(12, 4)) << 32);
+        uint firstChild = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(16, 4));
+        uint firstVal = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(20, 4));
+        return new Tree64Node(childMask, leafMask, firstChild, firstVal);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WriteNodeUnchecked(Span<byte> destination, int nodeIndex, in Tree64Node node)
+    {
+        int byteOffset = HeaderSize + nodeIndex * Tree64Node.ByteSize;
+        if (BitConverter.IsLittleEndian)
+        {
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(destination), byteOffset),
+                node);
+            return;
+        }
+
+        var slice = destination.Slice(byteOffset, Tree64Node.ByteSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice, node.ChildMaskLo);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice.Slice(4, 4), node.ChildMaskHi);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice.Slice(8, 4), node.LeafMaskLo);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice.Slice(12, 4), node.LeafMaskHi);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice.Slice(16, 4), node.FirstChildIndex);
+        BinaryPrimitives.WriteUInt32LittleEndian(slice.Slice(20, 4), node.FirstValueIndex);
+    }
+}
+
+internal static class Tree64Codec<T> where T : unmanaged
+{
+    private static readonly int ValueSize = Unsafe.SizeOf<T>();
+    private static readonly int ValueAlignment = Math.Max(4, ValueSize);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsZero(in T value)
+    {
+        if (ValueSize == 1) return Unsafe.As<T, byte>(ref Unsafe.AsRef(in value)) == 0;
+        if (ValueSize == 2) return Unsafe.As<T, ushort>(ref Unsafe.AsRef(in value)) == 0;
+        if (ValueSize == 4) return Unsafe.As<T, uint>(ref Unsafe.AsRef(in value)) == 0;
+        if (ValueSize == 8) return Unsafe.As<T, ulong>(ref Unsafe.AsRef(in value)) == 0;
+        var wide = Unsafe.As<T, VoxelUInt128>(ref Unsafe.AsRef(in value));
+        return (wide.Low | wide.High) == 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool AreEqual(in T a, in T b)
+    {
+        if (ValueSize == 1) return Unsafe.As<T, byte>(ref Unsafe.AsRef(in a)) == Unsafe.As<T, byte>(ref Unsafe.AsRef(in b));
+        if (ValueSize == 2) return Unsafe.As<T, ushort>(ref Unsafe.AsRef(in a)) == Unsafe.As<T, ushort>(ref Unsafe.AsRef(in b));
+        if (ValueSize == 4) return Unsafe.As<T, uint>(ref Unsafe.AsRef(in a)) == Unsafe.As<T, uint>(ref Unsafe.AsRef(in b));
+        if (ValueSize == 8) return Unsafe.As<T, ulong>(ref Unsafe.AsRef(in a)) == Unsafe.As<T, ulong>(ref Unsafe.AsRef(in b));
+        return Unsafe.As<T, VoxelUInt128>(ref Unsafe.AsRef(in a)).Equals(
+            Unsafe.As<T, VoxelUInt128>(ref Unsafe.AsRef(in b)));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T ReadValueUnchecked(ReadOnlySpan<byte> data, uint valuesByteOffset, uint index)
+    {
+        int offset = (int)valuesByteOffset + (int)index * ValueSize;
+        if (BitConverter.IsLittleEndian || ValueSize == 1)
+        {
+            return Unsafe.ReadUnaligned<T>(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(data), offset));
+        }
+
+        return ReadValueBigEndian(data.Slice(offset, ValueSize));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T ReadValueBigEndian(ReadOnlySpan<byte> slice)
+    {
+        if (ValueSize == 2)
+        {
+            ushort v = BinaryPrimitives.ReadUInt16LittleEndian(slice);
+            return Unsafe.As<ushort, T>(ref v);
+        }
+        if (ValueSize == 4)
+        {
+            uint v = BinaryPrimitives.ReadUInt32LittleEndian(slice);
+            return Unsafe.As<uint, T>(ref v);
+        }
+        if (ValueSize == 8)
+        {
+            ulong v = BinaryPrimitives.ReadUInt64LittleEndian(slice);
+            return Unsafe.As<ulong, T>(ref v);
+        }
+        var wide = new VoxelUInt128
+        {
+            Low = BinaryPrimitives.ReadUInt64LittleEndian(slice.Slice(0, 8)),
+            High = BinaryPrimitives.ReadUInt64LittleEndian(slice.Slice(8, 8))
+        };
+        return Unsafe.As<VoxelUInt128, T>(ref wide);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WriteValueUnchecked(Span<byte> destination, int valuesByteOffset, int index, T value)
+    {
+        int offset = valuesByteOffset + index * ValueSize;
+        if (BitConverter.IsLittleEndian || ValueSize == 1)
+        {
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(destination), offset),
+                value);
+            return;
+        }
+
+        WriteValueBigEndian(destination.Slice(offset, ValueSize), value);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WriteValueBigEndian(Span<byte> slice, T value)
+    {
+        if (ValueSize == 2)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(slice, Unsafe.As<T, ushort>(ref value));
+            return;
+        }
+        if (ValueSize == 4)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(slice, Unsafe.As<T, uint>(ref value));
+            return;
+        }
+        if (ValueSize == 8)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(slice, Unsafe.As<T, ulong>(ref value));
+            return;
+        }
+        var wide = Unsafe.As<T, VoxelUInt128>(ref value);
+        BinaryPrimitives.WriteUInt64LittleEndian(slice.Slice(0, 8), wide.Low);
+        BinaryPrimitives.WriteUInt64LittleEndian(slice.Slice(8, 8), wide.High);
+    }
+
+    internal static int GetUniformSize(in T value, int levels)
+    {
+        VoxelType<T>.Validate();
+        Tree64Codec.ValidateLevels(levels);
+        return IsZero(in value)
+            ? Tree64Codec.HeaderSize
+            : Tree64Codec.HeaderSize + Tree64Codec.AlignUp(ValueSize, 4);
+    }
+
+    internal static bool TryBuildUniform(T value, int levels, Span<byte> destination, out int bytesWritten)
+    {
+        int required = GetUniformSize(in value, levels);
+        bytesWritten = 0;
+        if (destination.Length < required)
+            return false;
+
+        destination.Slice(0, required).Clear();
+        if (IsZero(in value))
+        {
+            Tree64Codec.WriteHeader(destination, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Empty, 0, 0, Tree64Codec.HeaderSize);
+        }
+        else
+        {
+            Tree64Codec.WriteHeader(destination, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Uniform, 0, 1, Tree64Codec.HeaderSize);
+            WriteValueUnchecked(destination, Tree64Codec.HeaderSize, 0, value);
+        }
+        bytesWritten = required;
+        return true;
+    }
+
+    internal static byte[] BuildUniformOwned(T value, int levels)
+    {
+        var encoded = new byte[GetUniformSize(in value, levels)];
+        TryBuildUniform(value, levels, encoded, out _);
+        return encoded;
+    }
+
+    internal static int GetMaximumSize(int levels)
+    {
+        VoxelType<T>.Validate();
+        Tree64Codec.ValidateLevels(levels);
+        if (levels == 0)
+            return Tree64Codec.HeaderSize + Tree64Codec.AlignUp(ValueSize, 4);
+
+        long totalNodes = 0;
+        int s = Tree64Codec.RootShift(levels);
+        long levelNodes = 1;
+        for (; s >= 0; s -= 2)
+        {
+            totalNodes += levelNodes;
+            bool oddRoot = s == Tree64Codec.RootShift(levels) && (levels & 1) != 0;
+            levelNodes *= oddRoot ? 8 : 64;
+        }
+        long maxValues = 1L << (levels * 3);
+        long nodeEnd = Tree64Codec.HeaderSize + totalNodes * Tree64Node.ByteSize;
+        long valStart = (nodeEnd + (ValueAlignment - 1)) & ~(long)(ValueAlignment - 1);
+        long total = (valStart + maxValues * ValueSize + 3) & ~3L;
+        return checked((int)total);
+    }
+
+    internal static bool IsWellFormed(ReadOnlySpan<byte> data, out int levels, out Tree64StorageKind kind)
+    {
+        if (!Tree64Codec.TryReadHeader(data, VoxelType<T>.SizeCode, out levels, out kind,
+                out uint nodeCount, out uint valueCount, out uint valuesOffset))
+            return false;
+
+        switch (kind)
+        {
+            case Tree64StorageKind.Empty:
+                return nodeCount == 0 && valueCount == 0 && valuesOffset == Tree64Codec.HeaderSize
+                    && data.Length == Tree64Codec.HeaderSize;
+
+            case Tree64StorageKind.Uniform:
+            {
+                int expected = Tree64Codec.HeaderSize + Tree64Codec.AlignUp(ValueSize, 4);
+                if (nodeCount != 0 || valueCount != 1 || valuesOffset != Tree64Codec.HeaderSize || data.Length != expected)
+                    return false;
+                var val = ReadValueUnchecked(data, valuesOffset, 0);
+                return !IsZero(in val);
+            }
+
+            case Tree64StorageKind.Dense:
+            {
+                if (levels > Octree.MaxLevels) return false;
+                long voxels = 1L << (levels * 3);
+                long expected = Tree64Codec.HeaderSize + ((voxels * ValueSize + 3L) & ~3L);
+                return nodeCount == 0 && valueCount == (uint)voxels
+                    && valuesOffset == Tree64Codec.HeaderSize && data.Length == expected;
+            }
+
+            case Tree64StorageKind.Tree:
+            {
+                if (levels == 0 || nodeCount == 0)
+                    return false;
+
+                long rawNodeEnd = Tree64Codec.HeaderSize + (long)nodeCount * Tree64Node.ByteSize;
+                long expectedValOffset = (rawNodeEnd + (ValueAlignment - 1)) & ~(long)(ValueAlignment - 1);
+                long expectedTotal = (expectedValOffset + (long)valueCount * ValueSize + 3L) & ~3L;
+                if (valuesOffset != expectedValOffset || data.Length != expectedTotal)
+                    return false;
+
+                // Verify DAG-free, cycle-free, strictly disjoint tree topology and value ranges
+                // across both CPU post-order and GPU breadth-first atomic node layouts.
+                int nodeMaskWords = (int)(((ulong)nodeCount + 31UL) >> 5);
+                int valMaskWords = (int)(((ulong)valueCount + 31UL) >> 5);
+                uint[]? rentedNodeMask = null;
+                uint[]? rentedValMask = null;
+                Span<uint> visitedNodes = nodeMaskWords <= 128
+                    ? stackalloc uint[128].Slice(0, nodeMaskWords)
+                    : (rentedNodeMask = ArrayPool<uint>.Shared.Rent(nodeMaskWords)).AsSpan(0, nodeMaskWords);
+                Span<uint> visitedVals = valMaskWords == 0
+                    ? Span<uint>.Empty
+                    : (valMaskWords <= 128
+                        ? stackalloc uint[128].Slice(0, valMaskWords)
+                        : (rentedValMask = ArrayPool<uint>.Shared.Rent(valMaskWords)).AsSpan(0, valMaskWords));
+                visitedNodes.Clear();
+                visitedVals.Clear();
+                try
+                {
+                    uint visitedNodeCount = 0;
+                    uint totalLeafValues = 0;
+                    return ValidateNodeRecursive(
+                        data, 0, Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels),
+                        nodeCount, valueCount, visitedNodes, visitedVals,
+                        ref visitedNodeCount, ref totalLeafValues)
+                        && visitedNodeCount == nodeCount
+                        && totalLeafValues == valueCount;
+                }
+                finally
+                {
+                    if (rentedNodeMask is not null) ArrayPool<uint>.Shared.Return(rentedNodeMask);
+                    if (rentedValMask is not null) ArrayPool<uint>.Shared.Return(rentedValMask);
+                }
+            }
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool ValidateNodeRecursive(
+        ReadOnlySpan<byte> data,
+        uint nodeIndex,
+        int shift,
+        ulong validMask,
+        uint nodeCount,
+        uint valueCount,
+        Span<uint> visitedNodes,
+        Span<uint> visitedVals,
+        ref uint visitedNodeCount,
+        ref uint totalLeafValues)
+    {
+        if (nodeIndex >= nodeCount)
+            return false;
+
+        int nw = (int)(nodeIndex >> 5);
+        uint nb = 1u << (int)(nodeIndex & 31);
+        if ((visitedNodes[nw] & nb) != 0)
+            return false;
+        visitedNodes[nw] |= nb;
+        visitedNodeCount++;
+
+        Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
+        ulong childMask = node.ChildMask;
+        ulong leafMask = node.LeafMask;
+
+        if ((childMask & leafMask) != 0)
+            return false;
+        if (((childMask | leafMask) & ~validMask) != 0)
+            return false;
+        if (shift == 0 && childMask != 0)
+            return false;
+
+        int childCount = Tree64BitOps.PopCount(childMask);
+        int leafCount = Tree64BitOps.PopCount(leafMask);
+
+        if (leafCount > 0)
+        {
+            if ((ulong)node.FirstValueIndex + (ulong)leafCount > valueCount)
+                return false;
+            for (int i = 0; i < leafCount; i++)
+            {
+                uint vi = node.FirstValueIndex + (uint)i;
+                int vw = (int)(vi >> 5);
+                uint vb = 1u << (int)(vi & 31);
+                if ((visitedVals[vw] & vb) != 0)
+                    return false;
+                visitedVals[vw] |= vb;
+            }
+            totalLeafValues = checked(totalLeafValues + (uint)leafCount);
+        }
+
+        if (childCount > 0)
+        {
+            if (node.FirstChildIndex == 0 || (ulong)node.FirstChildIndex + (ulong)childCount > nodeCount)
+                return false;
+
+            for (int i = 0; i < childCount; i++)
+            {
+                uint childIdx = node.FirstChildIndex + (uint)i;
+                if (!ValidateNodeRecursive(data, childIdx, shift - 2, Tree64Codec.FullActiveMask,
+                        nodeCount, valueCount, visitedNodes, visitedVals,
+                        ref visitedNodeCount, ref totalLeafValues))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T GetTrusted(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        int x,
+        int y,
+        int z,
+        out int lodLevel)
+    {
+        switch (kind)
+        {
+            case Tree64StorageKind.Empty:
+                lodLevel = levels;
+                return default;
+
+            case Tree64StorageKind.Uniform:
+                lodLevel = levels;
+                return ReadValueUnchecked(data, valuesOffset, 0);
+
+            case Tree64StorageKind.Dense:
+            {
+                lodLevel = 0;
+                int side = 1 << levels;
+                uint idx = (uint)((x * side + y) * side + z);
+                return ReadValueUnchecked(data, valuesOffset, idx);
+            }
+
+            default:
+            {
+                uint nodeIndex = 0;
+                int s = Tree64Codec.RootShift(levels);
+                while (true)
+                {
+                    Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
+                    int b = (((x >> s) & 3) << 4) | (((y >> s) & 3) << 2) | ((z >> s) & 3);
+                    ulong bit = 1UL << b;
+
+                    if ((node.ChildMask & bit) != 0)
+                    {
+                        nodeIndex = node.FirstChildIndex + (uint)Tree64BitOps.PopCountPrefix(node.ChildMask, b);
+                        s -= 2;
+                        continue;
+                    }
+
+                    lodLevel = s;
+                    if ((node.LeafMask & bit) != 0)
+                    {
+                        uint valIdx = node.FirstValueIndex + (uint)Tree64BitOps.PopCountPrefix(node.LeafMask, b);
+                        return ReadValueUnchecked(data, valuesOffset, valIdx);
+                    }
+
+                    return default;
+                }
+            }
+        }
+    }
+
+    private struct TopDownScratch
+    {
+        public Tree64Node[] Nodes;
+        public int NodeCount;
+        public T[] Values;
+        public int ValueCount;
+
+        public TopDownScratch(int initialNodes, int initialValues)
+        {
+            Nodes = ArrayPool<Tree64Node>.Shared.Rent(Math.Max(16, initialNodes));
+            NodeCount = 1; // Slot 0 is reserved for the root node!
+            Values = ArrayPool<T>.Shared.Rent(Math.Max(64, initialValues));
+            ValueCount = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint AppendChildren(ReadOnlySpan<Tree64Node> children)
+        {
+            int count = children.Length;
+            if (NodeCount + count > Nodes.Length)
+                GrowNodes(NodeCount + count);
+            uint start = (uint)NodeCount;
+            children.CopyTo(Nodes.AsSpan(NodeCount, count));
+            NodeCount += count;
+            return start;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint AppendValues(ReadOnlySpan<T> values)
+        {
+            int count = values.Length;
+            if (ValueCount + count > Values.Length)
+                GrowValues(ValueCount + count);
+            uint start = (uint)ValueCount;
+            values.CopyTo(Values.AsSpan(ValueCount, count));
+            ValueCount += count;
+            return start;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowNodes(int needed)
+        {
+            int nextCap = Math.Max(needed, Nodes.Length * 2);
+            var next = ArrayPool<Tree64Node>.Shared.Rent(nextCap);
+            Nodes.AsSpan(0, NodeCount).CopyTo(next);
+            ArrayPool<Tree64Node>.Shared.Return(Nodes);
+            Nodes = next;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowValues(int needed)
+        {
+            int nextCap = Math.Max(needed, Values.Length * 2);
+            var next = ArrayPool<T>.Shared.Rent(nextCap);
+            Values.AsSpan(0, ValueCount).CopyTo(next);
+            ArrayPool<T>.Shared.Return(Values);
+            Values = next;
+        }
+
+        public void Dispose()
+        {
+            if (Nodes is not null)
+            {
+                ArrayPool<Tree64Node>.Shared.Return(Nodes);
+                Nodes = null!;
+            }
+            if (Values is not null)
+            {
+                ArrayPool<T>.Shared.Return(Values);
+                Values = null!;
+            }
+        }
+    }
+
+    private enum SubtreeKind : byte
+    {
+        Empty = 0,
+        Uniform = 1,
+        Node = 2
+    }
+
+    private readonly struct SubtreeOutcome
+    {
+        public readonly SubtreeKind Kind;
+        public readonly T UniformValue;
+        public readonly Tree64Node Node;
+
+        private SubtreeOutcome(SubtreeKind kind, T uniformValue, in Tree64Node node)
+        {
+            Kind = kind;
+            UniformValue = uniformValue;
+            Node = node;
+        }
+
+        public static SubtreeOutcome Empty => new(SubtreeKind.Empty, default, default);
+        public static SubtreeOutcome Uniform(T value) => new(SubtreeKind.Uniform, value, default);
+        public static SubtreeOutcome FromNode(in Tree64Node node) => new(SubtreeKind.Node, default, in node);
+    }
+
+    internal static byte[] BuildTopDownOwned<TSampler>(int levels, ref TSampler sampler)
+        where TSampler : struct, ITree64Sampler<T>
+    {
+        VoxelType<T>.Validate();
+        Tree64Codec.ValidateLevels(levels);
+
+        if (levels == 0)
+        {
+            Span<T> singleSlot = stackalloc T[64];
+            sampler.ClassifyNode(0, 0, 0, 0, 1UL, out _, out ulong leafMask0, singleSlot);
+            T val0 = (leafMask0 & 1UL) != 0 ? singleSlot[0] : default;
+            return BuildUniformOwned(val0, 0);
+        }
+
+        var scratch = new TopDownScratch(initialNodes: 64, initialValues: 512);
+        try
+        {
+            var root = BuildSubtreeTopDown(
+                ref sampler, ref scratch, 0, 0, 0,
+                Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels));
+
+            if (root.Kind == SubtreeKind.Empty)
+                return BuildUniformOwned(default, levels);
+            if (root.Kind == SubtreeKind.Uniform)
+                return BuildUniformOwned(root.UniformValue, levels);
+
+            scratch.Nodes[0] = root.Node;
+            int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
+#if NET10_0_OR_GREATER
+            var encoded = GC.AllocateUninitializedArray<byte>(totalBytes);
+#else
+            var encoded = new byte[totalBytes];
+#endif
+            SerializeScratch(ref scratch, levels, valuesOffset, encoded);
+            return encoded;
+        }
+        finally
+        {
+            scratch.Dispose();
+        }
+    }
+
+    internal static bool TryBuildTopDown<TSampler>(
+        int levels,
+        ref TSampler sampler,
+        Span<byte> destination,
+        out int bytesWritten)
+        where TSampler : struct, ITree64Sampler<T>
+    {
+        VoxelType<T>.Validate();
+        Tree64Codec.ValidateLevels(levels);
+        bytesWritten = 0;
+
+        if (levels == 0)
+        {
+            Span<T> singleSlot = stackalloc T[64];
+            sampler.ClassifyNode(0, 0, 0, 0, 1UL, out _, out ulong leafMask0, singleSlot);
+            T val0 = (leafMask0 & 1UL) != 0 ? singleSlot[0] : default;
+            return TryBuildUniform(val0, 0, destination, out bytesWritten);
+        }
+
+        var scratch = new TopDownScratch(initialNodes: 64, initialValues: 512);
+        try
+        {
+            var root = BuildSubtreeTopDown(
+                ref sampler, ref scratch, 0, 0, 0,
+                Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels));
+
+            if (root.Kind == SubtreeKind.Empty)
+                return TryBuildUniform(default, levels, destination, out bytesWritten);
+            if (root.Kind == SubtreeKind.Uniform)
+                return TryBuildUniform(root.UniformValue, levels, destination, out bytesWritten);
+
+            scratch.Nodes[0] = root.Node;
+            int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
+            if (destination.Length < totalBytes)
+                return false;
+
+            SerializeScratch(ref scratch, levels, valuesOffset, destination.Slice(0, totalBytes));
+            bytesWritten = totalBytes;
+            return true;
+        }
+        finally
+        {
+            scratch.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ComputeTreeByteLength(int nodeCount, int valueCount, out int valuesOffset)
+    {
+        int rawNodeEnd = checked(Tree64Codec.HeaderSize + nodeCount * Tree64Node.ByteSize);
+        valuesOffset = Tree64Codec.AlignUp(rawNodeEnd, ValueAlignment);
+        return Tree64Codec.AlignUp(checked(valuesOffset + valueCount * ValueSize), 4);
+    }
+
+    private static void SerializeScratch(
+        ref TopDownScratch scratch,
+        int levels,
+        int valuesOffset,
+        Span<byte> encoded)
+    {
+        Tree64Codec.WriteHeader(
+            encoded, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
+            (uint)scratch.NodeCount, (uint)scratch.ValueCount, (uint)valuesOffset);
+
+        int rawNodeEnd = Tree64Codec.HeaderSize + scratch.NodeCount * Tree64Node.ByteSize;
+        if (valuesOffset > rawNodeEnd)
+            encoded.Slice(rawNodeEnd, valuesOffset - rawNodeEnd).Clear();
+
+        int rawValuesEnd = valuesOffset + scratch.ValueCount * ValueSize;
+        if (encoded.Length > rawValuesEnd)
+            encoded.Slice(rawValuesEnd, encoded.Length - rawValuesEnd).Clear();
+
+        if (BitConverter.IsLittleEndian)
+        {
+            MemoryMarshal.AsBytes(scratch.Nodes.AsSpan(0, scratch.NodeCount))
+                .CopyTo(encoded.Slice(Tree64Codec.HeaderSize, scratch.NodeCount * Tree64Node.ByteSize));
+            MemoryMarshal.AsBytes(scratch.Values.AsSpan(0, scratch.ValueCount))
+                .CopyTo(encoded.Slice(valuesOffset, scratch.ValueCount * ValueSize));
+        }
+        else
+        {
+            for (int i = 0; i < scratch.NodeCount; i++)
+                Tree64Codec.WriteNodeUnchecked(encoded, i, in scratch.Nodes[i]);
+            for (int i = 0; i < scratch.ValueCount; i++)
+                WriteValueUnchecked(encoded, valuesOffset, i, scratch.Values[i]);
+        }
+    }
+
+    private static SubtreeOutcome BuildSubtreeTopDown<TSampler>(
+        ref TSampler sampler,
+        ref TopDownScratch scratch,
+        int baseX,
+        int baseY,
+        int baseZ,
+        int childShift,
+        ulong activeMask)
+        where TSampler : struct, ITree64Sampler<T>
+    {
+        Span<T> slotValues = stackalloc T[64];
+        sampler.ClassifyNode(baseX, baseY, baseZ, childShift, activeMask, out ulong subMask, out ulong leafMask, slotValues);
+
+        subMask &= activeMask;
+        leafMask &= activeMask & ~subMask;
+        if (childShift == 0)
+            subMask = 0;
+
+        // Clear any leaf bit whose written value is actually zero / default(T).
+        ulong checkLeaves = leafMask;
+        while (checkLeaves != 0)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(checkLeaves);
+            if (IsZero(in slotValues[b]))
+                leafMask &= ~(1UL << b);
+            checkLeaves &= checkLeaves - 1UL;
+        }
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        int readyChildCount = 0;
+
+        if (subMask != 0)
+        {
+            ulong remainingSub = subMask;
+            int step = 1 << childShift;
+            while (remainingSub != 0)
+            {
+                int b = Tree64BitOps.TrailingZeroCount(remainingSub);
+                ulong bit = 1UL << b;
+                remainingSub &= remainingSub - 1UL;
+
+                int cx = baseX + ((b >> 4) & 3) * step;
+                int cy = baseY + ((b >> 2) & 3) * step;
+                int cz = baseZ + (b & 3) * step;
+
+                var subOutcome = BuildSubtreeTopDown(
+                    ref sampler, ref scratch, cx, cy, cz, childShift - 2, Tree64Codec.FullActiveMask);
+
+                switch (subOutcome.Kind)
+                {
+                    case SubtreeKind.Empty:
+                        subMask &= ~bit;
+                        break;
+                    case SubtreeKind.Uniform:
+                        subMask &= ~bit;
+                        leafMask |= bit;
+                        slotValues[b] = subOutcome.UniformValue;
+                        break;
+                    case SubtreeKind.Node:
+                        readyChildren[readyChildCount++] = subOutcome.Node;
+                        break;
+                }
+            }
+        }
+
+        // Automatic bottom-up collapse when all active children resolved to Empty or the identical Uniform value.
+        if (subMask == 0)
+        {
+            if (leafMask == 0)
+                return SubtreeOutcome.Empty;
+
+            if (leafMask == activeMask)
+            {
+                int firstBit = Tree64BitOps.TrailingZeroCount(leafMask);
+                T firstVal = slotValues[firstBit];
+                ulong rest = leafMask & (leafMask - 1UL);
+                bool allSame = true;
+                while (rest != 0)
+                {
+                    int b = Tree64BitOps.TrailingZeroCount(rest);
+                    if (!AreEqual(in slotValues[b], in firstVal))
+                    {
+                        allSame = false;
+                        break;
+                    }
+                    rest &= rest - 1UL;
+                }
+                if (allSame)
+                    return SubtreeOutcome.Uniform(firstVal);
+            }
+        }
+
+        uint firstChildIdx = readyChildCount > 0
+            ? scratch.AppendChildren(readyChildren.Slice(0, readyChildCount))
+            : 0u;
+
+        uint firstValueIdx = 0u;
+        if (leafMask != 0)
+        {
+            Span<T> packedLeaves = stackalloc T[64];
+            int packedCount = 0;
+            ulong rem = leafMask;
+            while (rem != 0)
+            {
+                int b = Tree64BitOps.TrailingZeroCount(rem);
+                packedLeaves[packedCount++] = slotValues[b];
+                rem &= rem - 1UL;
+            }
+            firstValueIdx = scratch.AppendValues(packedLeaves.Slice(0, packedCount));
+        }
+
+        return SubtreeOutcome.FromNode(new Tree64Node(subMask, leafMask, firstChildIdx, firstValueIdx));
+    }
+
+    private readonly unsafe struct DenseSampler : ITree64Sampler<T>
+    {
+        private readonly T* _source;
+        private readonly int _side;
+        private readonly int _levels;
+        private readonly DenseVoxelLayout _layout;
+        private readonly int _minLeafShift;
+
+        public DenseSampler(T* source, int levels, DenseVoxelLayout layout, int minLeafShift)
+        {
+            _source = source;
+            _levels = levels;
+            _side = 1 << levels;
+            _layout = layout;
+            _minLeafShift = minLeafShift;
+        }
+
+        public void ClassifyNode(
+            int parentX,
+            int parentY,
+            int parentZ,
+            int childShift,
+            ulong activeSlotsMask,
+            out ulong subdivideMask,
+            out ulong leafMask,
+            Span<T> slotValues)
+        {
+            subdivideMask = 0;
+            leafMask = 0;
+
+            if (childShift == 0 || childShift <= _minLeafShift)
+            {
+                int step = 1 << childShift;
+                ulong rem = activeSlotsMask;
+                while (rem != 0)
+                {
+                    int b = Tree64BitOps.TrailingZeroCount(rem);
+                    int x = parentX + ((b >> 4) & 3) * step;
+                    int y = parentY + ((b >> 2) & 3) * step;
+                    int z = parentZ + (b & 3) * step;
+                    int idx = DenseVoxel.Index(x, y, z, _side, _layout);
+                    T val = _source[idx];
+                    if (!IsZero(in val))
+                    {
+                        leafMask |= 1UL << b;
+                        slotValues[b] = val;
+                    }
+                    rem &= rem - 1UL;
+                }
+                return;
+            }
+
+            subdivideMask = activeSlotsMask;
+        }
+    }
+
+    internal static unsafe byte[] BuildFromDenseOwned(
+        ReadOnlySpan<T> source,
+        int levels,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0)
+    {
+        VoxelType<T>.Validate();
+        if ((uint)levels > Octree.MaxLevels)
+            throw new ArgumentOutOfRangeException(nameof(levels), "Dense builds require levels in 0..9.");
+        DenseVoxel.Validate(layout);
+        if (minLeafLevel < 0 || minLeafLevel > levels)
+            throw new ArgumentOutOfRangeException(nameof(minLeafLevel));
+
+        int expectedCount = 1 << (levels * 3);
+        if (source.Length != expectedCount)
+            throw new ArgumentException($"Expected {expectedCount} values for levels={levels}.", nameof(source));
+
+        fixed (T* ptr = source)
+        {
+            var sampler = new DenseSampler(ptr, levels, layout, minLeafLevel);
+            return BuildTopDownOwned(levels, ref sampler);
+        }
+    }
+
+    internal static void CopyTo(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        Span<T> destination,
+        DenseVoxelLayout layout)
+    {
+        if ((uint)levels > Octree.MaxLevels)
+            throw new NotSupportedException("Dense expansion requires levels <= 9.");
+        DenseVoxel.Validate(layout);
+        int count = 1 << (levels * 3);
+        if (destination.Length < count)
+            throw new ArgumentException("Destination span is too short.", nameof(destination));
+
+        var dst = destination.Slice(0, count);
+        if (kind == Tree64StorageKind.Empty)
+        {
+            dst.Clear();
+            return;
+        }
+        if (kind == Tree64StorageKind.Uniform)
+        {
+            dst.Fill(ReadValueUnchecked(data, valuesOffset, 0));
+            return;
+        }
+        if (kind == Tree64StorageKind.Dense)
+        {
+            int side = 1 << levels;
+            for (int x = 0; x < side; x++)
+                for (int y = 0; y < side; y++)
+                    for (int z = 0; z < side; z++)
+                        dst[DenseVoxel.Index(x, y, z, side, layout)] =
+                            ReadValueUnchecked(data, valuesOffset, (uint)((x * side + y) * side + z));
+            return;
+        }
+
+        dst.Clear();
+        int sideLen = 1 << levels;
+        ExpandNodeToDense(data, 0, 0, 0, 0, Tree64Codec.RootShift(levels),
+            Tree64Codec.RootActiveMask(levels), valuesOffset, sideLen, layout, dst);
+    }
+
+    private static void ExpandNodeToDense(
+        ReadOnlySpan<byte> data,
+        uint nodeIndex,
+        int baseX,
+        int baseY,
+        int baseZ,
+        int shift,
+        ulong activeMask,
+        uint valuesOffset,
+        int side,
+        DenseVoxelLayout layout,
+        Span<T> destination)
+    {
+        Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
+        int step = 1 << shift;
+
+        ulong leaves = node.LeafMask & activeMask;
+        uint valCursor = node.FirstValueIndex;
+        while (leaves != 0)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(leaves);
+            T val = ReadValueUnchecked(data, valuesOffset, valCursor++);
+            int sx = baseX + ((b >> 4) & 3) * step;
+            int sy = baseY + ((b >> 2) & 3) * step;
+            int sz = baseZ + (b & 3) * step;
+            FillSubCube(destination, side, layout, sx, sy, sz, step, val);
+            leaves &= leaves - 1UL;
+        }
+
+        ulong children = node.ChildMask & activeMask;
+        uint childCursor = node.FirstChildIndex;
+        while (children != 0)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(children);
+            int sx = baseX + ((b >> 4) & 3) * step;
+            int sy = baseY + ((b >> 2) & 3) * step;
+            int sz = baseZ + (b & 3) * step;
+            ExpandNodeToDense(data, childCursor++, sx, sy, sz, shift - 2,
+                Tree64Codec.FullActiveMask, valuesOffset, side, layout, destination);
+            children &= children - 1UL;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillSubCube(
+        Span<T> destination,
+        int side,
+        DenseVoxelLayout layout,
+        int sx,
+        int sy,
+        int sz,
+        int step,
+        T val)
+    {
+        if (step == 1)
+        {
+            destination[DenseVoxel.Index(sx, sy, sz, side, layout)] = val;
+            return;
+        }
+        for (int x = sx; x < sx + step; x++)
+            for (int y = sy; y < sy + step; y++)
+                for (int z = sz; z < sz + step; z++)
+                    destination[DenseVoxel.Index(x, y, z, side, layout)] = val;
+    }
+
+    /// <summary>
+    /// Exact hierarchical 64-tree DDA ray traversal matching GPU shader semantics.
+    /// Skips empty <c>(1 &lt;&lt; shift)^3</c> blocks in O(1) and hits both fine <c>1^3</c> voxels and coarse LOD leaves.
+    /// </summary>
+    internal static bool Raycast(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        Vector3 origin,
+        Vector3 direction,
+        float maxDistance,
+        out Tree64RayHit<T> hit)
+    {
+        hit = default;
+        if (maxDistance <= 0f || !(direction.LengthSquared() > 0f))
+            return false;
+
+        int side = 1 << levels;
+        float sideF = side;
+
+        if (!IntersectAabb(origin, direction, sideF, out float tEnter, out float tExit,
+                out sbyte entryNx, out sbyte entryNy, out sbyte entryNz))
+            return false;
+
+        tExit = Math.Min(tExit, maxDistance);
+        float t = Math.Max(tEnter, 0f);
+        if (tExit <= t)
+            return false;
+
+        if (kind == Tree64StorageKind.Empty)
+            return false;
+
+        sbyte nx = tEnter >= 0f ? entryNx : (sbyte)0;
+        sbyte ny = tEnter >= 0f ? entryNy : (sbyte)0;
+        sbyte nz = tEnter >= 0f ? entryNz : (sbyte)0;
+
+        float invX = Math.Abs(direction.X) >= 1e-20f ? 1f / direction.X : 0f;
+        float invY = Math.Abs(direction.Y) >= 1e-20f ? 1f / direction.Y : 0f;
+        float invZ = Math.Abs(direction.Z) >= 1e-20f ? 1f / direction.Z : 0f;
+        bool moveX = Math.Abs(direction.X) >= 1e-20f;
+        bool moveY = Math.Abs(direction.Y) >= 1e-20f;
+        bool moveZ = Math.Abs(direction.Z) >= 1e-20f;
+
+        int cx = moveX ? ReconcileOwnedCell(0, side, origin.X, direction.X, invX, t) : EntryCoord(origin.X, 0f, side);
+        int cy = moveY ? ReconcileOwnedCell(0, side, origin.Y, direction.Y, invY, t) : EntryCoord(origin.Y, 0f, side);
+        int cz = moveZ ? ReconcileOwnedCell(0, side, origin.Z, direction.Z, invZ, t) : EntryCoord(origin.Z, 0f, side);
+
+        if (kind == Tree64StorageKind.Uniform)
+        {
+            T uVal = ReadValueUnchecked(data, valuesOffset, 0);
+            if (IsZero(in uVal))
+                return false;
+            hit = new Tree64RayHit<T>(t, 0, 0, 0, levels, nx, ny, nz, uVal, 1);
+            return true;
+        }
+
+        if (kind == Tree64StorageKind.Dense)
+        {
+            int steps = 0;
+            int maxSteps = 3 * side + 4;
+            while (steps < maxSteps && t < tExit && (uint)(cx | cy | cz) < (uint)side)
+            {
+                steps++;
+                T val = ReadValueUnchecked(data, valuesOffset, (uint)((cx * side + cy) * side + cz));
+                if (!IsZero(in val))
+                {
+                    hit = new Tree64RayHit<T>(t, cx, cy, cz, 0, nx, ny, nz, val, steps);
+                    return true;
+                }
+                if (!AdvanceBlock(origin, direction, invX, invY, invZ, moveX, moveY, moveZ,
+                        1, tExit, ref cx, ref cy, ref cz, ref t, out nx, out ny, out nz))
+                    return false;
+            }
+            return false;
+        }
+
+        // Hierarchical 64-tree traversal with a register-sized 6-level stack (MaxLevels=10 -> at most 5 levels).
+        Span<uint> stackNodes = stackalloc uint[6];
+        Span<int> stackShifts = stackalloc int[6];
+        Span<int> stackBoxX = stackalloc int[6];
+        Span<int> stackBoxY = stackalloc int[6];
+        Span<int> stackBoxZ = stackalloc int[6];
+
+        int rootShift = Tree64Codec.RootShift(levels);
+        uint curNodeIdx = 0;
+        int curShift = rootShift;
+        int curBoxX = 0, curBoxY = 0, curBoxZ = 0;
+        int depth = 0;
+        int stepCount = 0;
+        int stepBudget = 3 * side + 8;
+
+        while (stepCount < stepBudget && t < tExit && (uint)(cx | cy | cz) < (uint)side)
+        {
+            // Pop stack while (cx, cy, cz) has exited the current node's (4 << curShift)^3 box.
+            while (depth > 0)
+            {
+                int domainMask = ~((4 << curShift) - 1);
+                if (((cx ^ curBoxX) & domainMask) == 0 &&
+                    ((cy ^ curBoxY) & domainMask) == 0 &&
+                    ((cz ^ curBoxZ) & domainMask) == 0)
+                    break;
+
+                depth--;
+                curNodeIdx = stackNodes[depth];
+                curShift = stackShifts[depth];
+                curBoxX = stackBoxX[depth];
+                curBoxY = stackBoxY[depth];
+                curBoxZ = stackBoxZ[depth];
+            }
+
+            // Descend until we hit an empty block or a uniform leaf block.
+            while (true)
+            {
+                Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, curNodeIdx);
+                int b = (((cx >> curShift) & 3) << 4) | (((cy >> curShift) & 3) << 2) | ((cz >> curShift) & 3);
+                ulong bit = 1UL << b;
+
+                if ((node.ChildMask & bit) != 0)
+                {
+                    stackNodes[depth] = curNodeIdx;
+                    stackShifts[depth] = curShift;
+                    stackBoxX[depth] = curBoxX;
+                    stackBoxY[depth] = curBoxY;
+                    stackBoxZ[depth] = curBoxZ;
+                    depth++;
+
+                    int childMaskAlign = ~((1 << curShift) - 1);
+                    curBoxX = cx & childMaskAlign;
+                    curBoxY = cy & childMaskAlign;
+                    curBoxZ = cz & childMaskAlign;
+                    curNodeIdx = node.FirstChildIndex + (uint)Tree64BitOps.PopCountPrefix(node.ChildMask, b);
+                    curShift -= 2;
+                    continue;
+                }
+
+                stepCount++;
+                int blockSize = 1 << curShift;
+                int alignMask = ~(blockSize - 1);
+                int bx = cx & alignMask;
+                int by = cy & alignMask;
+                int bz = cz & alignMask;
+
+                if ((node.LeafMask & bit) != 0)
+                {
+                    uint valIdx = node.FirstValueIndex + (uint)Tree64BitOps.PopCountPrefix(node.LeafMask, b);
+                    T hitVal = ReadValueUnchecked(data, valuesOffset, valIdx);
+                    hit = new Tree64RayHit<T>(t, bx, by, bz, curShift, nx, ny, nz, hitVal, stepCount);
+                    return true;
+                }
+
+                // Empty sub-cube of side (1 << curShift): skip across the entire block in one DDA step!
+                if (!AdvanceBlock(origin, direction, invX, invY, invZ, moveX, moveY, moveZ,
+                        blockSize, tExit, ref cx, ref cy, ref cz, ref t, out nx, out ny, out nz))
+                    return false;
+
+                break;
+            }
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AdvanceBlock(
+        Vector3 origin,
+        Vector3 direction,
+        float invX,
+        float invY,
+        float invZ,
+        bool moveX,
+        bool moveY,
+        bool moveZ,
+        int blockSize,
+        float tExit,
+        ref int cx,
+        ref int cy,
+        ref int cz,
+        ref float t,
+        out sbyte nx,
+        out sbyte ny,
+        out sbyte nz)
+    {
+        int alignMask = ~(blockSize - 1);
+        int bx = cx & alignMask;
+        int by = cy & alignMask;
+        int bz = cz & alignMask;
+
+        float tx = moveX ? ((direction.X > 0f ? bx + blockSize : bx) - origin.X) * invX : float.PositiveInfinity;
+        float ty = moveY ? ((direction.Y > 0f ? by + blockSize : by) - origin.Y) * invY : float.PositiveInfinity;
+        float tz = moveZ ? ((direction.Z > 0f ? bz + blockSize : bz) - origin.Z) * invZ : float.PositiveInfinity;
+
+        float tNext = Math.Min(tx, Math.Min(ty, tz));
+        nx = 0; ny = 0; nz = 0;
+        if (tNext >= tExit)
+            return false;
+
+        t = Math.Max(t, tNext);
+
+        bool stepX = moveX && tx <= tNext;
+        bool stepY = moveY && ty <= tNext;
+        bool stepZ = moveZ && tz <= tNext;
+
+        if (stepX)
+        {
+            cx = direction.X > 0f ? bx + blockSize : bx - 1;
+            nx = direction.X > 0f ? (sbyte)-1 : (sbyte)1;
+        }
+        else if (blockSize > 1 && moveX)
+        {
+            cx = ReconcileOwnedCell(bx, blockSize, origin.X, direction.X, invX, t);
+        }
+
+        if (stepY)
+        {
+            cy = direction.Y > 0f ? by + blockSize : by - 1;
+            if (nx == 0) ny = direction.Y > 0f ? (sbyte)-1 : (sbyte)1;
+        }
+        else if (blockSize > 1 && moveY)
+        {
+            cy = ReconcileOwnedCell(by, blockSize, origin.Y, direction.Y, invY, t);
+        }
+
+        if (stepZ)
+        {
+            cz = direction.Z > 0f ? bz + blockSize : bz - 1;
+            if (nx == 0 && ny == 0) nz = direction.Z > 0f ? (sbyte)-1 : (sbyte)1;
+        }
+        else if (blockSize > 1 && moveZ)
+        {
+            cz = ReconcileOwnedCell(bz, blockSize, origin.Z, direction.Z, invZ, t);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the cell in <c>[lower, lower + size - 1]</c> whose monotone slab <c>[enter, leave)</c>
+    /// under <c>(plane - origin) * invDir</c> contains <paramref name="t"/>, avoiding 1-ULP <c>origin + dir * t</c> floor drift.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReconcileOwnedCell(int lower, int size, float origin, float dir, float invDir, float t)
+    {
+        int hi = lower + size - 1;
+        int c = ClampInt((int)MathF.Floor(origin + dir * t), lower, hi);
+        if (dir > 0f)
+        {
+            while (c < hi && ((c + 1) - origin) * invDir <= t) c++;
+            while (c > lower && (c - origin) * invDir > t) c--;
+        }
+        else
+        {
+            while (c > lower && (c - origin) * invDir <= t) c--;
+            while (c < hi && ((c + 1) - origin) * invDir > t) c++;
+        }
+        return c;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EntryCoord(float pos, float dir, int side)
+    {
+        float fl = MathF.Floor(pos);
+        int c = (int)fl;
+        if (dir < 0f && pos == fl)
+            c--;
+        return ClampInt(c, 0, side - 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampInt(int val, int min, int max) =>
+        val < min ? min : (val > max ? max : val);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IntersectAabb(
+        Vector3 o,
+        Vector3 d,
+        float side,
+        out float enter,
+        out float leave,
+        out sbyte nx,
+        out sbyte ny,
+        out sbyte nz)
+    {
+        enter = -1e30f;
+        leave = 1e30f;
+        nx = 0; ny = 0; nz = 0;
+
+        if (!SlabAxis(o.X, d.X, side, 0, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
+        if (!SlabAxis(o.Y, d.Y, side, 1, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
+        if (!SlabAxis(o.Z, d.Z, side, 2, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
+
+        return leave > Math.Max(enter, 0f);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SlabAxis(
+        float o,
+        float d,
+        float hi,
+        int axis,
+        ref float enter,
+        ref float leave,
+        ref sbyte nx,
+        ref sbyte ny,
+        ref sbyte nz)
+    {
+        if (Math.Abs(d) < 1e-20f)
+            return o >= 0f && o < hi;
+
+        float inv = 1f / d;
+        float a = (0f - o) * inv;
+        float b = (hi - o) * inv;
+        float nearT = Math.Min(a, b);
+        float farT = Math.Max(a, b);
+        if (nearT > enter)
+        {
+            enter = nearT;
+            nx = 0; ny = 0; nz = 0;
+            sbyte s = d > 0f ? (sbyte)-1 : (sbyte)1;
+            if (axis == 0) nx = s;
+            else if (axis == 1) ny = s;
+            else nz = s;
+        }
+        if (farT < leave)
+            leave = farT;
+        return true;
+    }
+
+    private readonly struct OctreeBridgeSampler : ITree64Sampler<T>
+    {
+        private readonly byte[] _octreeBytes;
+        private readonly int _levels;
+        private readonly StorageKind _kind;
+
+        public OctreeBridgeSampler(byte[] octreeBytes, int levels, StorageKind kind)
+        {
+            _octreeBytes = octreeBytes;
+            _levels = levels;
+            _kind = kind;
+        }
+
+        public void ClassifyNode(
+            int parentX,
+            int parentY,
+            int parentZ,
+            int childShift,
+            ulong activeSlotsMask,
+            out ulong subdivideMask,
+            out ulong leafMask,
+            Span<T> slotValues)
+        {
+            subdivideMask = 0;
+            leafMask = 0;
+            var view = OctreeSpan<T>.CreateTrusted(_octreeBytes, _levels, _kind);
+            int step = 1 << childShift;
+            ulong rem = activeSlotsMask;
+            while (rem != 0)
+            {
+                int b = Tree64BitOps.TrailingZeroCount(rem);
+                int sx = parentX + ((b >> 4) & 3) * step;
+                int sy = parentY + ((b >> 2) & 3) * step;
+                int sz = parentZ + (b & 3) * step;
+
+                T val = view.Get(sx, sy, sz, out int octLod);
+                // If the 8-way octree leaf at (sx, sy, sz) already covers at least (1 << childShift)^3,
+                // we never need to subdivide further!
+                if (octLod >= childShift || childShift == 0)
+                {
+                    if (!IsZero(in val))
+                    {
+                        leafMask |= 1UL << b;
+                        slotValues[b] = val;
+                    }
+                }
+                else
+                {
+                    subdivideMask |= 1UL << b;
+                }
+                rem &= rem - 1UL;
+            }
+        }
+    }
+
+    internal static byte[] FromOctreeOwned(Octree<T> source)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        if (!source.IsBuilt) throw new InvalidOperationException("The source octree has not been built.");
+        byte[] bytes = MemoryMarshal.TryGetArray(source.Data, out var seg) && seg.Offset == 0 && seg.Count == seg.Array!.Length
+            ? seg.Array
+            : source.Data.ToArray();
+        var kind = VoxelCodec<T>.GetStorageKindUnchecked(bytes);
+        var sampler = new OctreeBridgeSampler(bytes, source.Levels, kind);
+        return BuildTopDownOwned(source.Levels, ref sampler);
+    }
+}
