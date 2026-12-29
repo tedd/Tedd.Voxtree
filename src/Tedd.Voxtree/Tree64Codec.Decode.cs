@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if NET10_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 
 namespace Tedd.Voxtree;
@@ -865,6 +866,80 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+    private static void ExpandLeaf4StridedUnitXUInt32(
+        ulong leafMask,
+        ref uint valBase,
+        nuint vc,
+        ref uint dstRef,
+        nuint baseOff,
+        nuint uy,
+        nuint uz)
+    {
+        Span<uint> buf = stackalloc uint[64];
+        ref uint bufRef = ref MemoryMarshal.GetReference(buf);
+        if (leafMask == ulong.MaxValue)
+        {
+            if (Vector256.IsHardwareAccelerated)
+            {
+                for (nuint k = 0; k < 64; k += 8)
+                    Vector256.LoadUnsafe(ref valBase, vc + k).StoreUnsafe(ref bufRef, k);
+            }
+            else
+            {
+                MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref valBase, vc), 64).CopyTo(buf);
+            }
+        }
+        else
+        {
+            if (Vector256.IsHardwareAccelerated)
+            {
+                Vector256<uint> z = Vector256<uint>.Zero;
+                z.StoreUnsafe(ref bufRef, 0); z.StoreUnsafe(ref bufRef, 8);
+                z.StoreUnsafe(ref bufRef, 16); z.StoreUnsafe(ref bufRef, 24);
+                z.StoreUnsafe(ref bufRef, 32); z.StoreUnsafe(ref bufRef, 40);
+                z.StoreUnsafe(ref bufRef, 48); z.StoreUnsafe(ref bufRef, 56);
+            }
+            else
+            {
+                buf.Clear();
+            }
+
+            ulong rem = leafMask;
+            while (rem != 0UL)
+            {
+                int b = System.Numerics.BitOperations.TrailingZeroCount(rem);
+                Unsafe.Add(ref bufRef, (nuint)(uint)b) = Unsafe.Add(ref valBase, vc++);
+                rem &= rem - 1UL;
+            }
+        }
+
+        // 4x4 SSE2 transpose of (x=0..3, z=0..3) -> (z=0..3, x=0..3) per y in 0..3 -> 16 contiguous Vector128 stores along x!
+        nuint uz2 = uz + uz;
+        nuint uz3 = uz2 + uz;
+        nuint dyOff = baseOff;
+        for (nuint y = 0; y < 4; y++, dyOff += uy)
+        {
+            nuint yOff = y << 2;
+            Vector128<uint> x0 = Vector128.LoadUnsafe(ref bufRef, yOff);
+            Vector128<uint> x1 = Vector128.LoadUnsafe(ref bufRef, 16 + yOff);
+            Vector128<uint> x2 = Vector128.LoadUnsafe(ref bufRef, 32 + yOff);
+            Vector128<uint> x3 = Vector128.LoadUnsafe(ref bufRef, 48 + yOff);
+
+            Vector128<uint> t0 = Sse2.UnpackLow(x0, x1);
+            Vector128<uint> t1 = Sse2.UnpackHigh(x0, x1);
+            Vector128<uint> t2 = Sse2.UnpackLow(x2, x3);
+            Vector128<uint> t3 = Sse2.UnpackHigh(x2, x3);
+
+            Sse2.UnpackLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32().StoreUnsafe(ref dstRef, dyOff);
+            Sse2.UnpackHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32().StoreUnsafe(ref dstRef, dyOff + uz);
+            Sse2.UnpackLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32().StoreUnsafe(ref dstRef, dyOff + uz2);
+            Sse2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32().StoreUnsafe(ref dstRef, dyOff + uz3);
+        }
+    }
+#endif
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ExpandLeaf4Strided(
         ref byte dataRef,
@@ -878,11 +953,23 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
         nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
 
+        if (leafMask == 0UL)
+        {
+            FillCubeStridedZero(ref dstRef, baseOff, sx, sy, sz, 4);
+            return;
+        }
+
+#if NET10_0_OR_GREATER
+        if (sx == 1 && Unsafe.SizeOf<T>() == 4 && Sse2.IsSupported)
+        {
+            ExpandLeaf4StridedUnitXUInt32(leafMask, ref Unsafe.As<T, uint>(ref valBase), vc,
+                ref Unsafe.As<T, uint>(ref dstRef), baseOff, (nuint)(uint)sy, (nuint)(uint)sz);
+            return;
+        }
+#endif
+
         if (leafMask != ulong.MaxValue)
             FillCubeStridedZero(ref dstRef, baseOff, sx, sy, sz, 4);
-
-        if (leafMask == 0UL)
-            return;
 
         nuint ux = (nuint)(uint)sx;
         nuint uy = (nuint)(uint)sy;
