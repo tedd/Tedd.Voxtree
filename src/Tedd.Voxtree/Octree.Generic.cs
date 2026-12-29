@@ -266,6 +266,8 @@ public readonly ref partial struct OctreeSpan<T> where T : unmanaged
 
     /// <summary>Gets whether this is a non-default view with a supported header.</summary>
     public bool IsValid => !_data.IsEmpty;
+    internal StorageKind StorageKind => _storageKind;
+    internal bool IsTrusted => _trusted;
     /// <summary>Gets the encoded depth.</summary>
     public int Levels => _levels;
     /// <summary>Gets the number of cells along one axis.</summary>

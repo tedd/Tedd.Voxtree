@@ -33,10 +33,10 @@ performance must be measured on the deployment hardware.
 dotnet add package Tedd.Voxtree
 ```
 
-To reference version 3.2.0, add this entry to your project.
+To reference version 3.3.0, add this entry to your project.
 
 ```xml
-<PackageReference Include="Tedd.Voxtree" Version="3.2.0" />
+<PackageReference Include="Tedd.Voxtree" Version="3.3.0" />
 ```
 
 ## Supported capabilities
@@ -45,6 +45,7 @@ To reference version 3.2.0, add this entry to your project.
 | --- | --- |
 | Dense buffers | Six linear axis orders and Morton order, checked and typed indexing, conversion, channel-major views, and aligned or rectangular extraction |
 | Single channel | Owned `Octree`/`Octree<T>` and zero-copy `OctreeSpan`/`OctreeSpan<T>`; owned, caller-buffer, and dense builds; validation and versioned serialization |
+| GPU ray-tracing (`Tree64`) | Word-aligned 64-tree (`4×4×4` branching) `Tree64`/`Tree64<T>` and `Tree64Span`/`Tree64Span<T>`, hierarchical DDA `Raycast`, and SIMD/L3-parallel `Tree64FullConverter` / `Tree64ShellConverter` (6- or 26-connected shell culling) streaming directly from `Octree` or dense arrays into `Span<uint>`/`Span<byte>` buffers |
 | Spatial queries | Point lookup, filters, `Any`, match counts, bounded hit enumeration, rectangular decode, aligned block decode, and nearest-match search |
 | Multi-channel chunks | Immutable `OctreeChunk`/`OctreeChunk<T>` snapshots, selective channel rebuilds, full chunk packets, and borrowed channel encodings |
 | Intensive editing | `HotOctreeChunk`/`HotOctreeChunk<T>` retain channel-major dense Morton data and re-encode once on commit |

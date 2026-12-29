@@ -2,6 +2,47 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.3.0
+
+### Added
+
+- **Word-aligned `Tree64` / `Tree64<T>` / `Tree64Span` / `Tree64Span<T>` 64-tree format & hierarchical DDA raycast:**
+  Added a 32-bit word-aligned 64-tree (`4×4×4` branching factor per level with
+  64-bit `ulong` child occupancy masks and packed leaf words) tailored for
+  real-time CPU and GPU (Vulkan SSBO) voxel ray-tracing, complete with owned and
+  zero-copy span views, validation, point lookups, and hierarchical 3D DDA
+  raycasting (`Raycast`, `Tree64Hit`).
+- **Full-density & shell-only direct-buffer converters (`Tree64FullConverter`, `Tree64ShellConverter`):**
+  Added dedicated converters (and convenience methods `FromOctree`,
+  `TryFromOctree`, `FromOctreeShell`, `TryFromOctreeShell`, `TryBuild`,
+  `FromDenseShell`, `BuildShell`, `TryBuildShell`, `GetMaximumWordCount` on
+  `Tree64` / `Tree64<T>`) supporting both `Octree` / `Octree<T>` / `OctreeSpan` /
+  `OctreeSpan<T>` (v1 & v2) and dense inputs across all 7 `DenseVoxelLayout`
+  axis orders and all 5 value widths (`1`, `2`, `4`, `8`, `16` bytes), with
+  configurable `Tree64ShellConnectivity` (`SixConnected`, `TwentySixConnected`).
+  All converters write directly into caller-owned `Span<uint>` or `Span<byte>`
+  targets (such as mapped Vulkan buffers) with zero intermediate copies and
+  atomic undersized-buffer rejection.
+
+### Performance
+
+- **DotNetLab-optimized SIMD, SWAR, bitwise shell erosion, and L3-parallel `Tree64` conversion:**
+  Implemented direct SIMD `4×4×4` brick construction (`Vector128`/`Vector256`,
+  `[SkipLocalsInit]`, contiguous Morton skip), flat 32 KiB L1D occupancy bitmaps
+  with `Vector256<ulong>` 6- and 26-connected bitwise erosion (`Avx2.AndNot`)
+  and empty-brick skipping, direct 2-level `Octree(v1/v2) → Tree64` fusion with
+  register-only SWAR single-byte decoding and `Vector128` (`VPCMPEQB`+`VPMOVMSKB`)
+  masks, and L3-aware `VoxelWorkScheduler` 16-column (4-column odd-depth)
+  parallel conversion for `levels >= 6` with single-pass sequential write-only
+  streaming into target buffers (**6.6×–151.0×** faster across 18/18 confirmatory
+  scenarios, **50.2–98.5 µs** per `64³` chunk, **0 B/op** on direct-buffer calls).
+
+### Compatibility
+
+- All existing public APIs and serialized octree/chunk/disk formats remain 100%
+  compatible. Verified with 485 (`net11.0`), 484 (`net10.0`), and 483 (`net8.0`)
+  passing tests.
+
 ## 3.2.0
 
 ### Performance

@@ -4,6 +4,10 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace Tedd.Voxtree;
 
@@ -174,7 +178,7 @@ internal static class Tree64Codec
     }
 }
 
-internal static class Tree64Codec<T> where T : unmanaged
+internal static partial class Tree64Codec<T> where T : unmanaged
 {
     private static readonly int ValueSize = Unsafe.SizeOf<T>();
     private static readonly int ValueAlignment = Math.Max(4, ValueSize);
@@ -550,27 +554,57 @@ internal static class Tree64Codec<T> where T : unmanaged
     private struct TopDownScratch
     {
         public Tree64Node[] Nodes;
+        public int NodeStart;
         public int NodeCount;
+        public int NodeCapacity;
+        public bool OwnsNodes;
+
         public T[] Values;
+        public int ValueStart;
         public int ValueCount;
+        public int ValueCapacity;
+        public bool OwnsValues;
 
         public TopDownScratch(int initialNodes, int initialValues)
         {
             Nodes = ArrayPool<Tree64Node>.Shared.Rent(Math.Max(16, initialNodes));
+            NodeStart = 0;
             NodeCount = 1; // Slot 0 is reserved for the root node!
+            NodeCapacity = Nodes.Length;
+            OwnsNodes = true;
+
             Values = ArrayPool<T>.Shared.Rent(Math.Max(64, initialValues));
+            ValueStart = 0;
             ValueCount = 0;
+            ValueCapacity = Values.Length;
+            OwnsValues = true;
+        }
+
+        public TopDownScratch(Tree64Node[] nodeSlab, int nodeStart, int nodeCap, T[] valueSlab, int valueStart, int valueCap)
+        {
+            Nodes = nodeSlab;
+            NodeStart = nodeStart;
+            NodeCount = 0; // Parallel subtrees emit relative offsets starting at 0.
+            NodeCapacity = nodeCap;
+            OwnsNodes = false;
+
+            Values = valueSlab;
+            ValueStart = valueStart;
+            ValueCount = 0;
+            ValueCapacity = valueCap;
+            OwnsValues = false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public uint AppendChildren(ReadOnlySpan<Tree64Node> children)
         {
             int count = children.Length;
-            if (NodeCount + count > Nodes.Length)
-                GrowNodes(NodeCount + count);
+            int next = NodeCount + count;
+            if (next > NodeCapacity)
+                GrowNodes(next);
             uint start = (uint)NodeCount;
-            children.CopyTo(Nodes.AsSpan(NodeCount, count));
-            NodeCount += count;
+            children.CopyTo(Nodes.AsSpan(NodeStart + NodeCount, count));
+            NodeCount = next;
             return start;
         }
 
@@ -578,45 +612,74 @@ internal static class Tree64Codec<T> where T : unmanaged
         public uint AppendValues(ReadOnlySpan<T> values)
         {
             int count = values.Length;
-            if (ValueCount + count > Values.Length)
-                GrowValues(ValueCount + count);
+            int next = ValueCount + count;
+            if (next > ValueCapacity)
+                GrowValues(next);
             uint start = (uint)ValueCount;
-            values.CopyTo(Values.AsSpan(ValueCount, count));
-            ValueCount += count;
+            values.CopyTo(Values.AsSpan(ValueStart + ValueCount, count));
+            ValueCount = next;
             return start;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ref T ReserveValues(int count, out uint start)
+        {
+            int next = ValueCount + count;
+            if (next > ValueCapacity)
+                GrowValues(next);
+            start = (uint)ValueCount;
+            int absStart = ValueStart + ValueCount;
+            ValueCount = next;
+#if NET10_0_OR_GREATER
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Values), (nuint)(uint)absStart);
+#else
+            return ref Values[absStart];
+#endif
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void GrowNodes(int needed)
         {
-            int nextCap = Math.Max(needed, Nodes.Length * 2);
+            int nextCap = Math.Max(needed, Math.Max(16, NodeCapacity * 2));
             var next = ArrayPool<Tree64Node>.Shared.Rent(nextCap);
-            Nodes.AsSpan(0, NodeCount).CopyTo(next);
-            ArrayPool<Tree64Node>.Shared.Return(Nodes);
+            if (NodeCount > 0)
+                Nodes.AsSpan(NodeStart, NodeCount).CopyTo(next);
+            if (OwnsNodes)
+                ArrayPool<Tree64Node>.Shared.Return(Nodes);
             Nodes = next;
+            NodeStart = 0;
+            NodeCapacity = next.Length;
+            OwnsNodes = true;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void GrowValues(int needed)
         {
-            int nextCap = Math.Max(needed, Values.Length * 2);
+            int nextCap = Math.Max(needed, Math.Max(64, ValueCapacity * 2));
             var next = ArrayPool<T>.Shared.Rent(nextCap);
-            Values.AsSpan(0, ValueCount).CopyTo(next);
-            ArrayPool<T>.Shared.Return(Values);
+            if (ValueCount > 0)
+                Values.AsSpan(ValueStart, ValueCount).CopyTo(next);
+            if (OwnsValues)
+                ArrayPool<T>.Shared.Return(Values);
             Values = next;
+            ValueStart = 0;
+            ValueCapacity = next.Length;
+            OwnsValues = true;
         }
 
         public void Dispose()
         {
-            if (Nodes is not null)
+            if (OwnsNodes && Nodes is not null)
             {
                 ArrayPool<Tree64Node>.Shared.Return(Nodes);
                 Nodes = null!;
+                OwnsNodes = false;
             }
-            if (Values is not null)
+            if (OwnsValues && Values is not null)
             {
                 ArrayPool<T>.Shared.Return(Values);
                 Values = null!;
+                OwnsValues = false;
             }
         }
     }
@@ -634,6 +697,7 @@ internal static class Tree64Codec<T> where T : unmanaged
         public readonly T UniformValue;
         public readonly Tree64Node Node;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private SubtreeOutcome(SubtreeKind kind, T uniformValue, in Tree64Node node)
         {
             Kind = kind;
@@ -641,8 +705,16 @@ internal static class Tree64Codec<T> where T : unmanaged
             Node = node;
         }
 
-        public static SubtreeOutcome Empty => new(SubtreeKind.Empty, default, default);
+        public static SubtreeOutcome Empty
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => new(SubtreeKind.Empty, default, default);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static SubtreeOutcome Uniform(T value) => new(SubtreeKind.Uniform, value, default);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static SubtreeOutcome FromNode(in Tree64Node node) => new(SubtreeKind.Node, default, in node);
     }
 
@@ -946,29 +1018,12 @@ internal static class Tree64Codec<T> where T : unmanaged
         }
     }
 
-    internal static unsafe byte[] BuildFromDenseOwned(
+    internal static byte[] BuildFromDenseOwned(
         ReadOnlySpan<T> source,
         int levels,
         DenseVoxelLayout layout = DenseVoxelLayout.Linear,
-        int minLeafLevel = 0)
-    {
-        VoxelType<T>.Validate();
-        if ((uint)levels > Octree.MaxLevels)
-            throw new ArgumentOutOfRangeException(nameof(levels), "Dense builds require levels in 0..9.");
-        DenseVoxel.Validate(layout);
-        if (minLeafLevel < 0 || minLeafLevel > levels)
-            throw new ArgumentOutOfRangeException(nameof(minLeafLevel));
-
-        int expectedCount = 1 << (levels * 3);
-        if (source.Length != expectedCount)
-            throw new ArgumentException($"Expected {expectedCount} values for levels={levels}.", nameof(source));
-
-        fixed (T* ptr = source)
-        {
-            var sampler = new DenseSampler(ptr, levels, layout, minLeafLevel);
-            return BuildTopDownOwned(levels, ref sampler);
-        }
-    }
+        int minLeafLevel = 0) =>
+        BuildFromDenseOwnedFast(source, levels, layout, minLeafLevel);
 
     internal static void CopyTo(
         ReadOnlySpan<byte> data,
@@ -1404,72 +1459,5 @@ internal static class Tree64Codec<T> where T : unmanaged
         if (farT < leave)
             leave = farT;
         return true;
-    }
-
-    private readonly struct OctreeBridgeSampler : ITree64Sampler<T>
-    {
-        private readonly byte[] _octreeBytes;
-        private readonly int _levels;
-        private readonly StorageKind _kind;
-
-        public OctreeBridgeSampler(byte[] octreeBytes, int levels, StorageKind kind)
-        {
-            _octreeBytes = octreeBytes;
-            _levels = levels;
-            _kind = kind;
-        }
-
-        public void ClassifyNode(
-            int parentX,
-            int parentY,
-            int parentZ,
-            int childShift,
-            ulong activeSlotsMask,
-            out ulong subdivideMask,
-            out ulong leafMask,
-            Span<T> slotValues)
-        {
-            subdivideMask = 0;
-            leafMask = 0;
-            var view = OctreeSpan<T>.CreateTrusted(_octreeBytes, _levels, _kind);
-            int step = 1 << childShift;
-            ulong rem = activeSlotsMask;
-            while (rem != 0)
-            {
-                int b = Tree64BitOps.TrailingZeroCount(rem);
-                int sx = parentX + ((b >> 4) & 3) * step;
-                int sy = parentY + ((b >> 2) & 3) * step;
-                int sz = parentZ + (b & 3) * step;
-
-                T val = view.Get(sx, sy, sz, out int octLod);
-                // If the 8-way octree leaf at (sx, sy, sz) already covers at least (1 << childShift)^3,
-                // we never need to subdivide further!
-                if (octLod >= childShift || childShift == 0)
-                {
-                    if (!IsZero(in val))
-                    {
-                        leafMask |= 1UL << b;
-                        slotValues[b] = val;
-                    }
-                }
-                else
-                {
-                    subdivideMask |= 1UL << b;
-                }
-                rem &= rem - 1UL;
-            }
-        }
-    }
-
-    internal static byte[] FromOctreeOwned(Octree<T> source)
-    {
-        if (source is null) throw new ArgumentNullException(nameof(source));
-        if (!source.IsBuilt) throw new InvalidOperationException("The source octree has not been built.");
-        byte[] bytes = MemoryMarshal.TryGetArray(source.Data, out var seg) && seg.Offset == 0 && seg.Count == seg.Array!.Length
-            ? seg.Array
-            : source.Data.ToArray();
-        var kind = VoxelCodec<T>.GetStorageKindUnchecked(bytes);
-        var sampler = new OctreeBridgeSampler(bytes, source.Levels, kind);
-        return BuildTopDownOwned(source.Levels, ref sampler);
     }
 }

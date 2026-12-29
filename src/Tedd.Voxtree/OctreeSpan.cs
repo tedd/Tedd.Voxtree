@@ -50,6 +50,10 @@ public readonly ref partial struct OctreeSpan
     /// <summary>Gets whether this is a non-default view with a supported header.</summary>
     public bool IsValid => !_data.IsEmpty;
 
+    internal StorageKind StorageKind => _storageKind;
+
+    internal bool IsTrusted => _trusted;
+
     /// <summary>Gets the depth encoded in the data.</summary>
     public int Levels => _levels;
 

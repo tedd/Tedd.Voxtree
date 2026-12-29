@@ -52,12 +52,108 @@ public sealed class Tree64<T> where T : unmanaged
     public static Tree64<T> FromEncodedWords(ReadOnlySpan<uint> words) =>
         FromEncoded(MemoryMarshal.AsBytes(words));
 
-    /// <summary>Converts an existing 8-way <see cref="Octree{T}"/> sparsely into a word-aligned <see cref="Tree64{T}"/> without dense expansion.</summary>
+    /// <summary>Converts an existing 8-way <see cref="Octree{T}"/> sparsely into a word-aligned full-density <see cref="Tree64{T}"/>.</summary>
     public static Tree64<T> FromOctree(Octree<T> source)
     {
         if (source is null) throw new ArgumentNullException(nameof(source));
-        var tree = new Tree64<T>(source.Levels);
-        Volatile.Write(ref tree._data, Tree64Codec<T>.FromOctreeOwned(source));
+        return CreateOwned(source.Levels, Tree64Codec<T>.FromOctreeOwned(source));
+    }
+
+    /// <summary>Converts an existing 8-way <see cref="OctreeSpan{T}"/> into a word-aligned full-density <see cref="Tree64{T}"/>.</summary>
+    public static Tree64<T> FromOctree(OctreeSpan<T> source) =>
+        CreateOwned(source.Levels, Tree64Codec<T>.FromOctreeOwned(source));
+
+    /// <summary>Converts an <see cref="Octree{T}"/> directly into caller-owned bytes without allocating a result array.</summary>
+    public static bool TryFromOctree(Octree<T> source, Span<byte> destination, out int bytesWritten) =>
+        Tree64Codec<T>.TryFromOctree(source, destination, out bytesWritten);
+
+    /// <summary>Converts an <see cref="Octree{T}"/> directly into a caller-owned 32-bit word buffer (e.g. a mapped Vulkan SSBO).</summary>
+    public static bool TryFromOctree(Octree<T> source, Span<uint> destinationWords, out int wordsWritten)
+    {
+        bool ok = Tree64Codec<T>.TryFromOctree(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Converts an <see cref="OctreeSpan{T}"/> directly into caller-owned bytes without allocating a result array.</summary>
+    public static bool TryFromOctree(OctreeSpan<T> source, Span<byte> destination, out int bytesWritten) =>
+        Tree64Codec<T>.TryFromOctree(source, destination, out bytesWritten);
+
+    /// <summary>Converts an <see cref="OctreeSpan{T}"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctree(OctreeSpan<T> source, Span<uint> destinationWords, out int wordsWritten)
+    {
+        bool ok = Tree64Codec<T>.TryFromOctree(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts only the exposed shell of an <see cref="Octree{T}"/> into an owned <see cref="Tree64{T}"/>.</summary>
+    public static Tree64<T> FromOctreeShell(
+        Octree<T> source,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        return CreateOwned(source.Levels, Tree64Codec<T>.FromOctreeShellOwned(source, connectivity));
+    }
+
+    /// <summary>Extracts only the exposed shell of an <see cref="OctreeSpan{T}"/> into an owned <see cref="Tree64{T}"/>.</summary>
+    public static Tree64<T> FromOctreeShell(
+        OctreeSpan<T> source,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        CreateOwned(source.Levels, Tree64Codec<T>.FromOctreeShellOwned(source, connectivity));
+
+    /// <summary>Extracts the exposed shell of an <see cref="Octree{T}"/> directly into caller-owned bytes.</summary>
+    public static bool TryFromOctreeShell(
+        Octree<T> source,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64Codec<T>.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
+
+    /// <summary>Extracts the exposed shell of an <see cref="Octree{T}"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctreeShell(
+        Octree<T> source,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        bool ok = Tree64Codec<T>.TryFromOctreeShell(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, connectivity);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts the exposed shell of an <see cref="OctreeSpan{T}"/> directly into caller-owned bytes.</summary>
+    public static bool TryFromOctreeShell(
+        OctreeSpan<T> source,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64Codec<T>.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
+
+    /// <summary>Extracts the exposed shell of an <see cref="OctreeSpan{T}"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctreeShell(
+        OctreeSpan<T> source,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        bool ok = Tree64Codec<T>.TryFromOctreeShell(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, connectivity);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts only the exposed shell of a dense voxel span into an owned <see cref="Tree64{T}"/>.</summary>
+    public static Tree64<T> FromDenseShell(
+        int levels,
+        ReadOnlySpan<T> values,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        CreateOwned(levels, Tree64Codec<T>.BuildFromDenseShellOwned(values, levels, layout, connectivity));
+
+    internal static Tree64<T> CreateOwned(int levels, byte[] encoded)
+    {
+        var tree = new Tree64<T>(levels);
+        Volatile.Write(ref tree._data, encoded);
         return tree;
     }
 
@@ -105,6 +201,61 @@ public sealed class Tree64<T> where T : unmanaged
     public void Build(ReadOnlySpan<T> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
         Volatile.Write(ref _data, Tree64Codec<T>.BuildFromDenseOwned(values, _levels, layout, minLeafLevel));
 
+    /// <summary>Builds this 64-tree keeping only the exposed voxel shell of a dense volume.</summary>
+    public void BuildShell(
+        ReadOnlySpan<T> values,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Volatile.Write(ref _data, Tree64Codec<T>.BuildFromDenseShellOwned(values, _levels, layout, connectivity));
+
+    /// <summary>Encodes a dense volume directly into caller-owned bytes without allocating a result array.</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<T> values,
+        int levels,
+        Span<byte> destination,
+        out int bytesWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0) =>
+        Tree64Codec<T>.TryBuildFromDense(values, levels, destination, out bytesWritten, layout, minLeafLevel);
+
+    /// <summary>Encodes a dense volume directly into a caller-owned 32-bit word buffer (e.g. a mapped Vulkan SSBO).</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<T> values,
+        int levels,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0)
+    {
+        bool ok = Tree64Codec<T>.TryBuildFromDense(values, levels, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, layout, minLeafLevel);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts only the exposed shell of a dense volume directly into caller-owned bytes.</summary>
+    public static bool TryBuildShell(
+        ReadOnlySpan<T> values,
+        int levels,
+        Span<byte> destination,
+        out int bytesWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64Codec<T>.TryBuildFromDenseShell(values, levels, destination, out bytesWritten, layout, connectivity);
+
+    /// <summary>Extracts only the exposed shell of a dense volume directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildShell(
+        ReadOnlySpan<T> values,
+        int levels,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        bool ok = Tree64Codec<T>.TryBuildFromDenseShell(values, levels, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, layout, connectivity);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
     /// <summary>
     /// Builds this 64-tree top-down directly from a procedural classifier without allocating or evaluating a dense voxel buffer,
     /// automatically collapsing uniform and empty subtrees bottom-up.
@@ -124,8 +275,26 @@ public sealed class Tree64<T> where T : unmanaged
         where TSampler : struct, ITree64Sampler<T> =>
         Tree64Codec<T>.TryBuildTopDown(levels, ref sampler, destination, out bytesWritten);
 
+    /// <summary>
+    /// Encodes a 64-tree top-down directly into a caller-owned 32-bit word buffer without allocating a result array.
+    /// </summary>
+    public static bool TryBuildTopDown<TSampler>(
+        int levels,
+        ref TSampler sampler,
+        Span<uint> destinationWords,
+        out int wordsWritten)
+        where TSampler : struct, ITree64Sampler<T>
+    {
+        bool ok = Tree64Codec<T>.TryBuildTopDown(levels, ref sampler, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
     /// <summary>Gets the upper-bound byte capacity required for any <see cref="Tree64{T}"/> at the given depth.</summary>
     public static int GetMaximumSize(int levels) => Tree64Codec<T>.GetMaximumSize(levels);
+
+    /// <summary>Gets the upper-bound 32-bit word capacity required for any <see cref="Tree64{T}"/> at the given depth.</summary>
+    public static int GetMaximumWordCount(int levels) => Tree64Codec<T>.GetMaximumWordCount(levels);
 
     /// <summary>Gets the exact byte size of a uniform (or empty) volume.</summary>
     public static int GetUniformSize(T value, int levels) => Tree64Codec<T>.GetUniformSize(in value, levels);
@@ -215,13 +384,167 @@ public sealed class Tree64
     public Tree64(int levels, ReadOnlySpan<uint> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
         _inner = new Tree64<uint>(levels, values, layout, minLeafLevel);
 
-    private Tree64(Tree64<uint> inner) => _inner = inner;
+    internal Tree64(Tree64<uint> inner) => _inner = inner;
 
     /// <summary>Validates and wraps an encoded byte packet.</summary>
     public static Tree64 FromEncoded(ReadOnlySpan<byte> encoded) => new(Tree64<uint>.FromEncoded(encoded));
 
     /// <summary>Validates and wraps an encoded 32-bit word packet.</summary>
     public static Tree64 FromEncodedWords(ReadOnlySpan<uint> words) => new(Tree64<uint>.FromEncodedWords(words));
+
+    /// <summary>Converts an 8-way <see cref="Octree"/> into an owned full-density <see cref="Tree64"/>.</summary>
+    public static Tree64 FromOctree(Octree source)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        return new(Tree64<uint>.CreateOwned(source.Levels, Tree64OctreeV1Converters.FromOctreeOwned(source)));
+    }
+
+    /// <summary>Converts an 8-way <see cref="OctreeSpan"/> into an owned full-density <see cref="Tree64"/>.</summary>
+    public static Tree64 FromOctree(OctreeSpan source) =>
+        new(Tree64<uint>.CreateOwned(source.Levels, Tree64OctreeV1Converters.FromOctreeOwned(source)));
+
+    /// <summary>Converts an <see cref="Octree"/> directly into caller-owned bytes without allocating a result array.</summary>
+    public static bool TryFromOctree(Octree source, Span<byte> destination, out int bytesWritten) =>
+        Tree64OctreeV1Converters.TryFromOctree(source, destination, out bytesWritten);
+
+    /// <summary>Converts an <see cref="Octree"/> directly into a caller-owned 32-bit word buffer (e.g. a mapped Vulkan SSBO).</summary>
+    public static bool TryFromOctree(Octree source, Span<uint> destinationWords, out int wordsWritten)
+    {
+        bool ok = Tree64OctreeV1Converters.TryFromOctree(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Converts an <see cref="OctreeSpan"/> directly into caller-owned bytes.</summary>
+    public static bool TryFromOctree(OctreeSpan source, Span<byte> destination, out int bytesWritten) =>
+        Tree64OctreeV1Converters.TryFromOctree(source, destination, out bytesWritten);
+
+    /// <summary>Converts an <see cref="OctreeSpan"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctree(OctreeSpan source, Span<uint> destinationWords, out int wordsWritten)
+    {
+        bool ok = Tree64OctreeV1Converters.TryFromOctree(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts only the exposed shell of an <see cref="Octree"/> into an owned <see cref="Tree64"/>.</summary>
+    public static Tree64 FromOctreeShell(
+        Octree source,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        return new(Tree64<uint>.CreateOwned(source.Levels, Tree64OctreeV1Converters.FromOctreeShellOwned(source, connectivity)));
+    }
+
+    /// <summary>Extracts only the exposed shell of an <see cref="OctreeSpan"/> into an owned <see cref="Tree64"/>.</summary>
+    public static Tree64 FromOctreeShell(
+        OctreeSpan source,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        new(Tree64<uint>.CreateOwned(source.Levels, Tree64OctreeV1Converters.FromOctreeShellOwned(source, connectivity)));
+
+    /// <summary>Extracts the exposed shell of an <see cref="Octree"/> directly into caller-owned bytes.</summary>
+    public static bool TryFromOctreeShell(
+        Octree source,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64OctreeV1Converters.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
+
+    /// <summary>Extracts the exposed shell of an <see cref="Octree"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctreeShell(
+        Octree source,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        bool ok = Tree64OctreeV1Converters.TryFromOctreeShell(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, connectivity);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts the exposed shell of an <see cref="OctreeSpan"/> directly into caller-owned bytes.</summary>
+    public static bool TryFromOctreeShell(
+        OctreeSpan source,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64OctreeV1Converters.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
+
+    /// <summary>Extracts the exposed shell of an <see cref="OctreeSpan"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryFromOctreeShell(
+        OctreeSpan source,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
+    {
+        bool ok = Tree64OctreeV1Converters.TryFromOctreeShell(source, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, connectivity);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Extracts only the exposed shell of a dense <see cref="uint"/> volume into an owned <see cref="Tree64"/>.</summary>
+    public static Tree64 FromDenseShell(
+        int levels,
+        ReadOnlySpan<uint> values,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        new(Tree64<uint>.FromDenseShell(levels, values, layout, connectivity));
+
+    /// <summary>Encodes a dense <see cref="uint"/> volume directly into caller-owned bytes.</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<uint> values,
+        int levels,
+        Span<byte> destination,
+        out int bytesWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0) =>
+        Tree64<uint>.TryBuild(values, levels, destination, out bytesWritten, layout, minLeafLevel);
+
+    /// <summary>Encodes a dense <see cref="uint"/> volume directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<uint> values,
+        int levels,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0) =>
+        Tree64<uint>.TryBuild(values, levels, destinationWords, out wordsWritten, layout, minLeafLevel);
+
+    /// <summary>Extracts the exposed shell of a dense <see cref="uint"/> volume directly into caller-owned bytes.</summary>
+    public static bool TryBuildShell(
+        ReadOnlySpan<uint> values,
+        int levels,
+        Span<byte> destination,
+        out int bytesWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64<uint>.TryBuildShell(values, levels, destination, out bytesWritten, layout, connectivity);
+
+    /// <summary>Extracts the exposed shell of a dense <see cref="uint"/> volume directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildShell(
+        ReadOnlySpan<uint> values,
+        int levels,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        Tree64<uint>.TryBuildShell(values, levels, destinationWords, out wordsWritten, layout, connectivity);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down directly into caller-owned bytes.</summary>
+    public static bool TryBuildTopDown<TSampler>(int levels, ref TSampler sampler, Span<byte> destination, out int bytesWritten)
+        where TSampler : struct, ITree64Sampler<uint> =>
+        Tree64<uint>.TryBuildTopDown(levels, ref sampler, destination, out bytesWritten);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDown<TSampler>(int levels, ref TSampler sampler, Span<uint> destinationWords, out int wordsWritten)
+        where TSampler : struct, ITree64Sampler<uint> =>
+        Tree64<uint>.TryBuildTopDown(levels, ref sampler, destinationWords, out wordsWritten);
+
+    /// <summary>Gets the upper-bound byte capacity required for any <see cref="Tree64"/> at the given depth.</summary>
+    public static int GetMaximumSize(int levels) => Tree64<uint>.GetMaximumSize(levels);
+
+    /// <summary>Gets the upper-bound 32-bit word capacity required for any <see cref="Tree64"/> at the given depth.</summary>
+    public static int GetMaximumWordCount(int levels) => Tree64<uint>.GetMaximumWordCount(levels);
 
     /// <summary>Gets whether this tree is built.</summary>
     public bool IsBuilt => _inner.IsBuilt;
@@ -248,6 +571,12 @@ public sealed class Tree64
     /// <summary>Builds from a dense volume.</summary>
     public void Build(ReadOnlySpan<uint> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
         _inner.Build(values, layout, minLeafLevel);
+    /// <summary>Builds keeping only the exposed voxel shell of a dense volume.</summary>
+    public void BuildShell(
+        ReadOnlySpan<uint> values,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
+        _inner.BuildShell(values, layout, connectivity);
     /// <summary>Builds top-down directly from a procedural classifier.</summary>
     public void BuildTopDown<TSampler>(ref TSampler sampler) where TSampler : struct, ITree64Sampler<uint> =>
         _inner.BuildTopDown(ref sampler);

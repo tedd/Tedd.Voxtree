@@ -18,6 +18,24 @@ public enum Tree64StorageKind : byte
 }
 
 /// <summary>
+/// Neighborhood connectivity used when extracting only the exposed voxel shell into a <see cref="Tree64{T}"/>.
+/// </summary>
+public enum Tree64ShellConnectivity : byte
+{
+    /// <summary>
+    /// Keeps a non-zero voxel when at least one of its 6 face-adjacent neighbors (<c>±X, ±Y, ±Z</c>)
+    /// is empty (<c>default(T)</c>) or lies outside the volume boundary.
+    /// </summary>
+    SixConnected = 0,
+
+    /// <summary>
+    /// Keeps a non-zero voxel when at least one of its 26 face-, edge-, or corner-adjacent neighbors
+    /// is empty (<c>default(T)</c>) or lies outside the volume boundary (watertight under exact diagonal DDA ties).
+    /// </summary>
+    TwentySixConnected = 1
+}
+
+/// <summary>
 /// A 24-byte (six <see cref="uint"/> words) GPU- and SIMD-aligned 64-tree node describing a <c>4x4x4</c> grid
 /// of child sub-cubes (each of side <c>1 &lt;&lt; childShift</c>).
 /// </summary>

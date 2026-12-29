@@ -1,0 +1,1710 @@
+using System;
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
+
+namespace Tedd.Voxtree;
+
+internal static class Tree64OctreeTables
+{
+    // Base Tree64 slot (0..63) for each of the 8 octree children o = (ox<<2)|(oy<<1)|oz inside a 4x4x4 node (ALG-08).
+    internal static ReadOnlySpan<byte> OctantBaseSlot => [0, 2, 8, 10, 32, 34, 40, 42];
+
+    // Relative Tree64 slot offset for each of the 8 grandchildren g = (gx<<2)|(gy<<1)|gz inside a 2x2x2 octant (ALG-08).
+    internal static ReadOnlySpan<byte> GrandchildSlotOffset => [0, 1, 4, 5, 16, 17, 20, 21];
+
+    // 64-bit Tree64 slot masks for each of the 8 2x2x2 octants o = 0..7 inside a 4x4x4 node (ALG-08).
+    internal static readonly ulong[] OctantMask64 =
+    [
+        0x0000_0000_0033_0033UL, // o=0: (0..1, 0..1, 0..1)
+        0x0000_0000_00CC_00CCUL, // o=1: (0..1, 0..1, 2..3)
+        0x0000_0000_3300_3300UL, // o=2: (0..1, 2..3, 0..1)
+        0x0000_0000_CC00_CC00UL, // o=3: (0..1, 2..3, 2..3)
+        0x0033_0033_0000_0000UL, // o=4: (2..3, 0..1, 0..1)
+        0x00CC_00CC_0000_0000UL, // o=5: (2..3, 0..1, 2..3)
+        0x3300_3300_0000_0000UL, // o=6: (2..3, 2..3, 0..1)
+        0xCC00_CC00_0000_0000UL  // o=7: (2..3, 2..3, 2..3)
+    ];
+}
+
+internal static partial class Tree64Codec<T> where T : unmanaged
+{
+    // -------------------------------------------------------------------------
+    // Shared Octree v1 & v2 node/value decoding helpers (identical body format!)
+    // -------------------------------------------------------------------------
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T FromSingleByteOctree(byte b)
+    {
+        if (Unsafe.SizeOf<T>() == 1) return Unsafe.As<byte, T>(ref b);
+        if (Unsafe.SizeOf<T>() == 2) { ushort v = b; return Unsafe.As<ushort, T>(ref v); }
+        if (Unsafe.SizeOf<T>() == 4) { uint v = b; return Unsafe.As<uint, T>(ref v); }
+        if (Unsafe.SizeOf<T>() == 8) { ulong v = b; return Unsafe.As<ulong, T>(ref v); }
+        var w = new VoxelUInt128 { Low = b, High = 0 };
+        return Unsafe.As<VoxelUInt128, T>(ref w);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadOctreeValue(ReadOnlySpan<byte> data, ref int cursor, out T value)
+    {
+        if (Unsafe.SizeOf<T>() == 1)
+        {
+            bool ok = GenericOctreeCodec<byte>.TryReadValue(data, ref cursor, out byte v);
+            value = Unsafe.As<byte, T>(ref v);
+            return ok;
+        }
+        if (Unsafe.SizeOf<T>() == 2)
+        {
+            bool ok = GenericOctreeCodec<ushort>.TryReadValue(data, ref cursor, out ushort v);
+            value = Unsafe.As<ushort, T>(ref v);
+            return ok;
+        }
+        if (Unsafe.SizeOf<T>() == 4)
+        {
+            bool ok = OctreeCodec.TryReadVarUInt(data, ref cursor, out uint v);
+            value = Unsafe.As<uint, T>(ref v);
+            return ok;
+        }
+        if (Unsafe.SizeOf<T>() == 8)
+        {
+            bool ok = GenericOctreeCodec<ulong>.TryReadValue(data, ref cursor, out ulong v);
+            value = Unsafe.As<ulong, T>(ref v);
+            return ok;
+        }
+        {
+            bool ok = GenericOctreeCodec<VoxelUInt128>.TryReadValue(data, ref cursor, out VoxelUInt128 v);
+            value = Unsafe.As<VoxelUInt128, T>(ref v);
+            return ok;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte DecodeOctreeNode(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        Span<T> values,
+        Span<uint> distances)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
+
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0UL)
+            {
+                for (int c = 0; c < 8; c++, packed >>= 8)
+                {
+                    byte b = (byte)packed;
+                    if ((uniformMask & (1 << c)) != 0) values[c] = FromSingleByteOctree(b);
+                    else distances[c] = b;
+                }
+                return uniformMask;
+            }
+        }
+
+        DecodeOctreeNodeSlow(body, cursor, uniformMask, values, distances);
+        return uniformMask;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DecodeOctreeNodeSlow(
+        ReadOnlySpan<byte> body,
+        int cursor,
+        byte uniformMask,
+        Span<T> values,
+        Span<uint> distances)
+    {
+        for (int c = 0; c < 8; c++)
+        {
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (!TryReadOctreeValue(body, ref cursor, out values[c]))
+                    throw new FormatException("The source octree encoding is malformed.");
+            }
+            else
+            {
+                if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out distances[c]))
+                    throw new FormatException("The source octree encoding is malformed.");
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DecodeOctreeLeaf8(ReadOnlySpan<byte> body, int nodeOffset, Span<T> values)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int cursor = nodeOffset + 1;
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0UL)
+            {
+                for (int g = 0; g < 8; g++, packed >>= 8)
+                    values[g] = FromSingleByteOctree((byte)packed);
+                return;
+            }
+        }
+        DecodeOctreeLeaf8Slow(body, cursor, values);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DecodeOctreeLeaf8Slow(ReadOnlySpan<byte> body, int cursor, Span<T> values)
+    {
+        for (int g = 0; g < 8; g++)
+        {
+            if (!TryReadOctreeValue(body, ref cursor, out values[g]))
+                throw new FormatException("The source octree encoding is malformed.");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 3: Direct 2-Level-Per-Step Octree(v1/v2) -> Tree64 Full Fusion
+    // -------------------------------------------------------------------------
+
+    internal static byte[] FromOctreeBytesOwned(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind kind,
+        int headerSize)
+    {
+        if (kind == StorageKind.Uniform)
+        {
+            int cursor = headerSize;
+            if (!TryReadOctreeValue(data, ref cursor, out T val))
+                throw new FormatException("The source octree encoding is malformed.");
+            return BuildUniformOwned(val, levels);
+        }
+
+        if (kind == StorageKind.Dense)
+        {
+            if (BitConverter.IsLittleEndian)
+            {
+                var dense = MemoryMarshal.Cast<byte, T>(data.Slice(headerSize));
+                return BuildFromDenseOwnedFast(dense, levels, DenseVoxelLayout.Linear, 0);
+            }
+            return FromOctreeDenseBigEndianOwned(data, levels, headerSize);
+        }
+
+        var body = data.Slice(0, data.Length - 1);
+        int rootOffset = body.Length - data[data.Length - 1];
+        if (ShouldUseParallel(levels))
+        {
+            ExecuteOctreeFullParallel(body, rootOffset, levels, Span<byte>.Empty, out _, out var owned, allocateOwned: true);
+            return owned!;
+        }
+        var scratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels));
+        try
+        {
+            var root = BuildOctreeFullRoot(body, rootOffset, levels, ref scratch);
+            return FinalizeOwned(ref scratch, levels, in root);
+        }
+        finally
+        {
+            scratch.Dispose();
+        }
+    }
+
+    internal static bool TryFromOctreeBytes(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind kind,
+        int headerSize,
+        Span<byte> destination,
+        out int bytesWritten)
+    {
+        if (kind == StorageKind.Uniform)
+        {
+            int cursor = headerSize;
+            if (!TryReadOctreeValue(data, ref cursor, out T val))
+                throw new FormatException("The source octree encoding is malformed.");
+            return TryBuildUniform(val, levels, destination, out bytesWritten);
+        }
+
+        if (kind == StorageKind.Dense)
+        {
+            if (BitConverter.IsLittleEndian)
+            {
+                var dense = MemoryMarshal.Cast<byte, T>(data.Slice(headerSize));
+                return TryBuildFromDense(dense, levels, destination, out bytesWritten, DenseVoxelLayout.Linear, 0);
+            }
+            return TryFromOctreeDenseBigEndian(data, levels, headerSize, destination, out bytesWritten);
+        }
+
+        var body = data.Slice(0, data.Length - 1);
+        int rootOffset = body.Length - data[data.Length - 1];
+        if (ShouldUseParallel(levels))
+            return ExecuteOctreeFullParallel(body, rootOffset, levels, destination, out bytesWritten, out _, allocateOwned: false);
+        var scratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels));
+        try
+        {
+            var root = BuildOctreeFullRoot(body, rootOffset, levels, ref scratch);
+            return FinalizeTry(ref scratch, levels, in root, destination, out bytesWritten);
+        }
+        finally
+        {
+            scratch.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] FromOctreeDenseBigEndianOwned(ReadOnlySpan<byte> data, int levels, int headerSize)
+    {
+        int count = 1 << (levels * 3);
+        var dense = ArrayPool<T>.Shared.Rent(count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+                dense[i] = ReadValueUnchecked(data, (uint)headerSize, (uint)i);
+            return BuildFromDenseOwnedFast(dense.AsSpan(0, count), levels, DenseVoxelLayout.Linear, 0);
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(dense);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryFromOctreeDenseBigEndian(
+        ReadOnlySpan<byte> data, int levels, int headerSize, Span<byte> destination, out int bytesWritten)
+    {
+        int count = 1 << (levels * 3);
+        var dense = ArrayPool<T>.Shared.Rent(count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+                dense[i] = ReadValueUnchecked(data, (uint)headerSize, (uint)i);
+            return TryBuildFromDense(dense.AsSpan(0, count), levels, destination, out bytesWritten, DenseVoxelLayout.Linear, 0);
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(dense);
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeFullRoot(
+        ReadOnlySpan<byte> body,
+        int rootOffset,
+        int levels,
+        ref TopDownScratch scratch)
+    {
+        if (levels == 1)
+        {
+            Span<T> vals = stackalloc T[8];
+            DecodeOctreeLeaf8(body, rootOffset, vals);
+            var oddSlots = Tree64LookupTables.OddRootSlots;
+            ulong leafMask = 0UL;
+            T first = vals[0];
+            bool allSame = true;
+            int nonZero = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                T v = vals[i];
+                if (!AreEqual(in v, in first)) allSame = false;
+                if (!IsZero(in v))
+                {
+                    leafMask |= 1UL << oddSlots[i];
+                    nonZero++;
+                }
+            }
+            if (leafMask == 0UL) return SubtreeOutcome.Empty;
+            if (allSame) return SubtreeOutcome.Uniform(first);
+            ref T dst = ref scratch.ReserveValues(nonZero, out uint fvIdx);
+            nuint o = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                if (!IsZero(in vals[i]))
+                    Unsafe.Add(ref dst, o++) = vals[i];
+            }
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdx));
+        }
+
+        if ((levels & 1) == 0)
+            return BuildOctreeFullPairNode(body, rootOffset, levels, ref scratch);
+
+        // Odd levels (3, 5, 7, 9): single root octree node maps 1-to-1 to OddRootSlots (already strictly ascending!).
+        Span<T> rootVals = stackalloc T[8];
+        Span<uint> rootDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[8];
+        Span<T> leafValues = stackalloc T[64];
+        byte rootUniform = DecodeOctreeNode(body, rootOffset, rootVals, rootDists);
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong oddLeafMask = 0UL;
+        var slots = Tree64LookupTables.OddRootSlots;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int b = slots[o];
+            if ((rootUniform & (1 << o)) != 0)
+            {
+                if (!IsZero(in rootVals[o]))
+                {
+                    oddLeafMask |= 1UL << b;
+                    leafValues[b] = rootVals[o];
+                }
+            }
+            else
+            {
+                int childOffset = rootOffset - (int)rootDists[o];
+                var outcome = BuildOctreeFullPairNode(body, childOffset, levels - 1, ref scratch);
+                if (outcome.Kind == SubtreeKind.Node)
+                {
+                    subMask |= 1UL << b;
+                    readyChildren[readyChildCount++] = outcome.Node;
+                }
+                else if (outcome.Kind == SubtreeKind.Uniform)
+                {
+                    oddLeafMask |= 1UL << b;
+                    leafValues[b] = outcome.UniformValue;
+                }
+            }
+        }
+
+        return FinalizeInternalNode(subMask, oddLeafMask, Tree64Codec.OddRootActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeFullPairNode(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int octLevel,
+        ref TopDownScratch scratch)
+    {
+        if (octLevel == 2)
+            return BuildOctreeFullLeaf4(body, nodeOffset, ref scratch);
+
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<int> childOffsets = stackalloc int[64];
+        Span<T> leafValues = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        Span<uint> gDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        byte pUniform = DecodeOctreeNode(body, nodeOffset, pVals, pDists);
+
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                if (!IsZero(in v))
+                {
+                    leafMask |= octMasks[o];
+                    leafValues[bBase] = v;
+                    leafValues[bBase + 1] = v;
+                    leafValues[bBase + 4] = v;
+                    leafValues[bBase + 5] = v;
+                    leafValues[bBase + 16] = v;
+                    leafValues[bBase + 17] = v;
+                    leafValues[bBase + 20] = v;
+                    leafValues[bBase + 21] = v;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    if ((gUniform & (1 << g)) != 0)
+                    {
+                        if (!IsZero(in gVals[g]))
+                        {
+                            leafMask |= 1UL << b;
+                            leafValues[b] = gVals[g];
+                        }
+                    }
+                    else
+                    {
+                        subMask |= 1UL << b;
+                        childOffsets[b] = cOff - (int)gDists[g];
+                    }
+                }
+            }
+        }
+
+        int readyChildCount = 0;
+        int nextOctLevel = octLevel - 2;
+
+        // Walk subMask in strictly ascending slot order 0..63 so readyChildren matches PopCountPrefix!
+        ulong remSub = subMask;
+        while (remSub != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(remSub);
+            remSub &= remSub - 1UL;
+            var outcome = nextOctLevel == 2
+                ? BuildOctreeFullLeaf4(body, childOffsets[b], ref scratch)
+                : BuildOctreeFullPairNode(body, childOffsets[b], nextOctLevel, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                ulong bit = 1UL << b;
+                subMask &= ~bit;
+                leafMask |= bit;
+                leafValues[b] = outcome.UniformValue;
+            }
+            else
+            {
+                subMask &= ~(1UL << b);
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeFullLeaf4(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        ref TopDownScratch scratch)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        byte pUniform = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
+
+        if (!BitConverter.IsLittleEndian || (uint)(body.Length - cursor) < 8u)
+            return BuildOctreeFullLeaf4Slow(body, nodeOffset, pUniform, ref scratch);
+
+        ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+        if ((packed & 0x8080808080808080UL) != 0UL)
+            return BuildOctreeFullLeaf4Slow(body, nodeOffset, pUniform, ref scratch);
+
+        if (pUniform == 0xFF && packed == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<T> slotValues = stackalloc T[64];
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+        ulong leafMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++, packed >>= 8)
+        {
+            byte tok = (byte)packed;
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                if (tok == 0) continue;
+                leafMask |= octMasks[o];
+                if (Unsafe.SizeOf<T>() == 1)
+                {
+                    ushort pair = (ushort)(tok | (tok << 8));
+                    ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+                    Unsafe.WriteUnaligned(ref bRef, pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), pair);
+                }
+                else
+                {
+                    T v = FromSingleByteOctree(tok);
+                    ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                    dstSlot = v;
+                    Unsafe.Add(ref dstSlot, 1) = v;
+                    Unsafe.Add(ref dstSlot, 4) = v;
+                    Unsafe.Add(ref dstSlot, 5) = v;
+                    Unsafe.Add(ref dstSlot, 16) = v;
+                    Unsafe.Add(ref dstSlot, 17) = v;
+                    Unsafe.Add(ref dstSlot, 20) = v;
+                    Unsafe.Add(ref dstSlot, 21) = v;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - tok;
+                int gCursor = cOff + 1;
+                if ((uint)(body.Length - gCursor) >= 8u)
+                {
+                    ulong gPacked = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)gCursor));
+                    if ((gPacked & 0x8080808080808080UL) == 0UL)
+                    {
+                        if (gPacked == 0UL) continue;
+                        uint nz;
+#if NET10_0_OR_GREATER
+                        if (Vector128.IsHardwareAccelerated)
+                        {
+                            uint zm = Vector128.Equals(Vector128.CreateScalarUnsafe(gPacked).AsByte(), Vector128<byte>.Zero).ExtractMostSignificantBits();
+                            nz = (~zm) & 0xFFu;
+                        }
+                        else
+#endif
+                        {
+                            nz =
+                                ((gPacked & 0xFFUL) != 0 ? 1u : 0u) |
+                                (((gPacked >> 8) & 0xFFUL) != 0 ? 2u : 0u) |
+                                (((gPacked >> 16) & 0xFFUL) != 0 ? 4u : 0u) |
+                                (((gPacked >> 24) & 0xFFUL) != 0 ? 8u : 0u) |
+                                (((gPacked >> 32) & 0xFFUL) != 0 ? 16u : 0u) |
+                                (((gPacked >> 40) & 0xFFUL) != 0 ? 32u : 0u) |
+                                (((gPacked >> 48) & 0xFFUL) != 0 ? 64u : 0u) |
+                                ((gPacked >> 56) != 0 ? 128u : 0u);
+                        }
+                        ulong lo = (nz & 3u) | ((nz & 0xCu) << 2);
+                        ulong hi = ((nz >> 4) & 3u) | (((nz >> 4) & 0xCu) << 2);
+                        leafMask |= (lo | (hi << 16)) << bBase;
+
+                        if (Unsafe.SizeOf<T>() == 1)
+                        {
+                            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+                            Unsafe.WriteUnaligned(ref bRef, (ushort)gPacked);
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), (ushort)(gPacked >> 16));
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), (ushort)(gPacked >> 32));
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), (ushort)(gPacked >> 48));
+                        }
+                        else
+                        {
+                            ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                            dstSlot = FromSingleByteOctree((byte)gPacked);
+                            Unsafe.Add(ref dstSlot, 1) = FromSingleByteOctree((byte)(gPacked >> 8));
+                            Unsafe.Add(ref dstSlot, 4) = FromSingleByteOctree((byte)(gPacked >> 16));
+                            Unsafe.Add(ref dstSlot, 5) = FromSingleByteOctree((byte)(gPacked >> 24));
+                            Unsafe.Add(ref dstSlot, 16) = FromSingleByteOctree((byte)(gPacked >> 32));
+                            Unsafe.Add(ref dstSlot, 17) = FromSingleByteOctree((byte)(gPacked >> 40));
+                            Unsafe.Add(ref dstSlot, 20) = FromSingleByteOctree((byte)(gPacked >> 48));
+                            Unsafe.Add(ref dstSlot, 21) = FromSingleByteOctree((byte)(gPacked >> 56));
+                        }
+                        continue;
+                    }
+                }
+                leafMask |= DecodeLeaf8IntoSlotsSlow(body, gCursor, bBase, ref slotRef);
+            }
+        }
+
+        return FinalizeOctreeLeaf4(leafMask, slotValues, ref scratch);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong DecodeLeaf8IntoSlotsSlow(ReadOnlySpan<byte> body, int gCursor, int bBase, ref T slotRef)
+    {
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        ulong bits = 0UL;
+        for (int g = 0; g < 8; g++)
+        {
+            if (!TryReadOctreeValue(body, ref gCursor, out T v))
+                throw new FormatException("The source octree encoding is malformed.");
+            if (!IsZero(in v))
+            {
+                int b = bBase + gOffsets[g];
+                bits |= 1UL << b;
+                Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
+            }
+        }
+        return bits;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static SubtreeOutcome BuildOctreeFullLeaf4Slow(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        byte pUniform,
+        ref TopDownScratch scratch)
+    {
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<T> slotValues = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        DecodeOctreeNodeSlow(body, nodeOffset + 1, pUniform, pVals, pDists);
+
+        ulong leafMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                if (!IsZero(in v))
+                {
+                    leafMask |= octMasks[o];
+                    slotValues[bBase] = v;
+                    slotValues[bBase + 1] = v;
+                    slotValues[bBase + 4] = v;
+                    slotValues[bBase + 5] = v;
+                    slotValues[bBase + 16] = v;
+                    slotValues[bBase + 17] = v;
+                    slotValues[bBase + 20] = v;
+                    slotValues[bBase + 21] = v;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                DecodeOctreeLeaf8(body, cOff, gVals);
+                for (int g = 0; g < 8; g++)
+                {
+                    T v = gVals[g];
+                    if (!IsZero(in v))
+                    {
+                        int b = bBase + gOffsets[g];
+                        leafMask |= 1UL << b;
+                        slotValues[b] = v;
+                    }
+                }
+            }
+        }
+
+        return FinalizeOctreeLeaf4(leafMask, slotValues, ref scratch);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static SubtreeOutcome FinalizeOctreeLeaf4(ulong leafMask, Span<T> slotValues, ref TopDownScratch scratch)
+    {
+        if (leafMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        if (leafMask == ulong.MaxValue)
+        {
+            T first = slotValues[0];
+            bool allSame = true;
+            for (int k = 1; k < 64; k++)
+            {
+                if (!AreEqual(in slotValues[k], in first))
+                {
+                    allSame = false;
+                    break;
+                }
+            }
+            if (allSame)
+                return SubtreeOutcome.Uniform(first);
+
+            ref T fullDst = ref scratch.ReserveValues(64, out uint fvFull);
+            slotValues.CopyTo(MemoryMarshal.CreateSpan(ref fullDst, 64));
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvFull));
+        }
+
+        int count = Tree64BitOps.PopCount(leafMask);
+        ref T dst = ref scratch.ReserveValues(count, out uint fvIdx);
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+        nuint outIdx = 0;
+        ulong rem = leafMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            Unsafe.Add(ref dst, outIdx++) = Unsafe.Add(ref slotRef, (nuint)(uint)b);
+            rem &= rem - 1UL;
+        }
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdx));
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 4: Direct Octree -> L1 Occupancy Bitmap -> Bitwise Shell Erosion
+    //         -> Pruned 2-Level Octree -> Tree64 Shell
+    // -------------------------------------------------------------------------
+
+    internal static byte[] FromOctreeShellBytesOwned(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind kind,
+        int headerSize,
+        Tree64ShellConnectivity connectivity)
+    {
+        if (levels <= 1)
+            return FromOctreeBytesOwned(data, levels, kind, headerSize);
+
+        if (kind == StorageKind.Uniform)
+        {
+            int cursor = headerSize;
+            if (!TryReadOctreeValue(data, ref cursor, out T val))
+                throw new FormatException("The source octree encoding is malformed.");
+            if (IsZero(in val))
+                return BuildUniformOwned(default, levels);
+
+            var uScratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels) >> 2);
+            try
+            {
+                var root = BuildHollowUniformBoxRoot(in val, levels, ref uScratch);
+                return FinalizeOwned(ref uScratch, levels, in root);
+            }
+            finally
+            {
+                uScratch.Dispose();
+            }
+        }
+
+        if (kind == StorageKind.Dense)
+        {
+            if (BitConverter.IsLittleEndian)
+            {
+                var dense = MemoryMarshal.Cast<byte, T>(data.Slice(headerSize));
+                return BuildFromDenseShellOwnedFast(dense, levels, DenseVoxelLayout.Linear, connectivity);
+            }
+            int count = 1 << (levels * 3);
+            var temp = ArrayPool<T>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++) temp[i] = ReadValueUnchecked(data, (uint)headerSize, (uint)i);
+                return BuildFromDenseShellOwnedFast(temp.AsSpan(0, count), levels, DenseVoxelLayout.Linear, connectivity);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(temp);
+            }
+        }
+
+        if (ShouldUseParallel(levels))
+        {
+            var pBody = data.Slice(0, data.Length - 1);
+            int pRootOffset = pBody.Length - data[data.Length - 1];
+            ExecuteOctreeShellParallel(pBody, pRootOffset, levels, connectivity, Span<byte>.Empty, out _, out var owned, allocateOwned: true);
+            return owned!;
+        }
+
+        int side = 1 << levels;
+        int wordsPerRow = side <= 64 ? 1 : (side >> 6);
+        int totalWords = side * side * wordsPerRow;
+
+        ulong[]? rentedOcc = null;
+        ulong[]? rentedShell = null;
+        try
+        {
+            Span<ulong> occ = totalWords <= 256
+                ? stackalloc ulong[256].Slice(0, totalWords)
+                : (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+            occ.Clear();
+
+            var body = data.Slice(0, data.Length - 1);
+            int rootOffset = body.Length - data[data.Length - 1];
+
+            if (!FillOccupancyFromOctree(body, rootOffset, levels, 0, 0, 0, side, wordsPerRow, ref MemoryMarshal.GetReference(occ)))
+                return BuildUniformOwned(default, levels);
+
+            Span<ulong> shell = totalWords <= 256
+                ? stackalloc ulong[256].Slice(0, totalWords)
+                : (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+
+            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+
+            var scratch = new TopDownScratch(InitialNodeCapacity(levels), Math.Max(64, InitialValueCapacity(levels) >> 2));
+            try
+            {
+                var root = BuildOctreeShellRoot(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
+                return FinalizeOwned(ref scratch, levels, in root);
+            }
+            finally
+            {
+                scratch.Dispose();
+            }
+        }
+        finally
+        {
+            if (rentedOcc is not null) ArrayPool<ulong>.Shared.Return(rentedOcc);
+            if (rentedShell is not null) ArrayPool<ulong>.Shared.Return(rentedShell);
+        }
+    }
+
+    internal static bool TryFromOctreeShellBytes(
+        ReadOnlySpan<byte> data,
+        int levels,
+        StorageKind kind,
+        int headerSize,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64ShellConnectivity connectivity)
+    {
+        if (levels <= 1)
+            return TryFromOctreeBytes(data, levels, kind, headerSize, destination, out bytesWritten);
+
+        if (kind == StorageKind.Uniform)
+        {
+            int cursor = headerSize;
+            if (!TryReadOctreeValue(data, ref cursor, out T val))
+                throw new FormatException("The source octree encoding is malformed.");
+            if (IsZero(in val))
+                return TryBuildUniform(default, levels, destination, out bytesWritten);
+
+            var uScratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels) >> 2);
+            try
+            {
+                var root = BuildHollowUniformBoxRoot(in val, levels, ref uScratch);
+                return FinalizeTry(ref uScratch, levels, in root, destination, out bytesWritten);
+            }
+            finally
+            {
+                uScratch.Dispose();
+            }
+        }
+
+        if (kind == StorageKind.Dense)
+        {
+            if (BitConverter.IsLittleEndian)
+            {
+                var dense = MemoryMarshal.Cast<byte, T>(data.Slice(headerSize));
+                return TryBuildFromDenseShellFast(dense, levels, destination, out bytesWritten, DenseVoxelLayout.Linear, connectivity);
+            }
+            int count = 1 << (levels * 3);
+            var temp = ArrayPool<T>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++) temp[i] = ReadValueUnchecked(data, (uint)headerSize, (uint)i);
+                return TryBuildFromDenseShellFast(temp.AsSpan(0, count), levels, destination, out bytesWritten, DenseVoxelLayout.Linear, connectivity);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(temp);
+            }
+        }
+
+        if (ShouldUseParallel(levels))
+        {
+            var pBody = data.Slice(0, data.Length - 1);
+            int pRootOffset = pBody.Length - data[data.Length - 1];
+            return ExecuteOctreeShellParallel(pBody, pRootOffset, levels, connectivity, destination, out bytesWritten, out _, allocateOwned: false);
+        }
+
+        int side = 1 << levels;
+        int wordsPerRow = side <= 64 ? 1 : (side >> 6);
+        int totalWords = side * side * wordsPerRow;
+
+        ulong[]? rentedOcc = null;
+        ulong[]? rentedShell = null;
+        try
+        {
+            Span<ulong> occ = totalWords <= 256
+                ? stackalloc ulong[256].Slice(0, totalWords)
+                : (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+            occ.Clear();
+
+            var body = data.Slice(0, data.Length - 1);
+            int rootOffset = body.Length - data[data.Length - 1];
+
+            if (!FillOccupancyFromOctree(body, rootOffset, levels, 0, 0, 0, side, wordsPerRow, ref MemoryMarshal.GetReference(occ)))
+                return TryBuildUniform(default, levels, destination, out bytesWritten);
+
+            Span<ulong> shell = totalWords <= 256
+                ? stackalloc ulong[256].Slice(0, totalWords)
+                : (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+
+            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+
+            var scratch = new TopDownScratch(InitialNodeCapacity(levels), Math.Max(64, InitialValueCapacity(levels) >> 2));
+            try
+            {
+                var root = BuildOctreeShellRoot(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
+                return FinalizeTry(ref scratch, levels, in root, destination, out bytesWritten);
+            }
+            finally
+            {
+                scratch.Dispose();
+            }
+        }
+        finally
+        {
+            if (rentedOcc is not null) ArrayPool<ulong>.Shared.Return(rentedOcc);
+            if (rentedShell is not null) ArrayPool<ulong>.Shared.Return(rentedShell);
+        }
+    }
+
+    // Analytical hollow-cube builder for Uniform(v != 0) Octrees at levels >= 2 (zero dense buffer, skips entire interior in O(1)!).
+    private static SubtreeOutcome BuildHollowUniformBoxRoot(in T val, int levels, ref TopDownScratch scratch)
+    {
+        int side = 1 << levels;
+        int rootShift = Tree64Codec.RootShift(levels);
+        ulong rootMask = Tree64Codec.RootActiveMask(levels);
+        return BuildHollowUniformBoxNode(in val, 0, 0, 0, side, rootShift, rootMask, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildHollowUniformBoxNode(
+        in T val, int bx, int by, int bz, int volumeSide,
+        int childShift, ulong activeMask, ref TopDownScratch scratch)
+    {
+        int nodeSide = 4 << childShift;
+        // Strictly inside [1 .. volumeSide - 2]^3 -> completely hollow (Empty)!
+        if (bx > 0 && by > 0 && bz > 0 &&
+            bx + nodeSide < volumeSide && by + nodeSide < volumeSide && bz + nodeSide < volumeSide)
+            return SubtreeOutcome.Empty;
+
+        if (childShift == 0)
+        {
+            ulong leafMask = 0UL;
+            int b = 0;
+            int last = volumeSide - 1;
+            for (int dx = 0; dx < 4; dx++)
+            {
+                bool onX = (bx + dx) == 0 || (bx + dx) == last;
+                for (int dy = 0; dy < 4; dy++)
+                {
+                    bool onXY = onX || (by + dy) == 0 || (by + dy) == last;
+                    for (int dz = 0; dz < 4; dz++, b++)
+                    {
+                        if (onXY || (bz + dz) == 0 || (bz + dz) == last)
+                            leafMask |= 1UL << b;
+                    }
+                }
+            }
+            if (leafMask == 0UL) return SubtreeOutcome.Empty;
+            if (leafMask == ulong.MaxValue) return SubtreeOutcome.Uniform(val);
+
+            int count = Tree64BitOps.PopCount(leafMask);
+            ref T dst = ref scratch.ReserveValues(count, out uint fvIdx);
+            MemoryMarshal.CreateSpan(ref dst, count).Fill(val);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdx));
+        }
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask2 = 0UL;
+        int step = 1 << childShift;
+        int nextShift = childShift - 2;
+
+        ulong rem = activeMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            rem &= rem - 1UL;
+            int nx = bx + ((b >> 4) & 3) * step;
+            int ny = by + ((b >> 2) & 3) * step;
+            int nz = bz + (b & 3) * step;
+
+            // Entire child strictly inside [1..volumeSide-2]^3 -> skip!
+            if (nx > 0 && ny > 0 && nz > 0 &&
+                nx + step < volumeSide && ny + step < volumeSide && nz + step < volumeSide)
+                continue;
+
+            var outcome = BuildHollowUniformBoxNode(in val, nx, ny, nz, volumeSide, nextShift, Tree64Codec.FullActiveMask, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask2 |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask2, activeMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+    // Stage 1: Direct Octree -> 3D Occupancy Bitmap (Pass 5B: register-only fused level-2/level-1 + Vector128 SWAR + branchless L1D ORs).
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool FillOccupancyFromOctree(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int octLevel,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ref ulong occRef)
+    {
+        if (octLevel == 2)
+            return FillOccupancyOctLevel2(body, nodeOffset, bx, by, bz, side, wordsPerRow, ref occRef);
+        if (octLevel == 1)
+            return FillOccupancyLeaf2x2x2(body, nodeOffset, bx, by, bz, side * wordsPerRow, wordsPerRow, ref occRef);
+
+        Span<T> vals = stackalloc T[8];
+        Span<uint> dists = stackalloc uint[8];
+        byte uniformMask = DecodeOctreeNode(body, nodeOffset, vals, dists);
+        int half = 1 << (octLevel - 1);
+        int nextLevel = octLevel - 1;
+        bool any = false;
+
+        for (int c = 0; c < 8; c++)
+        {
+            int cx = bx + ((c >> 2) != 0 ? half : 0);
+            int cy = by + (((c >> 1) & 1) != 0 ? half : 0);
+            int cz = bz + ((c & 1) != 0 ? half : 0);
+
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (!IsZero(in vals[c]))
+                {
+                    FillOccupancySolidCube(ref occRef, cx, cy, cz, half, side, wordsPerRow);
+                    any = true;
+                }
+            }
+            else
+            {
+                int childOffset = nodeOffset - (int)dists[c];
+                bool childAny = nextLevel == 2
+                    ? FillOccupancyOctLevel2(body, childOffset, cx, cy, cz, side, wordsPerRow, ref occRef)
+                    : FillOccupancyFromOctree(body, childOffset, nextLevel, cx, cy, cz, side, wordsPerRow, ref occRef);
+                if (childAny)
+                    any = true;
+            }
+        }
+        return any;
+    }
+
+    // Register-only fused 4x4x4 octree occupancy filler (zero stackalloc, zero store-forwarding, Tier-1 PGO!).
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool FillOccupancyOctLevel2(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ref ulong occRef)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
+
+        if (!BitConverter.IsLittleEndian || (uint)(body.Length - cursor) < 8u)
+            return FillOccupancyOctLevel2Slow(body, nodeOffset, uniformMask, bx, by, bz, side, wordsPerRow, ref occRef);
+
+        ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+        if ((packed & 0x8080808080808080UL) != 0UL)
+            return FillOccupancyOctLevel2Slow(body, nodeOffset, uniformMask, bx, by, bz, side, wordsPerRow, ref occRef);
+
+        if (uniformMask == 0xFF && packed == 0UL)
+            return false;
+
+        int planeWords = side * wordsPerRow;
+        int wz = bz >> 6;
+        int bitShift = bz & 63;
+        nuint uWpr = (nuint)(uint)wordsPerRow;
+        nuint uPlane = (nuint)(uint)planeWords;
+        nuint baseRow = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
+        bool any = false;
+
+        for (int c = 0; c < 8; c++, packed >>= 8)
+        {
+            byte tok = (byte)packed;
+            nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
+            int shift = bitShift + ((c & 1) << 1);
+
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (tok != 0)
+                {
+                    ulong mask2 = 3UL << shift;
+                    Unsafe.Add(ref occRef, row) |= mask2;
+                    Unsafe.Add(ref occRef, row + uWpr) |= mask2;
+                    Unsafe.Add(ref occRef, row + uPlane) |= mask2;
+                    Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
+                    any = true;
+                }
+            }
+            else
+            {
+                int childOffset = nodeOffset - tok;
+                if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
+                    any = true;
+            }
+        }
+        return any;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool FillOccupancyOctLevel2Slow(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        byte uniformMask,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ref ulong occRef)
+    {
+        Span<T> vals = stackalloc T[8];
+        Span<uint> dists = stackalloc uint[8];
+        DecodeOctreeNodeSlow(body, nodeOffset + 1, uniformMask, vals, dists);
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+
+        int planeWords = side * wordsPerRow;
+        int wz = bz >> 6;
+        int bitShift = bz & 63;
+        nuint uWpr = (nuint)(uint)wordsPerRow;
+        nuint uPlane = (nuint)(uint)planeWords;
+        nuint baseRow = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
+        bool any = false;
+
+        for (int c = 0; c < 8; c++)
+        {
+            nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
+            int shift = bitShift + ((c & 1) << 1);
+
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (!IsZero(in vals[c]))
+                {
+                    ulong mask2 = 3UL << shift;
+                    Unsafe.Add(ref occRef, row) |= mask2;
+                    Unsafe.Add(ref occRef, row + uWpr) |= mask2;
+                    Unsafe.Add(ref occRef, row + uPlane) |= mask2;
+                    Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
+                    any = true;
+                }
+            }
+            else
+            {
+                int childOffset = nodeOffset - (int)dists[c];
+                if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
+                    any = true;
+            }
+        }
+        return any;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool FillOccupancyLeaf2x2x2(
+        ReadOnlySpan<byte> body, int nodeOffset, int bx, int by, int bz,
+        int planeWords, int wordsPerRow, ref ulong occRef)
+    {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint row = (nuint)(uint)(bx * planeWords + by * wordsPerRow + (bz >> 6));
+        return FillOccupancyLeaf2x2x2At(body, ref bodyRef, nodeOffset, row, bz & 63,
+            (nuint)(uint)planeWords, (nuint)(uint)wordsPerRow, ref occRef);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool FillOccupancyLeaf2x2x2At(
+        ReadOnlySpan<byte> body, ref byte bodyRef, int nodeOffset, nuint row, int shift,
+        nuint uPlane, nuint uWpr, ref ulong occRef)
+    {
+        int cursor = nodeOffset + 1;
+        uint nz;
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0UL)
+            {
+                if (packed == 0UL) return false;
+#if NET10_0_OR_GREATER
+                if (Vector128.IsHardwareAccelerated)
+                {
+                    uint zm = Vector128.Equals(Vector128.CreateScalarUnsafe(packed).AsByte(), Vector128<byte>.Zero).ExtractMostSignificantBits();
+                    nz = (~zm) & 0xFFu;
+                    goto WriteBits;
+                }
+#endif
+                nz =
+                    ((packed & 0xFFUL) != 0 ? 1u : 0u) |
+                    (((packed >> 8) & 0xFFUL) != 0 ? 2u : 0u) |
+                    (((packed >> 16) & 0xFFUL) != 0 ? 4u : 0u) |
+                    (((packed >> 24) & 0xFFUL) != 0 ? 8u : 0u) |
+                    (((packed >> 32) & 0xFFUL) != 0 ? 16u : 0u) |
+                    (((packed >> 40) & 0xFFUL) != 0 ? 32u : 0u) |
+                    (((packed >> 48) & 0xFFUL) != 0 ? 64u : 0u) |
+                    ((packed >> 56) != 0 ? 128u : 0u);
+                goto WriteBits;
+            }
+        }
+        nz = ReadLeaf2x2x2NonZeroMaskSlow(body, cursor);
+        if (nz == 0u) return false;
+
+    WriteBits:
+        // Branchless L1D ORs eliminate 4 unpredictable 50/50 surface branches per 2x2x2 leaf (JIT-13).
+        Unsafe.Add(ref occRef, row) |= (ulong)(nz & 3u) << shift;
+        Unsafe.Add(ref occRef, row + uWpr) |= (ulong)((nz >> 2) & 3u) << shift;
+        Unsafe.Add(ref occRef, row + uPlane) |= (ulong)((nz >> 4) & 3u) << shift;
+        Unsafe.Add(ref occRef, row + uPlane + uWpr) |= (ulong)(nz >> 6) << shift;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint ReadLeaf2x2x2NonZeroMaskSlow(ReadOnlySpan<byte> body, int cursor)
+    {
+        uint nz = 0u;
+        for (int g = 0; g < 8; g++)
+        {
+            if (!TryReadOctreeValue(body, ref cursor, out T v))
+                throw new FormatException("The source octree encoding is malformed.");
+            if (!IsZero(in v)) nz |= 1u << g;
+        }
+        return nz;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillOccupancySolidCube(
+        ref ulong occRef, int bx, int by, int bz, int size, int side, int wordsPerRow)
+    {
+        int planeWords = side * wordsPerRow;
+        if (size <= 64)
+        {
+            ulong zMask = size == 64 ? ulong.MaxValue : (((1UL << size) - 1UL) << (bz & 63));
+            int wz = bz >> 6;
+            nuint uWpr = (nuint)(uint)wordsPerRow;
+            nuint uPlane = (nuint)(uint)planeWords;
+            nuint xBase = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
+            for (int dx = 0; dx < size; dx++, xBase += uPlane)
+            {
+                nuint r = xBase;
+                for (int dy = 0; dy < size; dy++, r += uWpr)
+                    Unsafe.Add(ref occRef, r) |= zMask;
+            }
+            return;
+        }
+
+        // size >= 128: whole ulong words along Z!
+        int wStart = bz >> 6;
+        int wCount = size >> 6;
+        for (int dx = 0; dx < size; dx++)
+        {
+            int xBase = (bx + dx) * planeWords;
+            for (int dy = 0; dy < size; dy++)
+            {
+                nuint rowBase = (nuint)(uint)(xBase + (by + dy) * wordsPerRow + wStart);
+                for (int w = 0; w < wCount; w++)
+                    Unsafe.Add(ref occRef, rowBase + (nuint)(uint)w) = ulong.MaxValue;
+            }
+        }
+    }
+
+    // Stage 3: Pruned 2-Level-Per-Step Octree -> Tree64 Shell Emission masked by shell[]!
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeShellRoot(
+        ReadOnlySpan<byte> body,
+        int rootOffset,
+        int levels,
+        int side,
+        int wordsPerRow,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if ((levels & 1) == 0)
+            return BuildOctreeShellPairNode(body, rootOffset, levels, 0, 0, 0, side, wordsPerRow, ref shRef, ref scratch);
+
+        Span<T> rootVals = stackalloc T[8];
+        Span<uint> rootDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[8];
+        Span<T> leafValues = stackalloc T[64];
+        byte rootUniform = DecodeOctreeNode(body, rootOffset, rootVals, rootDists);
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        var slots = Tree64LookupTables.OddRootSlots;
+        int half = side >> 1;
+        int childOctLevel = levels - 1;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int b = slots[o];
+            int nx = (o >> 2) != 0 ? half : 0;
+            int ny = ((o >> 1) & 1) != 0 ? half : 0;
+            int nz = (o & 1) != 0 ? half : 0;
+
+            SubtreeOutcome outcome;
+            if ((rootUniform & (1 << o)) != 0)
+            {
+                if (IsZero(in rootVals[o])) continue;
+                outcome = BuildUniformMaskedSubtree(in rootVals[o], nx, ny, nz, childOctLevel - 2, side, wordsPerRow, ref shRef, ref scratch);
+            }
+            else
+            {
+                int childOffset = rootOffset - (int)rootDists[o];
+                outcome = BuildOctreeShellPairNode(body, childOffset, childOctLevel, nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch);
+            }
+
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.OddRootActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeShellPairNode(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int octLevel,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if (octLevel == 2)
+            return BuildOctreeShellLeaf4(body, nodeOffset, bx, by, bz, side, wordsPerRow, ref shRef, ref scratch);
+
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<int> childOffsets = stackalloc int[64];
+        Span<T> uniformChildVals = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        Span<uint> gDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        byte pUniform = DecodeOctreeNode(body, nodeOffset, pVals, pDists);
+
+        ulong branchMask = 0UL;
+        ulong uniformSolidMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                if (!IsZero(in v))
+                {
+                    uniformSolidMask |= octMasks[o];
+                    uniformChildVals[bBase] = v;
+                    uniformChildVals[bBase + 1] = v;
+                    uniformChildVals[bBase + 4] = v;
+                    uniformChildVals[bBase + 5] = v;
+                    uniformChildVals[bBase + 16] = v;
+                    uniformChildVals[bBase + 17] = v;
+                    uniformChildVals[bBase + 20] = v;
+                    uniformChildVals[bBase + 21] = v;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    if ((gUniform & (1 << g)) != 0)
+                    {
+                        if (!IsZero(in gVals[g]))
+                        {
+                            uniformSolidMask |= 1UL << b;
+                            uniformChildVals[b] = gVals[g];
+                        }
+                    }
+                    else
+                    {
+                        branchMask |= 1UL << b;
+                        childOffsets[b] = cOff - (int)gDists[g];
+                    }
+                }
+            }
+        }
+
+        ulong active = branchMask | uniformSolidMask;
+        if (active == 0UL)
+            return SubtreeOutcome.Empty;
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        int nextOctLevel = octLevel - 2;
+        int childSide = 1 << nextOctLevel;
+
+        // Walk active slots in strictly ascending 0..63 order!
+        ulong rem = active;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            ulong bit = 1UL << b;
+            rem &= rem - 1UL;
+
+            int nx = bx + ((b >> 4) & 3) * childSide;
+            int ny = by + ((b >> 2) & 3) * childSide;
+            int nz = bz + (b & 3) * childSide;
+
+            SubtreeOutcome outcome;
+            if ((branchMask & bit) != 0UL)
+            {
+                outcome = nextOctLevel == 2
+                    ? BuildOctreeShellLeaf4(body, childOffsets[b], nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch)
+                    : BuildOctreeShellPairNode(body, childOffsets[b], nextOctLevel, nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch);
+            }
+            else
+            {
+                outcome = BuildUniformMaskedSubtree(in uniformChildVals[b], nx, ny, nz, nextOctLevel - 2, side, wordsPerRow, ref shRef, ref scratch);
+            }
+
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= bit;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= bit;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+    // Bottom 4x4x4 Octree Shell leaf: checks shellMask FIRST — skips ~90% of octree leaves without decoding a single byte!
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeShellLeaf4(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        ulong shellMask = ReadBrickMask4x4x4(ref shRef, bx, by, bz, side, wordsPerRow);
+        if (shellMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        byte pUniform = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
+
+        if (!BitConverter.IsLittleEndian || (uint)(body.Length - cursor) < 8u)
+            return BuildOctreeShellLeaf4Slow(body, nodeOffset, pUniform, shellMask, ref scratch);
+
+        ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+        if ((packed & 0x8080808080808080UL) != 0UL)
+            return BuildOctreeShellLeaf4Slow(body, nodeOffset, pUniform, shellMask, ref scratch);
+
+        Span<T> slotValues = stackalloc T[64];
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++, packed >>= 8)
+        {
+            ulong octShell = shellMask & octMasks[o];
+            if (octShell == 0UL)
+                continue;
+
+            byte tok = (byte)packed;
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                if (Unsafe.SizeOf<T>() == 1)
+                {
+                    ushort pair = (ushort)(tok | (tok << 8));
+                    ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+                    Unsafe.WriteUnaligned(ref bRef, pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), pair);
+                }
+                else
+                {
+                    T v = FromSingleByteOctree(tok);
+                    ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                    dstSlot = v;
+                    Unsafe.Add(ref dstSlot, 1) = v;
+                    Unsafe.Add(ref dstSlot, 4) = v;
+                    Unsafe.Add(ref dstSlot, 5) = v;
+                    Unsafe.Add(ref dstSlot, 16) = v;
+                    Unsafe.Add(ref dstSlot, 17) = v;
+                    Unsafe.Add(ref dstSlot, 20) = v;
+                    Unsafe.Add(ref dstSlot, 21) = v;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - tok;
+                int gCursor = cOff + 1;
+                if ((uint)(body.Length - gCursor) >= 8u)
+                {
+                    ulong gPacked = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)gCursor));
+                    if ((gPacked & 0x8080808080808080UL) == 0UL)
+                    {
+                        if (Unsafe.SizeOf<T>() == 1)
+                        {
+                            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+                            Unsafe.WriteUnaligned(ref bRef, (ushort)gPacked);
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), (ushort)(gPacked >> 16));
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), (ushort)(gPacked >> 32));
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), (ushort)(gPacked >> 48));
+                        }
+                        else
+                        {
+                            ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                            dstSlot = FromSingleByteOctree((byte)gPacked);
+                            Unsafe.Add(ref dstSlot, 1) = FromSingleByteOctree((byte)(gPacked >> 8));
+                            Unsafe.Add(ref dstSlot, 4) = FromSingleByteOctree((byte)(gPacked >> 16));
+                            Unsafe.Add(ref dstSlot, 5) = FromSingleByteOctree((byte)(gPacked >> 24));
+                            Unsafe.Add(ref dstSlot, 16) = FromSingleByteOctree((byte)(gPacked >> 32));
+                            Unsafe.Add(ref dstSlot, 17) = FromSingleByteOctree((byte)(gPacked >> 40));
+                            Unsafe.Add(ref dstSlot, 20) = FromSingleByteOctree((byte)(gPacked >> 48));
+                            Unsafe.Add(ref dstSlot, 21) = FromSingleByteOctree((byte)(gPacked >> 56));
+                        }
+                        continue;
+                    }
+                }
+                DecodeLeaf8IntoSlotsMaskedSlow(body, gCursor, bBase, octShell, ref slotRef);
+            }
+        }
+
+        return FinalizeOctreeLeaf4(shellMask, slotValues, ref scratch);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DecodeLeaf8IntoSlotsMaskedSlow(ReadOnlySpan<byte> body, int gCursor, int bBase, ulong octShell, ref T slotRef)
+    {
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        for (int g = 0; g < 8; g++)
+        {
+            if (!TryReadOctreeValue(body, ref gCursor, out T v))
+                throw new FormatException("The source octree encoding is malformed.");
+            int b = bBase + gOffsets[g];
+            if ((octShell & (1UL << b)) != 0UL)
+                Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static SubtreeOutcome BuildOctreeShellLeaf4Slow(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        byte pUniform,
+        ulong shellMask,
+        ref TopDownScratch scratch)
+    {
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<T> slotValues = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        DecodeOctreeNodeSlow(body, nodeOffset + 1, pUniform, pVals, pDists);
+
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            ulong octShell = shellMask & octMasks[o];
+            if (octShell == 0UL) continue;
+
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                ulong remOct = octShell;
+                while (remOct != 0UL)
+                {
+                    int b = Tree64BitOps.TrailingZeroCount(remOct);
+                    slotValues[b] = v;
+                    remOct &= remOct - 1UL;
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                DecodeOctreeLeaf8(body, cOff, gVals);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    if ((octShell & (1UL << b)) != 0UL)
+                        slotValues[b] = gVals[g];
+                }
+            }
+        }
+
+        return FinalizeOctreeLeaf4(shellMask, slotValues, ref scratch);
+    }
+
+    // Emits a Tree64 subtree for a uniform solid region masked by shell[] (never touches octree bytes!).
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildUniformMaskedSubtree(
+        in T val,
+        int bx, int by, int bz,
+        int childShift,
+        int side, int wordsPerRow,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if (childShift == 0)
+        {
+            ulong shellMask = ReadBrickMask4x4x4(ref shRef, bx, by, bz, side, wordsPerRow);
+            if (shellMask == 0UL)
+                return SubtreeOutcome.Empty;
+            if (shellMask == ulong.MaxValue)
+                return SubtreeOutcome.Uniform(val);
+
+            int count = Tree64BitOps.PopCount(shellMask);
+            ref T dst = ref scratch.ReserveValues(count, out uint fvIdx);
+            MemoryMarshal.CreateSpan(ref dst, count).Fill(val);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, shellMask, 0u, fvIdx));
+        }
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        int step = 1 << childShift;
+        int nextShift = childShift - 2;
+        int b = 0;
+
+        for (int cx = 0; cx < 4; cx++)
+        {
+            int nx = bx + cx * step;
+            for (int cy = 0; cy < 4; cy++)
+            {
+                int ny = by + cy * step;
+                for (int cz = 0; cz < 4; cz++, b++)
+                {
+                    int nz = bz + cz * step;
+                    var outcome = BuildUniformMaskedSubtree(in val, nx, ny, nz, nextShift, side, wordsPerRow, ref shRef, ref scratch);
+                    if (outcome.Kind == SubtreeKind.Node)
+                    {
+                        subMask |= 1UL << b;
+                        readyChildren[readyChildCount++] = outcome.Node;
+                    }
+                    else if (outcome.Kind == SubtreeKind.Uniform)
+                    {
+                        leafMask |= 1UL << b;
+                        leafValues[b] = outcome.UniformValue;
+                    }
+                }
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+}
