@@ -124,15 +124,14 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T Get(int x, int y, int z, out int lodLevel)
     {
-        if (!IsValid)
-            throw new InvalidOperationException("The Tree64Span view is uninitialized.");
-        int side = 1 << _levels;
-        if ((uint)(x | y | z) >= (uint)side)
-            throw new ArgumentOutOfRangeException(nameof(x), "Coordinates are outside the volume.");
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if ((uint)(x | y | z) >= (uint)(1 << _levels))
+            Tree64ThrowHelper.ThrowCoordsOutOfRange();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
-            throw new FormatException("The Tree64 encoding is malformed.");
+            Tree64ThrowHelper.ThrowMalformed();
 
-        return Tree64Codec<T>.GetTrusted(_data, _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
+        return Tree64Codec<T>.GetTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
     }
 
     /// <summary>Gets the stored leaf LOD level at <c>(x, y, z)</c> and outputs its value.</summary>
@@ -159,10 +158,10 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     /// <summary>Expands the tree into a dense buffer in the requested axis or Morton layout (requires <c>Levels &lt;= 9</c>).</summary>
     public void CopyTo(Span<T> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear)
     {
-        if (!IsValid)
-            throw new InvalidOperationException("The Tree64Span view is uninitialized.");
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
-            throw new FormatException("The Tree64 encoding is malformed.");
+            Tree64ThrowHelper.ThrowMalformed();
         Tree64Codec<T>.CopyTo(_data, _levels, _kind, _valuesByteOffset, destination, layout);
     }
 
@@ -170,12 +169,13 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     /// Casts a ray in voxel coordinates (<c>[0, SideLength)^3</c>) through the sparse 64-tree using hierarchical DDA,
     /// skipping empty <c>4^k</c> regions in O(1) and stopping at the first non-zero fine or coarse-LOD leaf.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Tree64RayHit<T> hit)
     {
-        if (!IsValid)
-            throw new InvalidOperationException("The Tree64Span view is uninitialized.");
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
-            throw new FormatException("The Tree64 encoding is malformed.");
+            Tree64ThrowHelper.ThrowMalformed();
         return Tree64Codec<T>.Raycast(_data, _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
     }
 }

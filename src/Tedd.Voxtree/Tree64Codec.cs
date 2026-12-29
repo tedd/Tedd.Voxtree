@@ -26,8 +26,16 @@ internal static class Tree64BitOps
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static int PopCountPrefix(ulong mask, int bit) =>
-        PopCount(mask & ((1UL << bit) - 1UL));
+    internal static int PopCountPrefix(ulong mask, int bit)
+    {
+#if NET10_0_OR_GREATER
+        if (Bmi2.X64.IsSupported)
+            return BitOperations.PopCount(Bmi2.X64.ZeroHighBits(mask, (ulong)(uint)bit));
+        return BitOperations.PopCount(mask & ((1UL << bit) - 1UL));
+#else
+        return PopCount(mask & ((1UL << bit) - 1UL));
+#endif
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int TrailingZeroCount(ulong value)
@@ -40,6 +48,29 @@ internal static class Tree64BitOps
         return PopCount(isolated - 1UL);
 #endif
     }
+}
+
+internal static class Tree64ThrowHelper
+{
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static void ThrowNotBuilt() =>
+        throw new InvalidOperationException("The Tree64 instance has not been built.");
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static void ThrowSpanUninitialized() =>
+        throw new InvalidOperationException("The Tree64Span view is uninitialized.");
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static void ThrowCoordsOutOfRange() =>
+        throw new ArgumentOutOfRangeException("x", "Coordinates are outside the volume.");
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static void ThrowMalformed() =>
+        throw new FormatException("The Tree64 encoding is malformed.");
 }
 
 internal static class Tree64Codec
@@ -206,17 +237,18 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static T ReadValueUnchecked(ReadOnlySpan<byte> data, uint valuesByteOffset, uint index)
+    internal static T ReadValueUnchecked(ref byte dataRef, uint valuesByteOffset, uint index)
     {
-        int offset = (int)valuesByteOffset + (int)index * ValueSize;
+        nuint offset = (nuint)valuesByteOffset + (nuint)index * (nuint)ValueSize;
         if (BitConverter.IsLittleEndian || ValueSize == 1)
-        {
-            return Unsafe.ReadUnaligned<T>(
-                ref Unsafe.Add(ref MemoryMarshal.GetReference(data), offset));
-        }
+            return Unsafe.ReadUnaligned<T>(ref Unsafe.Add(ref dataRef, offset));
 
-        return ReadValueBigEndian(data.Slice(offset, ValueSize));
+        return ReadValueBigEndian(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref dataRef, offset), ValueSize));
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T ReadValueUnchecked(ReadOnlySpan<byte> data, uint valuesByteOffset, uint index) =>
+        ReadValueUnchecked(ref MemoryMarshal.GetReference(data), valuesByteOffset, index);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static T ReadValueBigEndian(ReadOnlySpan<byte> slice)
@@ -501,54 +533,130 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int x,
         int y,
         int z,
+        out int lodLevel) =>
+        GetTrusted(ref MemoryMarshal.GetReference(data), levels, kind, valuesOffset, x, y, z, out lodLevel);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T GetTrusted(
+        ref byte dataRef,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        int x,
+        int y,
+        int z,
         out int lodLevel)
     {
-        switch (kind)
+        if (kind == Tree64StorageKind.Tree)
+            return GetTreeTrusted(ref dataRef, levels, valuesOffset, (uint)x, (uint)y, (uint)z, out lodLevel);
+        return GetNonTreeTrusted(ref dataRef, levels, kind, valuesOffset, x, y, z, out lodLevel);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T GetTreeTrusted(
+        ref byte dataRef,
+        int levels,
+        uint valuesOffset,
+        uint ux,
+        uint uy,
+        uint uz,
+        out int lodLevel)
+    {
+        nuint nodeByteOffset = Tree64Codec.HeaderSize;
+        int s = Tree64Codec.RootShift(levels);
+        if (BitConverter.IsLittleEndian)
         {
-            case Tree64StorageKind.Empty:
-                lodLevel = levels;
-                return default;
-
-            case Tree64StorageKind.Uniform:
-                lodLevel = levels;
-                return ReadValueUnchecked(data, valuesOffset, 0);
-
-            case Tree64StorageKind.Dense:
+            while (true)
             {
-                lodLevel = 0;
-                int side = 1 << levels;
-                uint idx = (uint)((x * side + y) * side + z);
-                return ReadValueUnchecked(data, valuesOffset, idx);
-            }
+                ref byte nodeRef = ref Unsafe.Add(ref dataRef, nodeByteOffset);
+                ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nodeRef);
+                int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
+                ulong bit = 1UL << b;
 
-            default:
-            {
-                uint nodeIndex = 0;
-                int s = Tree64Codec.RootShift(levels);
-                while (true)
+                if ((childMask & bit) != 0UL)
                 {
-                    Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
-                    int b = (((x >> s) & 3) << 4) | (((y >> s) & 3) << 2) | ((z >> s) & 3);
-                    ulong bit = 1UL << b;
-
-                    if ((node.ChildMask & bit) != 0)
-                    {
-                        nodeIndex = node.FirstChildIndex + (uint)Tree64BitOps.PopCountPrefix(node.ChildMask, b);
-                        s -= 2;
-                        continue;
-                    }
-
-                    lodLevel = s;
-                    if ((node.LeafMask & bit) != 0)
-                    {
-                        uint valIdx = node.FirstValueIndex + (uint)Tree64BitOps.PopCountPrefix(node.LeafMask, b);
-                        return ReadValueUnchecked(data, valuesOffset, valIdx);
-                    }
-
-                    return default;
+                    uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 16));
+                    uint childIdx = firstChild + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
+                    nodeByteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)childIdx * Tree64Node.ByteSize;
+                    s -= 2;
+                    continue;
                 }
+
+                lodLevel = s;
+                ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nodeRef, 8));
+                if ((leafMask & bit) != 0UL)
+                {
+                    uint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 20));
+                    uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b);
+                    return ReadValueUnchecked(ref dataRef, valuesOffset, valIdx);
+                }
+
+                return default;
             }
         }
+
+        return GetTreeTrustedBigEndian(ref dataRef, levels, valuesOffset, (int)ux, (int)uy, (int)uz, out lodLevel);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T GetTreeTrustedBigEndian(
+        ref byte dataRef, int levels, uint valuesOffset, int x, int y, int z, out int lodLevel)
+    {
+        uint nodeIndex = 0;
+        int s = Tree64Codec.RootShift(levels);
+        while (true)
+        {
+            int byteOffset = Tree64Codec.HeaderSize + (int)nodeIndex * Tree64Node.ByteSize;
+            var slice = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref dataRef, byteOffset), Tree64Node.ByteSize);
+            ulong childMask = BinaryPrimitives.ReadUInt32LittleEndian(slice)
+                | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(4, 4)) << 32);
+            int b = (((x >> s) & 3) << 4) | (((y >> s) & 3) << 2) | ((z >> s) & 3);
+            ulong bit = 1UL << b;
+            if ((childMask & bit) != 0UL)
+            {
+                uint firstChild = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(16, 4));
+                nodeIndex = firstChild + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
+                s -= 2;
+                continue;
+            }
+            lodLevel = s;
+            ulong leafMask = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(8, 4))
+                | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(12, 4)) << 32);
+            if ((leafMask & bit) != 0UL)
+            {
+                uint firstVal = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(20, 4));
+                uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b);
+                return ReadValueUnchecked(ref dataRef, valuesOffset, valIdx);
+            }
+            return default;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T GetNonTreeTrusted(
+        ref byte dataRef,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        int x,
+        int y,
+        int z,
+        out int lodLevel)
+    {
+        if (kind == Tree64StorageKind.Empty)
+        {
+            lodLevel = levels;
+            return default;
+        }
+        if (kind == Tree64StorageKind.Uniform)
+        {
+            lodLevel = levels;
+            return ReadValueUnchecked(ref dataRef, valuesOffset, 0);
+        }
+        lodLevel = 0;
+        int side = 1 << levels;
+        uint idx = (uint)((x * side + y) * side + z);
+        return ReadValueUnchecked(ref dataRef, valuesOffset, idx);
     }
 
     private struct TopDownScratch
