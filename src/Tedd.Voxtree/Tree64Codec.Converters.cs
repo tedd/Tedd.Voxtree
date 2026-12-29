@@ -79,17 +79,25 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (source.Length != expectedCount)
             throw new ArgumentException($"Expected {expectedCount} values for levels={levels}.", nameof(source));
 
-        if (minLeafLevel > 0)
-        {
-            fixed (T* ptr = source)
-            {
-                var sampler = new DenseSampler(ptr, levels, layout, minLeafLevel);
-                return BuildTopDownOwned(levels, ref sampler);
-            }
-        }
-
         if (levels == 0)
             return BuildUniformOwned(source[0], 0);
+
+        int rootShift = Tree64Codec.RootShift(levels);
+        int stopShift = minLeafLevel <= 1 ? 0 : Math.Min(rootShift, minLeafLevel & ~1);
+        if (stopShift > 0)
+        {
+            int effLevels = levels - stopShift;
+            var lodScratch = new TopDownScratch(InitialNodeCapacity(effLevels), InitialValueCapacity(effLevels));
+            try
+            {
+                var root = BuildDenseCoarseLodRoot(source, levels, layout, stopShift, ref lodScratch);
+                return FinalizeOwned(ref lodScratch, levels, in root);
+            }
+            finally
+            {
+                lodScratch.Dispose();
+            }
+        }
 
         if (ShouldUseParallel(levels))
         {
@@ -130,17 +138,25 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (MemoryMarshal.AsBytes(source).Overlaps(destination))
             throw new ArgumentException("Destination buffer must not overlap source values.", nameof(destination));
 
-        if (minLeafLevel > 0)
-        {
-            fixed (T* ptr = source)
-            {
-                var sampler = new DenseSampler(ptr, levels, layout, minLeafLevel);
-                return TryBuildTopDown(levels, ref sampler, destination, out bytesWritten);
-            }
-        }
-
         if (levels == 0)
             return TryBuildUniform(source[0], 0, destination, out bytesWritten);
+
+        int rootShift = Tree64Codec.RootShift(levels);
+        int stopShift = minLeafLevel <= 1 ? 0 : Math.Min(rootShift, minLeafLevel & ~1);
+        if (stopShift > 0)
+        {
+            int effLevels = levels - stopShift;
+            var lodScratch = new TopDownScratch(InitialNodeCapacity(effLevels), InitialValueCapacity(effLevels));
+            try
+            {
+                var root = BuildDenseCoarseLodRoot(source, levels, layout, stopShift, ref lodScratch);
+                return FinalizeTry(ref lodScratch, levels, in root, destination, out bytesWritten);
+            }
+            finally
+            {
+                lodScratch.Dispose();
+            }
+        }
 
         if (ShouldUseParallel(levels))
             return ExecuteDenseFullParallel(source, levels, layout, destination, out bytesWritten, out _, allocateOwned: false);
@@ -226,6 +242,226 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         var strides = new LinearStrides(layout, side);
         return BuildStridedNode(ref srcRef, 0, in strides, rootShift, rootMask, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildDenseCoarseLodRoot(
+        ReadOnlySpan<T> source,
+        int levels,
+        DenseVoxelLayout layout,
+        int stopShift,
+        ref TopDownScratch scratch)
+    {
+        ref T srcRef = ref MemoryMarshal.GetReference(source);
+        int side = 1 << levels;
+        int rootShift = Tree64Codec.RootShift(levels);
+        int effShift = rootShift - stopShift;
+        ulong rootMask = Tree64Codec.RootActiveMask(levels);
+
+        if (layout == DenseVoxelLayout.Morton)
+        {
+            int strideShift = stopShift * 3;
+            return BuildMortonCoarseNode(ref srcRef, 0, effShift, rootMask, strideShift, ref scratch);
+        }
+
+        var baseStrides = new LinearStrides(layout, side);
+        int sx = baseStrides.X << stopShift;
+        int sy = baseStrides.Y << stopShift;
+        int sz = baseStrides.Z << stopShift;
+        return BuildStridedCoarseNode(ref srcRef, 0, sx, sy, sz, effShift, rootMask, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildStridedCoarseNode(
+        ref T srcRef,
+        int baseOffset,
+        int sx,
+        int sy,
+        int sz,
+        int effShift,
+        ulong activeMask,
+        ref TopDownScratch scratch)
+    {
+        if (effShift == 0)
+        {
+            if (activeMask == Tree64Codec.FullActiveMask)
+            {
+                Span<T> buf = stackalloc T[64];
+                T first = Unsafe.Add(ref srcRef, (nuint)(uint)baseOffset);
+                bool allSame = true;
+                ulong leafMask = 0UL;
+                int nonZero = 0;
+                int b = 0;
+                for (int x = 0; x < 4; x++)
+                {
+                    int ox = baseOffset + x * sx;
+                    for (int y = 0; y < 4; y++)
+                    {
+                        int oxy = ox + y * sy;
+                        for (int z = 0; z < 4; z++, b++)
+                        {
+                            T v = Unsafe.Add(ref srcRef, (nuint)(uint)(oxy + z * sz));
+                            if (!AreEqual(in v, in first)) allSame = false;
+                            if (!IsZero(in v)) { leafMask |= 1UL << b; buf[nonZero++] = v; }
+                        }
+                    }
+                }
+                if (leafMask == 0UL) return SubtreeOutcome.Empty;
+                if (allSame) return SubtreeOutcome.Uniform(first);
+                return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, scratch.AppendValues(buf.Slice(0, nonZero))));
+            }
+
+            Span<T> oddBuf = stackalloc T[8];
+            var slots = Tree64LookupTables.OddRootSlots;
+            T firstOdd = Unsafe.Add(ref srcRef, (nuint)(uint)baseOffset);
+            bool allSameOdd = true;
+            ulong oddLeafMask = 0UL;
+            int oddNonZero = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                int b = slots[i];
+                int off = baseOffset + ((b >> 4) & 3) * sx + ((b >> 2) & 3) * sy + (b & 3) * sz;
+                T v = Unsafe.Add(ref srcRef, (nuint)(uint)off);
+                if (!AreEqual(in v, in firstOdd)) allSameOdd = false;
+                if (!IsZero(in v)) { oddLeafMask |= 1UL << b; oddBuf[oddNonZero++] = v; }
+            }
+            if (oddLeafMask == 0UL) return SubtreeOutcome.Empty;
+            if (allSameOdd) return SubtreeOutcome.Uniform(firstOdd);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, oddLeafMask, 0u, scratch.AppendValues(oddBuf.Slice(0, oddNonZero))));
+        }
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMaskNode = 0UL;
+        int stepX = sx << effShift;
+        int stepY = sy << effShift;
+        int stepZ = sz << effShift;
+        int nextShift = effShift - 2;
+
+        if (activeMask == Tree64Codec.FullActiveMask)
+        {
+            int b = 0;
+            for (int cx = 0; cx < 4; cx++)
+            {
+                int ox = baseOffset + cx * stepX;
+                for (int cy = 0; cy < 4; cy++)
+                {
+                    int oxy = ox + cy * stepY;
+                    for (int cz = 0; cz < 4; cz++, b++)
+                    {
+                        var outcome = BuildStridedCoarseNode(ref srcRef, oxy + cz * stepZ, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask, ref scratch);
+                        if (outcome.Kind == SubtreeKind.Node) { subMask |= 1UL << b; readyChildren[readyChildCount++] = outcome.Node; }
+                        else if (outcome.Kind == SubtreeKind.Uniform) { leafMaskNode |= 1UL << b; leafValues[b] = outcome.UniformValue; }
+                    }
+                }
+            }
+        }
+        else
+        {
+            var oddSlots = Tree64LookupTables.OddRootSlots;
+            for (int i = 0; i < 8; i++)
+            {
+                int b = oddSlots[i];
+                int off = baseOffset + ((b >> 4) & 3) * stepX + ((b >> 2) & 3) * stepY + (b & 3) * stepZ;
+                var outcome = BuildStridedCoarseNode(ref srcRef, off, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask, ref scratch);
+                if (outcome.Kind == SubtreeKind.Node) { subMask |= 1UL << b; readyChildren[readyChildCount++] = outcome.Node; }
+                else if (outcome.Kind == SubtreeKind.Uniform) { leafMaskNode |= 1UL << b; leafValues[b] = outcome.UniformValue; }
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMaskNode, activeMask, readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildMortonCoarseNode(
+        ref T srcRef,
+        int mortonBase,
+        int effShift,
+        ulong activeMask,
+        int strideShift,
+        ref TopDownScratch scratch)
+    {
+        if (effShift == 0)
+        {
+            if (activeMask == Tree64Codec.FullActiveMask)
+            {
+                Span<T> buf = stackalloc T[64];
+                var t2m = Tree64LookupTables.Tree64ToMorton64;
+                T first = Unsafe.Add(ref srcRef, (nuint)(uint)mortonBase);
+                bool allSame = true;
+                ulong leafMask = 0UL;
+                int nonZero = 0;
+                for (int b = 0; b < 64; b++)
+                {
+                    T v = Unsafe.Add(ref srcRef, (nuint)(uint)(mortonBase + ((int)t2m[b] << strideShift)));
+                    if (!AreEqual(in v, in first)) allSame = false;
+                    if (!IsZero(in v)) { leafMask |= 1UL << b; buf[nonZero++] = v; }
+                }
+                if (leafMask == 0UL) return SubtreeOutcome.Empty;
+                if (allSame) return SubtreeOutcome.Uniform(first);
+                return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, scratch.AppendValues(buf.Slice(0, nonZero))));
+            }
+
+            Span<T> oddBuf = stackalloc T[8];
+            var slots = Tree64LookupTables.OddRootSlots;
+            var oddM = Tree64LookupTables.OddRootMorton;
+            T firstOdd = Unsafe.Add(ref srcRef, (nuint)(uint)mortonBase);
+            bool allSameOdd = true;
+            ulong oddLeafMask = 0UL;
+            int oddNonZero = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                T v = Unsafe.Add(ref srcRef, (nuint)(uint)(mortonBase + ((int)oddM[i] << strideShift)));
+                if (!AreEqual(in v, in firstOdd)) allSameOdd = false;
+                if (!IsZero(in v)) { oddLeafMask |= 1UL << slots[i]; oddBuf[oddNonZero++] = v; }
+            }
+            if (oddLeafMask == 0UL) return SubtreeOutcome.Empty;
+            if (allSameOdd) return SubtreeOutcome.Uniform(firstOdd);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, oddLeafMask, 0u, scratch.AppendValues(oddBuf.Slice(0, oddNonZero))));
+        }
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMaskNode = 0UL;
+        int subVoxelShift = effShift * 3 + strideShift;
+        int nextShift = effShift - 2;
+
+        if (activeMask == Tree64Codec.FullActiveMask)
+        {
+            var t2m = Tree64LookupTables.Tree64ToMorton64;
+            for (int b = 0; b < 64; b++)
+            {
+                int childMorton = mortonBase + ((int)t2m[b] << subVoxelShift);
+                var outcome = BuildMortonCoarseNode(ref srcRef, childMorton, nextShift, Tree64Codec.FullActiveMask, strideShift, ref scratch);
+                if (outcome.Kind == SubtreeKind.Node) { subMask |= 1UL << b; readyChildren[readyChildCount++] = outcome.Node; }
+                else if (outcome.Kind == SubtreeKind.Uniform) { leafMaskNode |= 1UL << b; leafValues[b] = outcome.UniformValue; }
+            }
+        }
+        else
+        {
+            var oddSlots = Tree64LookupTables.OddRootSlots;
+            var oddMorton = Tree64LookupTables.OddRootMorton;
+            for (int i = 0; i < 8; i++)
+            {
+                int b = oddSlots[i];
+                int childMorton = mortonBase + ((int)oddMorton[i] << subVoxelShift);
+                var outcome = BuildMortonCoarseNode(ref srcRef, childMorton, nextShift, Tree64Codec.FullActiveMask, strideShift, ref scratch);
+                if (outcome.Kind == SubtreeKind.Node) { subMask |= 1UL << b; readyChildren[readyChildCount++] = outcome.Node; }
+                else if (outcome.Kind == SubtreeKind.Uniform) { leafMaskNode |= 1UL << b; leafValues[b] = outcome.UniformValue; }
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMaskNode, activeMask, readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
     }
 
 #if NET10_0_OR_GREATER

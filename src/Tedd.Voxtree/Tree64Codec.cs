@@ -857,27 +857,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return BuildUniformOwned(val0, 0);
         }
 
-        var scratch = new TopDownScratch(initialNodes: 64, initialValues: 512);
+        var scratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels));
         try
         {
             var root = BuildSubtreeTopDown(
                 ref sampler, ref scratch, 0, 0, 0,
                 Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels));
 
-            if (root.Kind == SubtreeKind.Empty)
-                return BuildUniformOwned(default, levels);
-            if (root.Kind == SubtreeKind.Uniform)
-                return BuildUniformOwned(root.UniformValue, levels);
-
-            scratch.Nodes[0] = root.Node;
-            int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
-#if NET10_0_OR_GREATER
-            var encoded = GC.AllocateUninitializedArray<byte>(totalBytes);
-#else
-            var encoded = new byte[totalBytes];
-#endif
-            SerializeScratch(ref scratch, levels, valuesOffset, encoded);
-            return encoded;
+            return FinalizeOwned(ref scratch, levels, in root);
         }
         finally
         {
@@ -904,26 +891,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return TryBuildUniform(val0, 0, destination, out bytesWritten);
         }
 
-        var scratch = new TopDownScratch(initialNodes: 64, initialValues: 512);
+        var scratch = new TopDownScratch(InitialNodeCapacity(levels), InitialValueCapacity(levels));
         try
         {
             var root = BuildSubtreeTopDown(
                 ref sampler, ref scratch, 0, 0, 0,
                 Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels));
 
-            if (root.Kind == SubtreeKind.Empty)
-                return TryBuildUniform(default, levels, destination, out bytesWritten);
-            if (root.Kind == SubtreeKind.Uniform)
-                return TryBuildUniform(root.UniformValue, levels, destination, out bytesWritten);
-
-            scratch.Nodes[0] = root.Node;
-            int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
-            if (destination.Length < totalBytes)
-                return false;
-
-            SerializeScratch(ref scratch, levels, valuesOffset, destination.Slice(0, totalBytes));
-            bytesWritten = totalBytes;
-            return true;
+            return FinalizeTry(ref scratch, levels, in root, destination, out bytesWritten);
         }
         finally
         {
@@ -973,6 +948,71 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildLeafTopDown<TSampler>(
+        ref TSampler sampler,
+        ref TopDownScratch scratch,
+        int baseX,
+        int baseY,
+        int baseZ,
+        ulong activeMask)
+        where TSampler : struct, ITree64Sampler<T>
+    {
+        Span<T> slotValues = stackalloc T[64];
+        sampler.ClassifyNode(baseX, baseY, baseZ, 0, activeMask, out _, out ulong leafMask, slotValues);
+
+        leafMask &= activeMask;
+        if (leafMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        int maxCount = Tree64BitOps.PopCount(leafMask);
+        int savedValCount = scratch.ValueCount;
+        ref T dst = ref scratch.ReserveValues(maxCount, out uint firstValIdx);
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+
+        nuint outIdx = 0;
+        T firstVal = default;
+        bool allSame = true;
+        ulong rem = leafMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            T v = Unsafe.Add(ref slotRef, (nuint)(uint)b);
+            if (IsZero(in v))
+            {
+                leafMask &= ~(1UL << b);
+            }
+            else
+            {
+                if (outIdx == 0)
+                    firstVal = v;
+                else if (allSame && !AreEqual(in v, in firstVal))
+                    allSame = false;
+                Unsafe.Add(ref dst, outIdx++) = v;
+            }
+            rem &= rem - 1UL;
+        }
+
+        if (outIdx == 0)
+        {
+            scratch.ValueCount = savedValCount;
+            return SubtreeOutcome.Empty;
+        }
+        if (leafMask == activeMask && allSame)
+        {
+            scratch.ValueCount = savedValCount;
+            return SubtreeOutcome.Uniform(firstVal);
+        }
+
+        scratch.ValueCount = savedValCount + (int)outIdx;
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstValIdx));
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static SubtreeOutcome BuildSubtreeTopDown<TSampler>(
         ref TSampler sampler,
         ref TopDownScratch scratch,
@@ -983,20 +1023,21 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ulong activeMask)
         where TSampler : struct, ITree64Sampler<T>
     {
+        if (childShift == 0)
+            return BuildLeafTopDown(ref sampler, ref scratch, baseX, baseY, baseZ, activeMask);
+
         Span<T> slotValues = stackalloc T[64];
         sampler.ClassifyNode(baseX, baseY, baseZ, childShift, activeMask, out ulong subMask, out ulong leafMask, slotValues);
 
         subMask &= activeMask;
         leafMask &= activeMask & ~subMask;
-        if (childShift == 0)
-            subMask = 0;
 
-        // Clear any leaf bit whose written value is actually zero / default(T).
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
         ulong checkLeaves = leafMask;
-        while (checkLeaves != 0)
+        while (checkLeaves != 0UL)
         {
             int b = Tree64BitOps.TrailingZeroCount(checkLeaves);
-            if (IsZero(in slotValues[b]))
+            if (IsZero(in Unsafe.Add(ref slotRef, (nuint)(uint)b)))
                 leafMask &= ~(1UL << b);
             checkLeaves &= checkLeaves - 1UL;
         }
@@ -1004,11 +1045,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
         int readyChildCount = 0;
 
-        if (subMask != 0)
+        if (subMask != 0UL)
         {
             ulong remainingSub = subMask;
             int step = 1 << childShift;
-            while (remainingSub != 0)
+            int nextShift = childShift - 2;
+            while (remainingSub != 0UL)
             {
                 int b = Tree64BitOps.TrailingZeroCount(remainingSub);
                 ulong bit = 1UL << b;
@@ -1018,129 +1060,29 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 int cy = baseY + ((b >> 2) & 3) * step;
                 int cz = baseZ + (b & 3) * step;
 
-                var subOutcome = BuildSubtreeTopDown(
-                    ref sampler, ref scratch, cx, cy, cz, childShift - 2, Tree64Codec.FullActiveMask);
+                var subOutcome = nextShift == 0
+                    ? BuildLeafTopDown(ref sampler, ref scratch, cx, cy, cz, Tree64Codec.FullActiveMask)
+                    : BuildSubtreeTopDown(ref sampler, ref scratch, cx, cy, cz, nextShift, Tree64Codec.FullActiveMask);
 
-                switch (subOutcome.Kind)
+                if (subOutcome.Kind == SubtreeKind.Node)
                 {
-                    case SubtreeKind.Empty:
-                        subMask &= ~bit;
-                        break;
-                    case SubtreeKind.Uniform:
-                        subMask &= ~bit;
-                        leafMask |= bit;
-                        slotValues[b] = subOutcome.UniformValue;
-                        break;
-                    case SubtreeKind.Node:
-                        readyChildren[readyChildCount++] = subOutcome.Node;
-                        break;
+                    readyChildren[readyChildCount++] = subOutcome.Node;
+                }
+                else if (subOutcome.Kind == SubtreeKind.Uniform)
+                {
+                    subMask &= ~bit;
+                    leafMask |= bit;
+                    Unsafe.Add(ref slotRef, (nuint)(uint)b) = subOutcome.UniformValue;
+                }
+                else
+                {
+                    subMask &= ~bit;
                 }
             }
         }
 
-        // Automatic bottom-up collapse when all active children resolved to Empty or the identical Uniform value.
-        if (subMask == 0)
-        {
-            if (leafMask == 0)
-                return SubtreeOutcome.Empty;
-
-            if (leafMask == activeMask)
-            {
-                int firstBit = Tree64BitOps.TrailingZeroCount(leafMask);
-                T firstVal = slotValues[firstBit];
-                ulong rest = leafMask & (leafMask - 1UL);
-                bool allSame = true;
-                while (rest != 0)
-                {
-                    int b = Tree64BitOps.TrailingZeroCount(rest);
-                    if (!AreEqual(in slotValues[b], in firstVal))
-                    {
-                        allSame = false;
-                        break;
-                    }
-                    rest &= rest - 1UL;
-                }
-                if (allSame)
-                    return SubtreeOutcome.Uniform(firstVal);
-            }
-        }
-
-        uint firstChildIdx = readyChildCount > 0
-            ? scratch.AppendChildren(readyChildren.Slice(0, readyChildCount))
-            : 0u;
-
-        uint firstValueIdx = 0u;
-        if (leafMask != 0)
-        {
-            Span<T> packedLeaves = stackalloc T[64];
-            int packedCount = 0;
-            ulong rem = leafMask;
-            while (rem != 0)
-            {
-                int b = Tree64BitOps.TrailingZeroCount(rem);
-                packedLeaves[packedCount++] = slotValues[b];
-                rem &= rem - 1UL;
-            }
-            firstValueIdx = scratch.AppendValues(packedLeaves.Slice(0, packedCount));
-        }
-
-        return SubtreeOutcome.FromNode(new Tree64Node(subMask, leafMask, firstChildIdx, firstValueIdx));
-    }
-
-    private readonly unsafe struct DenseSampler : ITree64Sampler<T>
-    {
-        private readonly T* _source;
-        private readonly int _side;
-        private readonly int _levels;
-        private readonly DenseVoxelLayout _layout;
-        private readonly int _minLeafShift;
-
-        public DenseSampler(T* source, int levels, DenseVoxelLayout layout, int minLeafShift)
-        {
-            _source = source;
-            _levels = levels;
-            _side = 1 << levels;
-            _layout = layout;
-            _minLeafShift = minLeafShift;
-        }
-
-        public void ClassifyNode(
-            int parentX,
-            int parentY,
-            int parentZ,
-            int childShift,
-            ulong activeSlotsMask,
-            out ulong subdivideMask,
-            out ulong leafMask,
-            Span<T> slotValues)
-        {
-            subdivideMask = 0;
-            leafMask = 0;
-
-            if (childShift == 0 || childShift <= _minLeafShift)
-            {
-                int step = 1 << childShift;
-                ulong rem = activeSlotsMask;
-                while (rem != 0)
-                {
-                    int b = Tree64BitOps.TrailingZeroCount(rem);
-                    int x = parentX + ((b >> 4) & 3) * step;
-                    int y = parentY + ((b >> 2) & 3) * step;
-                    int z = parentZ + (b & 3) * step;
-                    int idx = DenseVoxel.Index(x, y, z, _side, _layout);
-                    T val = _source[idx];
-                    if (!IsZero(in val))
-                    {
-                        leafMask |= 1UL << b;
-                        slotValues[b] = val;
-                    }
-                    rem &= rem - 1UL;
-                }
-                return;
-            }
-
-            subdivideMask = activeSlotsMask;
-        }
+        return FinalizeInternalNode(subMask, leafMask, activeMask,
+            readyChildren.Slice(0, readyChildCount), slotValues, ref scratch);
     }
 
     internal static byte[] BuildFromDenseOwned(
