@@ -52,13 +52,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
-        // Validate all coordinates up front with branchless OR accumulation so inner loops stay check-free (JIT-01).
-        uint orAll = 0u;
+        // Validate all coordinates up front with AVX2 OR-reduction so inner loops stay check-free (JIT-01, SIMD-06).
         nuint uLen = (nuint)(uint)n;
-        for (nuint i = 0; i < uLen; i++)
-            orAll |= (uint)Unsafe.Add(ref xRef, i) | (uint)Unsafe.Add(ref yRef, i) | (uint)Unsafe.Add(ref zRef, i);
-        if (orAll >= uSide)
-            Tree64ThrowHelper.ThrowCoordsOutOfRange();
+        ValidateCoordsBatch(ref xRef, ref yRef, ref zRef, uLen, uSide);
 
         if (!BitConverter.IsLittleEndian)
         {
@@ -91,21 +87,94 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             if (sameCount >= 3)
             {
-                GetTreeBatchCoherent(ref dataRef, rootShift, valuesOffset,
-                    ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen, writeLod);
+                if (writeLod)
+                    GetTreeBatchCoherent<WriteLodPolicy>(ref dataRef, rootShift, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
+                else
+                    GetTreeBatchCoherent<NoLodPolicy>(ref dataRef, rootShift, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
                 return;
             }
 
             if (n >= 16)
             {
-                GetTreeBatchInterleaved4(ref dataRef, rootShift, valuesOffset,
-                    ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen, writeLod);
+                if (writeLod)
+                    GetTreeBatchInterleaved4<WriteLodPolicy>(ref dataRef, rootShift, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
+                else
+                    GetTreeBatchInterleaved4<NoLodPolicy>(ref dataRef, rootShift, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
                 return;
             }
         }
 
         GetTreeBatchScalar(ref dataRef, rootShift, valuesOffset,
             ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen, writeLod);
+    }
+
+    internal interface ILodWritePolicy
+    {
+        void Write(ref int lodRef, nuint index, int lod);
+    }
+
+    internal readonly struct NoLodPolicy : ILodWritePolicy
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Write(ref int lodRef, nuint index, int lod) { }
+    }
+
+    internal readonly struct WriteLodPolicy : ILodWritePolicy
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Write(ref int lodRef, nuint index, int lod) =>
+            Unsafe.Add(ref lodRef, index) = lod;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ValidateCoordsBatch(ref int xRef, ref int yRef, ref int zRef, nuint uLen, uint uSide)
+    {
+#if NET10_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && uLen >= 8)
+        {
+            ref uint uxRef = ref Unsafe.As<int, uint>(ref xRef);
+            ref uint uyRef = ref Unsafe.As<int, uint>(ref yRef);
+            ref uint uzRef = ref Unsafe.As<int, uint>(ref zRef);
+            Vector256<uint> vOr = Vector256<uint>.Zero;
+            nuint i = 0;
+            nuint last = uLen - 8;
+            for (; i < last; i += 8)
+            {
+                vOr |= Vector256.LoadUnsafe(ref uxRef, i)
+                     | Vector256.LoadUnsafe(ref uyRef, i)
+                     | Vector256.LoadUnsafe(ref uzRef, i);
+            }
+            vOr |= Vector256.LoadUnsafe(ref uxRef, last)
+                 | Vector256.LoadUnsafe(ref uyRef, last)
+                 | Vector256.LoadUnsafe(ref uzRef, last);
+            Vector128<uint> v128 = vOr.GetLower() | vOr.GetUpper();
+            ulong v64 = v128.AsUInt64().GetElement(0) | v128.AsUInt64().GetElement(1);
+            if (((uint)v64 | (uint)(v64 >> 32)) >= uSide)
+                Tree64ThrowHelper.ThrowCoordsOutOfRange();
+            return;
+        }
+#endif
+        uint orAll = 0u;
+        for (nuint i = 0; i < uLen; i++)
+            orAll |= (uint)Unsafe.Add(ref xRef, i) | (uint)Unsafe.Add(ref yRef, i) | (uint)Unsafe.Add(ref zRef, i);
+        if (orAll >= uSide)
+            Tree64ThrowHelper.ThrowCoordsOutOfRange();
+    }
+
+    internal struct CoherentBrickMissState
+    {
+        public ulong LeafMask;
+        public uint FirstVal;
+        public int Lod;
+        public T UniformVal;
+        public uint CoarseMask;
+        public uint CoarseX, CoarseY, CoarseZ;
+        public int CoarseShift;
+        public T CoarseVal;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -160,7 +229,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
-    private static void GetTreeBatchCoherent(
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void GetTreeBatchCoherent<TLod>(
         ref byte dataRef,
         int rootShift,
         uint valuesOffset,
@@ -169,107 +239,136 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref int zRef,
         ref T dstRef,
         ref int lodRef,
-        nuint len,
-        bool writeLod)
+        nuint len)
+        where TLod : struct, ILodWritePolicy
     {
-        // Cache last visited shift==0 leaf node AND last coarse uniform/empty sub-cube.
-        // Using XOR-mask test ((ux ^ cachedX) | (uy ^ cachedY) | (uz ^ cachedZ)) < 4u avoids 64-bit key packing!
-        uint cachedLeafX = uint.MaxValue, cachedLeafY = 0u, cachedLeafZ = 0u;
-        ulong cachedLeafMask = 0UL;
-        uint cachedFirstVal = 0u;
-
-        uint cachedCoarseMask = 0u; // ~( (1u << shift) - 1u ), 0 when invalid
-        int cachedCoarseShift = 0;
-        uint cachedCoarseX = uint.MaxValue, cachedCoarseY = 0u, cachedCoarseZ = 0u;
-        T cachedCoarseVal = default;
+        // Zero-spill register-resident coherent brick fast path (JIT-03b/JIT-05/JIT-11):
+        // All 4x4x4 brick states (full leaf, sparse leaf, empty, uniform, coarse LOD) hit ONE packed brickKey check!
+        // Cold misses and coarse-subcube checks are outlined to ResolveCoherentMissV1 with zero lvAddrExposed hot locals.
+        ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+        ref T cachedVals = ref valBase;
+        uint cachedKey = uint.MaxValue;
+        ulong cachedMask = 0UL;
+        T cachedUniform = default;
+        int cachedLod = 0;
+        CoherentBrickMissState miss = default;
+        TLod lodWriter = default;
 
         for (nuint i = 0; i < len; i++)
         {
             uint ux = (uint)Unsafe.Add(ref xRef, i);
             uint uy = (uint)Unsafe.Add(ref yRef, i);
             uint uz = (uint)Unsafe.Add(ref zRef, i);
+            uint key = ((ux >> 2) << 16) | ((uy >> 2) << 8) | (uz >> 2);
 
-            // Fast path 1: same 4x4x4 leaf brick (3 XOR + 2 OR + 1 cmp, 0 tree hops!).
-            if ((((ux ^ cachedLeafX) | (uy ^ cachedLeafY) | (uz ^ cachedLeafZ)) & ~3u) == 0u)
+            if (key == cachedKey)
             {
-                int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
-                if (cachedLeafMask == ulong.MaxValue)
+                if (cachedMask == ulong.MaxValue)
                 {
-                    Unsafe.Add(ref dstRef, i) = ReadValueUnchecked(ref dataRef, valuesOffset, cachedFirstVal + (uint)lb);
+                    nuint lb = ((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u);
+                    Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref cachedVals, lb);
+                    lodWriter.Write(ref lodRef, i, 0);
                 }
-                else if ((cachedLeafMask & (1UL << lb)) != 0UL)
+                else if (cachedMask == 0UL)
                 {
-                    uint valIdx = cachedFirstVal + (uint)Tree64BitOps.PopCountPrefix(cachedLeafMask, lb);
-                    Unsafe.Add(ref dstRef, i) = ReadValueUnchecked(ref dataRef, valuesOffset, valIdx);
+                    Unsafe.Add(ref dstRef, i) = cachedUniform;
+                    lodWriter.Write(ref lodRef, i, cachedLod);
                 }
                 else
                 {
-                    Unsafe.Add(ref dstRef, i) = default;
+                    int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
+                    Unsafe.Add(ref dstRef, i) = (cachedMask & (1UL << lb)) != 0UL
+                        ? Unsafe.Add(ref cachedVals, (nuint)(uint)Tree64BitOps.PopCountPrefix(cachedMask, lb))
+                        : default;
+                    lodWriter.Write(ref lodRef, i, 0);
                 }
-                if (writeLod) Unsafe.Add(ref lodRef, i) = 0;
                 continue;
             }
 
-            // Fast path 2: same coarse empty/uniform sub-cube!
-            if (cachedCoarseMask != 0u &&
-                ((((ux ^ cachedCoarseX) | (uy ^ cachedCoarseY) | (uz ^ cachedCoarseZ)) & cachedCoarseMask) == 0u))
+            T v = ResolveCoherentMissV1(ref dataRef, ref valBase, rootShift, ux, uy, uz, ref miss);
+            Unsafe.Add(ref dstRef, i) = v;
+            lodWriter.Write(ref lodRef, i, miss.Lod);
+            cachedKey = key;
+            cachedMask = miss.LeafMask;
+            if (cachedMask != 0UL)
             {
-                Unsafe.Add(ref dstRef, i) = cachedCoarseVal;
-                if (writeLod) Unsafe.Add(ref lodRef, i) = cachedCoarseShift;
-                continue;
+                cachedVals = ref Unsafe.Add(ref valBase, (nuint)miss.FirstVal);
             }
-
-            // Full descent from root.
-            nuint nodeByteOffset = Tree64Codec.HeaderSize;
-            int s = rootShift;
-            while (true)
+            else
             {
-                ref byte nodeRef = ref Unsafe.Add(ref dataRef, nodeByteOffset);
-                ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nodeRef);
-                int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
-                ulong bit = 1UL << b;
-
-                if ((childMask & bit) != 0UL)
-                {
-                    uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 16));
-                    uint childIdx = firstChild + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
-                    nodeByteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)childIdx * Tree64Node.ByteSize;
-                    s -= 2;
-                    continue;
-                }
-
-                ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nodeRef, 8));
-                uint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 20));
-                T result = (leafMask & bit) != 0UL
-                    ? ReadValueUnchecked(ref dataRef, valuesOffset, firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b))
-                    : default;
-
-                Unsafe.Add(ref dstRef, i) = result;
-                if (writeLod) Unsafe.Add(ref lodRef, i) = s;
-
-                if (s == 0)
-                {
-                    cachedLeafX = ux;
-                    cachedLeafY = uy;
-                    cachedLeafZ = uz;
-                    cachedLeafMask = leafMask;
-                    cachedFirstVal = firstVal;
-                }
-                else
-                {
-                    cachedCoarseShift = s;
-                    cachedCoarseMask = ~((1u << s) - 1u);
-                    cachedCoarseX = ux;
-                    cachedCoarseY = uy;
-                    cachedCoarseZ = uz;
-                    cachedCoarseVal = result;
-                }
-                break;
+                cachedUniform = miss.UniformVal;
+                cachedLod = miss.Lod;
             }
         }
     }
 
-    private static void GetTreeBatchInterleaved4(
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T ResolveCoherentMissV1(
+        ref byte dataRef,
+        ref T valBase,
+        int rootShift,
+        uint ux,
+        uint uy,
+        uint uz,
+        ref CoherentBrickMissState miss)
+    {
+        if (miss.CoarseMask != 0u &&
+            ((((ux ^ miss.CoarseX) | (uy ^ miss.CoarseY) | (uz ^ miss.CoarseZ)) & miss.CoarseMask) == 0u))
+        {
+            miss.LeafMask = 0UL;
+            miss.UniformVal = miss.CoarseVal;
+            miss.Lod = miss.CoarseShift;
+            return miss.CoarseVal;
+        }
+
+        nuint nodeByteOffset = Tree64Codec.HeaderSize;
+        int s = rootShift;
+        while (true)
+        {
+            ref byte nodeRef = ref Unsafe.Add(ref dataRef, nodeByteOffset);
+            ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nodeRef);
+            int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
+            ulong bit = 1UL << b;
+
+            if ((childMask & bit) != 0UL)
+            {
+                uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 16));
+                uint childIdx = firstChild + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
+                nodeByteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)childIdx * Tree64Node.ByteSize;
+                s -= 2;
+                continue;
+            }
+
+            ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nodeRef, 8));
+            uint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 20));
+            T result = (leafMask & bit) != 0UL
+                ? Unsafe.Add(ref valBase, (nuint)(firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)))
+                : default;
+
+            miss.Lod = s;
+            if (s == 0)
+            {
+                miss.LeafMask = leafMask;
+                miss.FirstVal = firstVal;
+                miss.UniformVal = default;
+            }
+            else
+            {
+                miss.LeafMask = 0UL;
+                miss.UniformVal = result;
+                miss.CoarseShift = s;
+                miss.CoarseMask = ~((1u << s) - 1u);
+                miss.CoarseX = ux;
+                miss.CoarseY = uy;
+                miss.CoarseZ = uz;
+                miss.CoarseVal = result;
+            }
+            return result;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void GetTreeBatchInterleaved4<TLod>(
         ref byte dataRef,
         int rootShift,
         uint valuesOffset,
@@ -278,15 +377,17 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref int zRef,
         ref T dstRef,
         ref int lodRef,
-        nuint len,
-        bool writeLod)
+        nuint len)
+        where TLod : struct, ILodWritePolicy
     {
         // Keep root node masks & base indices in registers for the entire batch (0 root memory loads!).
         ref byte rootRef = ref Unsafe.Add(ref dataRef, Tree64Codec.HeaderSize);
+        ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
         ulong rootChildMask = Unsafe.ReadUnaligned<ulong>(ref rootRef);
         ulong rootLeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref rootRef, 8));
         uint rootFirstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rootRef, 16));
         uint rootFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rootRef, 20));
+        TLod lodWriter = default;
 
         nuint i = 0;
         nuint limit4 = len & ~(nuint)3;
@@ -312,30 +413,30 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if ((rootChildMask & (1UL << b0)) != 0UL)
                 off0 = (nuint)Tree64Codec.HeaderSize + (nuint)(rootFirstChild + (uint)Tree64BitOps.PopCountPrefix(rootChildMask, b0)) * Tree64Node.ByteSize;
             else
-                v0 = ResolveRootLeaf(ref dataRef, rootLeafMask, rootFirstVal, b0, rootShift, valuesOffset, out lod0);
+                v0 = ResolveRootLeafFast(ref valBase, rootLeafMask, rootFirstVal, b0);
 
             if ((rootChildMask & (1UL << b1)) != 0UL)
                 off1 = (nuint)Tree64Codec.HeaderSize + (nuint)(rootFirstChild + (uint)Tree64BitOps.PopCountPrefix(rootChildMask, b1)) * Tree64Node.ByteSize;
             else
-                v1 = ResolveRootLeaf(ref dataRef, rootLeafMask, rootFirstVal, b1, rootShift, valuesOffset, out lod1);
+                v1 = ResolveRootLeafFast(ref valBase, rootLeafMask, rootFirstVal, b1);
 
             if ((rootChildMask & (1UL << b2)) != 0UL)
                 off2 = (nuint)Tree64Codec.HeaderSize + (nuint)(rootFirstChild + (uint)Tree64BitOps.PopCountPrefix(rootChildMask, b2)) * Tree64Node.ByteSize;
             else
-                v2 = ResolveRootLeaf(ref dataRef, rootLeafMask, rootFirstVal, b2, rootShift, valuesOffset, out lod2);
+                v2 = ResolveRootLeafFast(ref valBase, rootLeafMask, rootFirstVal, b2);
 
             if ((rootChildMask & (1UL << b3)) != 0UL)
                 off3 = (nuint)Tree64Codec.HeaderSize + (nuint)(rootFirstChild + (uint)Tree64BitOps.PopCountPrefix(rootChildMask, b3)) * Tree64Node.ByteSize;
             else
-                v3 = ResolveRootLeaf(ref dataRef, rootLeafMask, rootFirstVal, b3, rootShift, valuesOffset, out lod3);
+                v3 = ResolveRootLeafFast(ref valBase, rootLeafMask, rootFirstVal, b3);
 
             int s = rootShift - 2;
             while ((off0 | off1 | off2 | off3) != 0)
             {
-                if (off0 != 0) StepOneLevel(ref dataRef, ref off0, s, valuesOffset, x0, y0, z0, ref v0, ref lod0);
-                if (off1 != 0) StepOneLevel(ref dataRef, ref off1, s, valuesOffset, x1, y1, z1, ref v1, ref lod1);
-                if (off2 != 0) StepOneLevel(ref dataRef, ref off2, s, valuesOffset, x2, y2, z2, ref v2, ref lod2);
-                if (off3 != 0) StepOneLevel(ref dataRef, ref off3, s, valuesOffset, x3, y3, z3, ref v3, ref lod3);
+                if (off0 != 0) StepOneLevelFast(ref dataRef, ref valBase, ref off0, s, x0, y0, z0, ref v0, ref lod0);
+                if (off1 != 0) StepOneLevelFast(ref dataRef, ref valBase, ref off1, s, x1, y1, z1, ref v1, ref lod1);
+                if (off2 != 0) StepOneLevelFast(ref dataRef, ref valBase, ref off2, s, x2, y2, z2, ref v2, ref lod2);
+                if (off3 != 0) StepOneLevelFast(ref dataRef, ref valBase, ref off3, s, x3, y3, z3, ref v3, ref lod3);
                 s -= 2;
             }
 
@@ -343,13 +444,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             Unsafe.Add(ref dstRef, i + 1) = v1;
             Unsafe.Add(ref dstRef, i + 2) = v2;
             Unsafe.Add(ref dstRef, i + 3) = v3;
-            if (writeLod)
-            {
-                Unsafe.Add(ref lodRef, i) = lod0;
-                Unsafe.Add(ref lodRef, i + 1) = lod1;
-                Unsafe.Add(ref lodRef, i + 2) = lod2;
-                Unsafe.Add(ref lodRef, i + 3) = lod3;
-            }
+            lodWriter.Write(ref lodRef, i, lod0);
+            lodWriter.Write(ref lodRef, i + 1, lod1);
+            lodWriter.Write(ref lodRef, i + 2, lod2);
+            lodWriter.Write(ref lodRef, i + 3, lod3);
         }
 
         for (; i < len; i++)
@@ -358,23 +456,23 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             uint uy = (uint)Unsafe.Add(ref yRef, i);
             uint uz = (uint)Unsafe.Add(ref zRef, i);
             int b = (int)((((ux >> rootShift) & 3u) << 4) | (((uy >> rootShift) & 3u) << 2) | ((uz >> rootShift) & 3u));
-            int lod;
+            int lod = rootShift;
             T v = (rootChildMask & (1UL << b)) != 0UL
                 ? DescendFromNode(ref dataRef,
                     (nuint)Tree64Codec.HeaderSize + (nuint)(rootFirstChild + (uint)Tree64BitOps.PopCountPrefix(rootChildMask, b)) * Tree64Node.ByteSize,
                     rootShift - 2, valuesOffset, ux, uy, uz, out lod)
-                : ResolveRootLeaf(ref dataRef, rootLeafMask, rootFirstVal, b, rootShift, valuesOffset, out lod);
+                : ResolveRootLeafFast(ref valBase, rootLeafMask, rootFirstVal, b);
             Unsafe.Add(ref dstRef, i) = v;
-            if (writeLod) Unsafe.Add(ref lodRef, i) = lod;
+            lodWriter.Write(ref lodRef, i, lod);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StepOneLevel(
+    private static void StepOneLevelFast(
         ref byte dataRef,
+        ref T valBase,
         ref nuint nodeByteOffset,
         int s,
-        uint valuesOffset,
         uint ux,
         uint uy,
         uint uz,
@@ -400,19 +498,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if ((leafMask & bit) != 0UL)
         {
             uint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 20));
-            result = ReadValueUnchecked(ref dataRef, valuesOffset, firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b));
+            result = Unsafe.Add(ref valBase, (nuint)(firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)));
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static T ResolveRootLeaf(
-        ref byte dataRef, ulong leafMask, uint firstVal, int b, int shift, uint valuesOffset, out int lod)
-    {
-        lod = shift;
-        if ((leafMask & (1UL << b)) != 0UL)
-            return ReadValueUnchecked(ref dataRef, valuesOffset, firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b));
-        return default;
-    }
+    private static T ResolveRootLeafFast(ref T valBase, ulong leafMask, uint firstVal, int b) =>
+        (leafMask & (1UL << b)) != 0UL
+            ? Unsafe.Add(ref valBase, (nuint)(firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)))
+            : default;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T DescendFromNode(

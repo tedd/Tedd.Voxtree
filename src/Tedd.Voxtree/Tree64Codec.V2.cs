@@ -950,12 +950,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
-        uint orAll = 0u;
         nuint uLen = (nuint)(uint)n;
-        for (nuint i = 0; i < uLen; i++)
-            orAll |= (uint)Unsafe.Add(ref xRef, i) | (uint)Unsafe.Add(ref yRef, i) | (uint)Unsafe.Add(ref zRef, i);
-        if (orAll >= uSide)
-            Tree64ThrowHelper.ThrowCoordsOutOfRange();
+        ValidateCoordsBatch(ref xRef, ref yRef, ref zRef, uLen, uSide);
 
         int rootShift = Tree64Codec.RootShift(levels);
         if (!BitConverter.IsLittleEndian || rootShift == 0)
@@ -983,15 +979,23 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             if (sameCount >= 3)
             {
-                GetTreeBatchCoherentV2(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
-                    ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen, writeLod);
+                if (writeLod)
+                    GetTreeBatchCoherentV2<WriteLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
+                else
+                    GetTreeBatchCoherentV2<NoLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
                 return;
             }
 
             if (n >= 16)
             {
-                GetTreeBatchRandom4WayV2(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
-                    ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen, writeLod);
+                if (writeLod)
+                    GetTreeBatchRandom4WayV2<WriteLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
+                else
+                    GetTreeBatchRandom4WayV2<NoLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
                 return;
             }
         }
@@ -1006,101 +1010,145 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void GetTreeBatchCoherentV2(
+    private static void GetTreeBatchCoherentV2<TLod>(
         ref byte dataRef, int rootShift, uint leafNodesOffset, uint valuesOffset,
-        ref int xRef, ref int yRef, ref int zRef, ref T dstRef, ref int lodRef, nuint len, bool writeLod)
+        ref int xRef, ref int yRef, ref int zRef, ref T dstRef, ref int lodRef, nuint len)
+        where TLod : struct, ILodWritePolicy
     {
-        uint cachedBrickKey = uint.MaxValue;
-        ulong cachedLeafMask = 0UL;
-        uint cachedFirstVal = 0u;
-        int cachedLod = 0;
+        ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+        ref T cachedVals = ref valBase;
+        uint cachedKey = uint.MaxValue;
+        ulong cachedMask = 0UL;
         T cachedUniform = default;
-        bool cachedIsLeafNode = false;
+        int cachedLod = 0;
+        CoherentBrickMissState miss = default;
+        TLod lodWriter = default;
 
         for (nuint i = 0; i < len; i++)
         {
             uint ux = (uint)Unsafe.Add(ref xRef, i);
             uint uy = (uint)Unsafe.Add(ref yRef, i);
             uint uz = (uint)Unsafe.Add(ref zRef, i);
-            uint brickKey = ((ux >> 2) << 16) | ((uy >> 2) << 8) | (uz >> 2);
+            uint key = ((ux >> 2) << 16) | ((uy >> 2) << 8) | (uz >> 2);
 
-            if (brickKey == cachedBrickKey)
+            if (key == cachedKey)
             {
-                if (cachedIsLeafNode)
+                if (cachedMask == ulong.MaxValue)
                 {
-                    int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
-                    Unsafe.Add(ref dstRef, i) = (cachedLeafMask & (1UL << lb)) != 0UL
-                        ? ReadValueUnchecked(ref dataRef, valuesOffset, cachedFirstVal + (uint)Tree64BitOps.PopCountPrefix(cachedLeafMask, lb))
-                        : default;
-                    if (writeLod) Unsafe.Add(ref lodRef, i) = 0;
+                    nuint lb = ((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u);
+                    Unsafe.Add(ref dstRef, i) = Unsafe.Add(ref cachedVals, lb);
+                    lodWriter.Write(ref lodRef, i, 0);
+                }
+                else if (cachedMask == 0UL)
+                {
+                    Unsafe.Add(ref dstRef, i) = cachedUniform;
+                    lodWriter.Write(ref lodRef, i, cachedLod);
                 }
                 else
                 {
-                    Unsafe.Add(ref dstRef, i) = cachedUniform;
-                    if (writeLod) Unsafe.Add(ref lodRef, i) = cachedLod;
+                    int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
+                    Unsafe.Add(ref dstRef, i) = (cachedMask & (1UL << lb)) != 0UL
+                        ? Unsafe.Add(ref cachedVals, (nuint)(uint)Tree64BitOps.PopCountPrefix(cachedMask, lb))
+                        : default;
+                    lodWriter.Write(ref lodRef, i, 0);
                 }
                 continue;
             }
 
-            nuint nodeOff = Tree64Codec.HeaderSizeV2;
-            int s = rootShift;
-            while (true)
+            T v = ResolveCoherentMissV2(ref dataRef, ref valBase, rootShift, leafNodesOffset, ux, uy, uz, ref miss);
+            Unsafe.Add(ref dstRef, i) = v;
+            lodWriter.Write(ref lodRef, i, miss.Lod);
+            cachedKey = key;
+            cachedMask = miss.LeafMask;
+            if (cachedMask != 0UL)
             {
-                ref byte nr = ref Unsafe.Add(ref dataRef, nodeOff);
-                ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
-                int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
-                ulong bit = 1UL << b;
-
-                if ((childMask & bit) != 0UL)
-                {
-                    uint fc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
-                    uint childIdx = fc + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
-                    if (s == 2)
-                    {
-                        ref byte lr = ref Unsafe.Add(ref dataRef, (nuint)leafNodesOffset + ((nuint)childIdx << 4));
-                        cachedBrickKey = brickKey;
-                        cachedIsLeafNode = true;
-                        cachedLeafMask = Unsafe.ReadUnaligned<ulong>(ref lr);
-                        cachedFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8));
-                        int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
-                        Unsafe.Add(ref dstRef, i) = (cachedLeafMask & (1UL << lb)) != 0UL
-                            ? ReadValueUnchecked(ref dataRef, valuesOffset, cachedFirstVal + (uint)Tree64BitOps.PopCountPrefix(cachedLeafMask, lb))
-                            : default;
-                        if (writeLod) Unsafe.Add(ref lodRef, i) = 0;
-                        break;
-                    }
-                    nodeOff = (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)childIdx << 5);
-                    s -= 2;
-                    continue;
-                }
-
-                ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
-                T val = (leafMask & bit) != 0UL
-                    ? ReadValueUnchecked(ref dataRef, valuesOffset,
-                        Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20)) + (uint)Tree64BitOps.PopCountPrefix(leafMask, b))
-                    : default;
-                cachedBrickKey = brickKey;
-                cachedIsLeafNode = false;
-                cachedUniform = val;
-                cachedLod = s;
-                Unsafe.Add(ref dstRef, i) = val;
-                if (writeLod) Unsafe.Add(ref lodRef, i) = s;
-                break;
+                cachedVals = ref Unsafe.Add(ref valBase, (nuint)miss.FirstVal);
+            }
+            else
+            {
+                cachedUniform = miss.UniformVal;
+                cachedLod = miss.Lod;
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void GetTreeBatchRandom4WayV2(
+    private static T ResolveCoherentMissV2(
+        ref byte dataRef, ref T valBase, int rootShift, uint leafNodesOffset,
+        uint ux, uint uy, uint uz, ref CoherentBrickMissState miss)
+    {
+        if (miss.CoarseMask != 0u &&
+            ((((ux ^ miss.CoarseX) | (uy ^ miss.CoarseY) | (uz ^ miss.CoarseZ)) & miss.CoarseMask) == 0u))
+        {
+            miss.LeafMask = 0UL;
+            miss.UniformVal = miss.CoarseVal;
+            miss.Lod = miss.CoarseShift;
+            return miss.CoarseVal;
+        }
+
+        nuint nodeOff = Tree64Codec.HeaderSizeV2;
+        int s = rootShift;
+        while (true)
+        {
+            ref byte nr = ref Unsafe.Add(ref dataRef, nodeOff);
+            ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+            int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
+            ulong bit = 1UL << b;
+
+            if ((childMask & bit) != 0UL)
+            {
+                uint fc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+                uint childIdx = fc + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
+                if (s == 2)
+                {
+                    ref byte lr = ref Unsafe.Add(ref dataRef, (nuint)leafNodesOffset + ((nuint)childIdx << 4));
+                    ulong lMask = Unsafe.ReadUnaligned<ulong>(ref lr);
+                    uint lFv = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8));
+                    int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
+                    miss.LeafMask = lMask;
+                    miss.FirstVal = lFv;
+                    miss.UniformVal = default;
+                    miss.Lod = 0;
+                    return (lMask & (1UL << lb)) != 0UL
+                        ? Unsafe.Add(ref valBase, (nuint)(lFv + (uint)Tree64BitOps.PopCountPrefix(lMask, lb)))
+                        : default;
+                }
+                nodeOff = (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)childIdx << 5);
+                s -= 2;
+                continue;
+            }
+
+            ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            T val = (leafMask & bit) != 0UL
+                ? Unsafe.Add(ref valBase, (nuint)(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20)) + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)))
+                : default;
+            miss.LeafMask = 0UL;
+            miss.UniformVal = val;
+            miss.Lod = s;
+            miss.CoarseShift = s;
+            miss.CoarseMask = ~((1u << s) - 1u);
+            miss.CoarseX = ux;
+            miss.CoarseY = uy;
+            miss.CoarseZ = uz;
+            miss.CoarseVal = val;
+            return val;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void GetTreeBatchRandom4WayV2<TLod>(
         ref byte dataRef, int rootShift, uint leafNodesOffset, uint valuesOffset,
-        ref int xRef, ref int yRef, ref int zRef, ref T dstRef, ref int lodRef, nuint len, bool writeLod)
+        ref int xRef, ref int yRef, ref int zRef, ref T dstRef, ref int lodRef, nuint len)
+        where TLod : struct, ILodWritePolicy
     {
         ref byte rootRef = ref Unsafe.Add(ref dataRef, Tree64Codec.HeaderSizeV2);
+        ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
         ulong rootCM = Unsafe.ReadUnaligned<ulong>(ref rootRef);
         ulong rootLM = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref rootRef, 8));
         uint rootFC = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rootRef, 16));
         uint rootFV = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rootRef, 20));
         nuint leafBaseOff = (nuint)leafNodesOffset;
+        TLod lodWriter = default;
 
         nuint i = 0;
         nuint limit = len & ~(nuint)3;
@@ -1117,42 +1165,41 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int b3 = (int)((((x3 >> rootShift) & 3u) << 4) | (((y3 >> rootShift) & 3u) << 2) | ((z3 >> rootShift) & 3u));
 
             nuint off0 = 0, off1 = 0, off2 = 0, off3 = 0;
-            bool a0 = (rootCM & (1UL << b0)) != 0UL;
-            bool a1 = (rootCM & (1UL << b1)) != 0UL;
-            bool a2 = (rootCM & (1UL << b2)) != 0UL;
-            bool a3 = (rootCM & (1UL << b3)) != 0UL;
+            if ((rootCM & (1UL << b0)) != 0UL)
+                off0 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b0)) << 4)
+                                      : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b0)) << 5);
+            else { Unsafe.Add(ref dstRef, i) = ResolveRootLeafFast(ref valBase, rootLM, rootFV, b0); lodWriter.Write(ref lodRef, i, rootShift); }
 
-            if (a0) off0 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b0)) << 4)
-                                          : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b0)) << 5);
-            else { Unsafe.Add(ref dstRef, i) = (rootLM & (1UL << b0)) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, rootFV + (uint)Tree64BitOps.PopCountPrefix(rootLM, b0)) : default; if (writeLod) Unsafe.Add(ref lodRef, i) = rootShift; }
+            if ((rootCM & (1UL << b1)) != 0UL)
+                off1 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b1)) << 4)
+                                      : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b1)) << 5);
+            else { Unsafe.Add(ref dstRef, i + 1) = ResolveRootLeafFast(ref valBase, rootLM, rootFV, b1); lodWriter.Write(ref lodRef, i + 1, rootShift); }
 
-            if (a1) off1 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b1)) << 4)
-                                          : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b1)) << 5);
-            else { Unsafe.Add(ref dstRef, i + 1) = (rootLM & (1UL << b1)) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, rootFV + (uint)Tree64BitOps.PopCountPrefix(rootLM, b1)) : default; if (writeLod) Unsafe.Add(ref lodRef, i + 1) = rootShift; }
+            if ((rootCM & (1UL << b2)) != 0UL)
+                off2 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b2)) << 4)
+                                      : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b2)) << 5);
+            else { Unsafe.Add(ref dstRef, i + 2) = ResolveRootLeafFast(ref valBase, rootLM, rootFV, b2); lodWriter.Write(ref lodRef, i + 2, rootShift); }
 
-            if (a2) off2 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b2)) << 4)
-                                          : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b2)) << 5);
-            else { Unsafe.Add(ref dstRef, i + 2) = (rootLM & (1UL << b2)) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, rootFV + (uint)Tree64BitOps.PopCountPrefix(rootLM, b2)) : default; if (writeLod) Unsafe.Add(ref lodRef, i + 2) = rootShift; }
+            if ((rootCM & (1UL << b3)) != 0UL)
+                off3 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b3)) << 4)
+                                      : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b3)) << 5);
+            else { Unsafe.Add(ref dstRef, i + 3) = ResolveRootLeafFast(ref valBase, rootLM, rootFV, b3); lodWriter.Write(ref lodRef, i + 3, rootShift); }
 
-            if (a3) off3 = rootShift == 2 ? leafBaseOff + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b3)) << 4)
-                                          : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)(rootFC + (uint)Tree64BitOps.PopCountPrefix(rootCM, b3)) << 5);
-            else { Unsafe.Add(ref dstRef, i + 3) = (rootLM & (1UL << b3)) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, rootFV + (uint)Tree64BitOps.PopCountPrefix(rootLM, b3)) : default; if (writeLod) Unsafe.Add(ref lodRef, i + 3) = rootShift; }
-
-            // Lockstep internal levels (s >= 2)
-            for (int s = rootShift - 2; s >= 2 && (a0 | a1 | a2 | a3); s -= 2)
+            // Lockstep internal levels (s >= 2): offK == 0 means finished (zero separate bool aK!).
+            for (int s = rootShift - 2; s >= 2 && (off0 | off1 | off2 | off3) != 0; s -= 2)
             {
                 bool nextIsLeaf = s == 2;
-                if (a0) StepInternal4WayV2(ref dataRef, leafBaseOff, valuesOffset, x0, y0, z0, s, nextIsLeaf, ref off0, ref a0, ref Unsafe.Add(ref dstRef, i), ref Unsafe.Add(ref lodRef, i), writeLod);
-                if (a1) StepInternal4WayV2(ref dataRef, leafBaseOff, valuesOffset, x1, y1, z1, s, nextIsLeaf, ref off1, ref a1, ref Unsafe.Add(ref dstRef, i + 1), ref Unsafe.Add(ref lodRef, i + 1), writeLod);
-                if (a2) StepInternal4WayV2(ref dataRef, leafBaseOff, valuesOffset, x2, y2, z2, s, nextIsLeaf, ref off2, ref a2, ref Unsafe.Add(ref dstRef, i + 2), ref Unsafe.Add(ref lodRef, i + 2), writeLod);
-                if (a3) StepInternal4WayV2(ref dataRef, leafBaseOff, valuesOffset, x3, y3, z3, s, nextIsLeaf, ref off3, ref a3, ref Unsafe.Add(ref dstRef, i + 3), ref Unsafe.Add(ref lodRef, i + 3), writeLod);
+                if (off0 != 0) StepInternal4WayV2<TLod>(ref dataRef, ref valBase, leafBaseOff, x0, y0, z0, s, nextIsLeaf, ref off0, ref Unsafe.Add(ref dstRef, i), ref lodRef, i);
+                if (off1 != 0) StepInternal4WayV2<TLod>(ref dataRef, ref valBase, leafBaseOff, x1, y1, z1, s, nextIsLeaf, ref off1, ref Unsafe.Add(ref dstRef, i + 1), ref lodRef, i + 1);
+                if (off2 != 0) StepInternal4WayV2<TLod>(ref dataRef, ref valBase, leafBaseOff, x2, y2, z2, s, nextIsLeaf, ref off2, ref Unsafe.Add(ref dstRef, i + 2), ref lodRef, i + 2);
+                if (off3 != 0) StepInternal4WayV2<TLod>(ref dataRef, ref valBase, leafBaseOff, x3, y3, z3, s, nextIsLeaf, ref off3, ref Unsafe.Add(ref dstRef, i + 3), ref lodRef, i + 3);
             }
 
             // Lockstep 16-byte leaf level (s == 0): 4 leaves per 64B cache line, zero ChildMask loads!
-            if (a0) FinishLeaf4WayV2(ref dataRef, valuesOffset, off0, x0, y0, z0, ref Unsafe.Add(ref dstRef, i), ref Unsafe.Add(ref lodRef, i), writeLod);
-            if (a1) FinishLeaf4WayV2(ref dataRef, valuesOffset, off1, x1, y1, z1, ref Unsafe.Add(ref dstRef, i + 1), ref Unsafe.Add(ref lodRef, i + 1), writeLod);
-            if (a2) FinishLeaf4WayV2(ref dataRef, valuesOffset, off2, x2, y2, z2, ref Unsafe.Add(ref dstRef, i + 2), ref Unsafe.Add(ref lodRef, i + 2), writeLod);
-            if (a3) FinishLeaf4WayV2(ref dataRef, valuesOffset, off3, x3, y3, z3, ref Unsafe.Add(ref dstRef, i + 3), ref Unsafe.Add(ref lodRef, i + 3), writeLod);
+            if (off0 != 0) FinishLeaf4WayV2<TLod>(ref dataRef, ref valBase, off0, x0, y0, z0, ref Unsafe.Add(ref dstRef, i), ref lodRef, i);
+            if (off1 != 0) FinishLeaf4WayV2<TLod>(ref dataRef, ref valBase, off1, x1, y1, z1, ref Unsafe.Add(ref dstRef, i + 1), ref lodRef, i + 1);
+            if (off2 != 0) FinishLeaf4WayV2<TLod>(ref dataRef, ref valBase, off2, x2, y2, z2, ref Unsafe.Add(ref dstRef, i + 2), ref lodRef, i + 2);
+            if (off3 != 0) FinishLeaf4WayV2<TLod>(ref dataRef, ref valBase, off3, x3, y3, z3, ref Unsafe.Add(ref dstRef, i + 3), ref lodRef, i + 3);
         }
 
         for (; i < len; i++)
@@ -1160,15 +1207,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             T v = GetTreeTrustedV2(ref dataRef, rootShift + 2, leafNodesOffset, valuesOffset,
                 (uint)Unsafe.Add(ref xRef, i), (uint)Unsafe.Add(ref yRef, i), (uint)Unsafe.Add(ref zRef, i), out int lod);
             Unsafe.Add(ref dstRef, i) = v;
-            if (writeLod) Unsafe.Add(ref lodRef, i) = lod;
+            lodWriter.Write(ref lodRef, i, lod);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StepInternal4WayV2(
-        ref byte dataRef, nuint leafBaseOff, uint valuesOffset,
+    private static void StepInternal4WayV2<TLod>(
+        ref byte dataRef, ref T valBase, nuint leafBaseOff,
         uint ux, uint uy, uint uz, int s, bool nextIsLeaf,
-        ref nuint nodeOff, ref bool active, ref T dstSlot, ref int lodSlot, bool writeLod)
+        ref nuint nodeOff, ref T dstSlot, ref int lodRef, nuint idx)
+        where TLod : struct, ILodWritePolicy
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, nodeOff);
         ulong cm = Unsafe.ReadUnaligned<ulong>(ref nr);
@@ -1181,26 +1229,27 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             nodeOff = nextIsLeaf ? leafBaseOff + ((nuint)childIdx << 4) : (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)childIdx << 5);
             return;
         }
-        active = false;
+        nodeOff = 0;
         ulong lm = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
         dstSlot = (lm & bit) != 0UL
-            ? ReadValueUnchecked(ref dataRef, valuesOffset, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20)) + (uint)Tree64BitOps.PopCountPrefix(lm, b))
+            ? Unsafe.Add(ref valBase, (nuint)(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20)) + (uint)Tree64BitOps.PopCountPrefix(lm, b)))
             : default;
-        if (writeLod) lodSlot = s;
+        default(TLod).Write(ref lodRef, idx, s);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FinishLeaf4WayV2(
-        ref byte dataRef, uint valuesOffset, nuint leafOff,
-        uint ux, uint uy, uint uz, ref T dstSlot, ref int lodSlot, bool writeLod)
+    private static void FinishLeaf4WayV2<TLod>(
+        ref byte dataRef, ref T valBase, nuint leafOff,
+        uint ux, uint uy, uint uz, ref T dstSlot, ref int lodRef, nuint idx)
+        where TLod : struct, ILodWritePolicy
     {
         ref byte lr = ref Unsafe.Add(ref dataRef, leafOff);
         ulong lm = Unsafe.ReadUnaligned<ulong>(ref lr);
         int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
         dstSlot = (lm & (1UL << lb)) != 0UL
-            ? ReadValueUnchecked(ref dataRef, valuesOffset, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8)) + (uint)Tree64BitOps.PopCountPrefix(lm, lb))
+            ? Unsafe.Add(ref valBase, (nuint)(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8)) + (uint)Tree64BitOps.PopCountPrefix(lm, lb)))
             : default;
-        if (writeLod) lodSlot = 0;
+        default(TLod).Write(ref lodRef, idx, 0);
     }
 
     // -------------------------------------------------------------------------
