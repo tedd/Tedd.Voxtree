@@ -49,6 +49,19 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
     private Tree64Node[]? _emitNodes;
     private T[]? _emitValues;
 
+    // Lazy emitted-layout cache for sub-microsecond zero-copy TryFlushInPlace (levels == 6, little-endian)
+    private bool _inPlaceValid;
+    private Tree64FormatVersion _inPlaceFormat;
+    private int _inPlaceTotalBytes;
+    private int _inPlaceLeafNodesOffset;
+    private int _inPlaceValuesOffset;
+    private ulong _inPlaceHdr0, _inPlaceHdr1, _inPlaceHdr2, _inPlaceHdr3;
+    private byte[]? _inPlaceSlotKind;     // 4096: 0 = Empty/RootUniform, 1 = L1Uniform, 2 = MixedLeaf
+    private byte[]? _inPlaceSlotValCount; // 4096: emitted ValCount for MixedLeaf
+    private int[]? _inPlaceSlotValIndex;  // 4096: value index in emitted values[]
+    private int[]? _inPlaceSlotNodeIndex; // 4096: V1 node index or V2 leaf node index
+    private int[]? _inPlaceDirtyBuf;      // 256: avoids localloc in TryFlushInPlace so RyuJIT promotes to Tier 1 PGO
+
     private Tree64<T>? _cachedTree;
     private bool _smallDirty;
     private bool _disposed;
@@ -250,6 +263,7 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
     public void Fill(T value)
     {
         ThrowIfDisposed();
+        _inPlaceValid = false;
         _voxels.AsSpan(0, _voxelCount).Fill(value);
         bool isZero = Tree64Codec<T>.IsZero(in value);
         if (_levels >= 2)
@@ -602,6 +616,7 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
     private void UpdateDirtyBricks()
     {
         if (_dirtyBrickCount == 0) return;
+        _inPlaceValid = false;
 
         var dirty = _dirtyBricks!;
         var entries = _brickEntries!;
@@ -709,8 +724,8 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
 
         UpdateDirtyBricks();
         using var dopScope = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        byte[] packet = _levels == 6 && _blockNonEmpty is not null && BitConverter.IsLittleEndian && options.FormatVersion == Tree64FormatVersion.V1
-            ? EmitLevel6DirectOwnedV1()
+        byte[] packet = _levels == 6 && _blockNonEmpty is not null && BitConverter.IsLittleEndian
+            ? (options.FormatVersion == Tree64FormatVersion.V2 ? EmitLevel6DirectOwnedV2() : EmitLevel6DirectOwnedV1())
             : EmitCachedTreeOwned(options.FormatVersion);
         return _cachedTree = Tree64<T>.CreateOwned(_levels, packet);
     }
@@ -749,8 +764,12 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
 
         UpdateDirtyBricks();
         using var dopScope = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        if (_levels == 6 && _blockNonEmpty is not null && BitConverter.IsLittleEndian && options.FormatVersion == Tree64FormatVersion.V1)
-            return TryEmitLevel6DirectV1(destination, out bytesWritten);
+        if (_levels == 6 && _blockNonEmpty is not null && BitConverter.IsLittleEndian)
+        {
+            return options.FormatVersion == Tree64FormatVersion.V2
+                ? TryEmitLevel6DirectV2(destination, out bytesWritten, recordInPlace: false)
+                : TryEmitLevel6DirectV1(destination, out bytesWritten, recordInPlace: false);
+        }
         return TryEmitCachedTree(destination, out bytesWritten, options.FormatVersion);
     }
 
@@ -762,6 +781,250 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         bool ok = TryFlush(MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, options);
         wordsWritten = bytesWritten >> 2;
         return ok;
+    }
+
+    /// <summary>
+    /// Updates a caller-owned encoded packet <paramref name="buffer"/> in place when pending dirty bricks preserve the
+    /// emitted node and value counts (patching only modified leaf masks and value slices in sub-microsecond time with
+    /// zero allocations); otherwise rewrites the full packet and updates <paramref name="bytesWritten"/>.
+    /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    public bool TryFlushInPlace(Span<byte> buffer, ref int bytesWritten, Tree64BuildOptions options = default)
+    {
+        ThrowIfDisposed();
+        if (_levels != 6 || _blockNonEmpty is null || !BitConverter.IsLittleEndian)
+            return TryFlush(buffer, out bytesWritten, options);
+
+        bool bufferMatches = false;
+        if (_inPlaceValid &&
+            _inPlaceFormat == options.FormatVersion &&
+            bytesWritten == _inPlaceTotalBytes &&
+            buffer.Length >= _inPlaceTotalBytes)
+        {
+            ref byte hRef = ref MemoryMarshal.GetReference(buffer);
+            bufferMatches =
+                Unsafe.ReadUnaligned<ulong>(ref hRef) == _inPlaceHdr0 &&
+                Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 8)) == _inPlaceHdr1 &&
+                (options.FormatVersion == Tree64FormatVersion.V1 ||
+                 (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 16)) == _inPlaceHdr2 &&
+                  Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 24)) == _inPlaceHdr3));
+        }
+
+        if (_dirtyBrickCount == 0)
+        {
+            if (bufferMatches)
+                return true;
+
+            using var fmtScope0 = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
+            using var dopScope0 = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+            return options.FormatVersion == Tree64FormatVersion.V2
+                ? TryEmitLevel6DirectV2(buffer, out bytesWritten, recordInPlace: true)
+                : TryEmitLevel6DirectV1(buffer, out bytesWritten, recordInPlace: true);
+        }
+
+        if (bufferMatches && _dirtyBrickCount <= 256)
+        {
+            var dirtyBuf = _inPlaceDirtyBuf!;
+            if (UpdateDirtyBricksAndCheckInPlace(dirtyBuf.AsSpan(0, 256), out int dirtyCount))
+            {
+                PatchInPlaceBuffer(buffer, dirtyBuf.AsSpan(0, dirtyCount), options.FormatVersion);
+                return true;
+            }
+        }
+        else
+        {
+            UpdateDirtyBricks();
+        }
+
+        using var fmtScope = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
+        using var dopScope = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        return options.FormatVersion == Tree64FormatVersion.V2
+            ? TryEmitLevel6DirectV2(buffer, out bytesWritten, recordInPlace: true)
+            : TryEmitLevel6DirectV1(buffer, out bytesWritten, recordInPlace: true);
+    }
+
+    /// <summary>
+    /// Updates a caller-owned 32-bit word buffer (e.g. a mapped Vulkan SSBO) in place when pending dirty bricks
+    /// preserve the emitted layout; otherwise rewrites the full packet and updates <paramref name="wordsWritten"/>.
+    /// </summary>
+    public bool TryFlushInPlace(Span<uint> bufferWords, ref int wordsWritten, Tree64BuildOptions options = default)
+    {
+        int bytesWritten = wordsWritten << 2;
+        bool ok = TryFlushInPlace(MemoryMarshal.AsBytes(bufferWords), ref bytesWritten, options);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    private void EnsureInPlaceTables()
+    {
+        _inPlaceSlotKind ??= ArrayPool<byte>.Shared.Rent(4096);
+        _inPlaceSlotValCount ??= ArrayPool<byte>.Shared.Rent(4096);
+        _inPlaceSlotValIndex ??= ArrayPool<int>.Shared.Rent(4096);
+        _inPlaceSlotNodeIndex ??= ArrayPool<int>.Shared.Rent(4096);
+        _inPlaceDirtyBuf ??= ArrayPool<int>.Shared.Rent(256);
+        _inPlaceSlotKind.AsSpan(0, 4096).Clear();
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private bool UpdateDirtyBricksAndCheckInPlace(Span<int> dirtyList, out int dirtyCount)
+    {
+        var dirty = _dirtyBricks!;
+        var entries = _brickEntries!;
+        var slotKindArr = _inPlaceSlotKind!;
+        var slotValCountArr = _inPlaceSlotValCount!;
+        var blockNonEmpty = _blockNonEmpty!;
+        var blockMixed = _blockMixedMask!;
+        ref T voxelsRef = ref MemoryMarshal.GetReference(_voxels.AsSpan());
+        Span<T> compacted = stackalloc T[64];
+        ref T compRef = ref MemoryMarshal.GetReference(compacted);
+
+        bool canPatch = true;
+        int dCount = 0;
+
+        for (int w = 0; w < dirty.Length; w++)
+        {
+            ulong word = dirty[w];
+            if (word == 0UL) continue;
+            dirty[w] = 0UL;
+            int baseBrick = w << 6;
+
+            while (word != 0UL)
+            {
+                int bit = Tree64BitOps.TrailingZeroCount(word);
+                word &= word - 1UL;
+                int brickIdx = baseBrick + bit;
+
+                ref BrickEntry entry = ref entries[brickIdx];
+                int oldLive = entry.Kind == (byte)Tree64Codec<T>.BrickAnalysisKind.Mixed ? entry.ValCount : 0;
+
+                var bKind = Tree64Codec<T>.AnalyzeBrick4x4x4(
+                    ref Unsafe.Add(ref voxelsRef, (nuint)(uint)(brickIdx << 6)),
+                    out ulong leafMask,
+                    out T uniformVal,
+                    ref compRef,
+                    out int cnt);
+
+                int bx = brickIdx >> 8;
+                int by = (brickIdx >> 4) & 15;
+                int bz = brickIdx & 15;
+
+                if (bKind == Tree64Codec<T>.BrickAnalysisKind.Empty)
+                {
+                    _brickValLive -= oldLive;
+                    entry = default;
+                    UpdateBlockSummaryBits(bx, by, bz, oldLive, Tree64Codec<T>.BrickAnalysisKind.Empty, 0);
+                    canPatch = false;
+                }
+                else if (bKind == Tree64Codec<T>.BrickAnalysisKind.Uniform)
+                {
+                    _brickValLive -= oldLive;
+                    entry = new BrickEntry
+                    {
+                        LeafMask = ulong.MaxValue,
+                        ValStart = 0,
+                        UniformValue = uniformVal,
+                        Kind = (byte)Tree64Codec<T>.BrickAnalysisKind.Uniform,
+                        ValCount = 0
+                    };
+                    UpdateBlockSummaryBits(bx, by, bz, oldLive, Tree64Codec<T>.BrickAnalysisKind.Uniform, 0);
+                    if (canPatch)
+                    {
+                        int rb = ((bx >> 2) << 4) | ((by >> 2) << 2) | (bz >> 2);
+                        if (slotKindArr[brickIdx] != 1 ||
+                            (blockNonEmpty[rb] == ulong.MaxValue && blockMixed[rb] == 0UL))
+                        {
+                            canPatch = false;
+                        }
+                        else
+                        {
+                            dirtyList[dCount++] = brickIdx;
+                        }
+                    }
+                }
+                else
+                {
+                    int valStart;
+                    if (entry.Kind == (byte)Tree64Codec<T>.BrickAnalysisKind.Mixed && cnt <= entry.ValCount)
+                    {
+                        valStart = entry.ValStart;
+                    }
+                    else
+                    {
+                        EnsureBrickSlabCapacity(_brickValUsed + cnt);
+                        valStart = _brickValUsed;
+                        _brickValUsed += cnt;
+                    }
+                    compacted.Slice(0, cnt).CopyTo(_brickValSlab.AsSpan(valStart, cnt));
+                    _brickValLive += cnt - oldLive;
+                    entry = new BrickEntry
+                    {
+                        LeafMask = leafMask,
+                        ValStart = valStart,
+                        UniformValue = default,
+                        Kind = (byte)Tree64Codec<T>.BrickAnalysisKind.Mixed,
+                        ValCount = (byte)cnt
+                    };
+                    UpdateBlockSummaryBits(bx, by, bz, oldLive, Tree64Codec<T>.BrickAnalysisKind.Mixed, cnt);
+                    if (canPatch)
+                    {
+                        if (slotKindArr[brickIdx] != 2 || slotValCountArr[brickIdx] != (byte)cnt)
+                            canPatch = false;
+                        else
+                            dirtyList[dCount++] = brickIdx;
+                    }
+                }
+            }
+        }
+
+        _dirtyBrickCount = 0;
+        dirtyCount = dCount;
+        if (!canPatch) _inPlaceValid = false;
+        return canPatch;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private void PatchInPlaceBuffer(Span<byte> buffer, ReadOnlySpan<int> dirtyBricks, Tree64FormatVersion format)
+    {
+        ref byte bufRef = ref MemoryMarshal.GetReference(buffer);
+        int valOff = _inPlaceValuesOffset;
+        int leafOff = _inPlaceLeafNodesOffset;
+        int valSize = Unsafe.SizeOf<T>();
+        var entries = _brickEntries!;
+        var slab = _brickValSlab!;
+        var slotKindArr = _inPlaceSlotKind!;
+        var slotValIdxArr = _inPlaceSlotValIndex!;
+        var slotNodeIdxArr = _inPlaceSlotNodeIndex!;
+        bool isV2 = format == Tree64FormatVersion.V2;
+
+        for (int i = 0; i < dirtyBricks.Length; i++)
+        {
+            int brickIdx = dirtyBricks[i];
+            ref BrickEntry e = ref entries[brickIdx];
+            int valByteOff = valOff + slotValIdxArr[brickIdx] * valSize;
+            if (slotKindArr[brickIdx] == 1)
+            {
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref bufRef, (nuint)(uint)valByteOff), e.UniformValue);
+            }
+            else
+            {
+                int nodeIdx = slotNodeIdxArr[brickIdx];
+                int maskByteOff = isV2
+                    ? leafOff + (nodeIdx << 4)
+                    : Tree64Codec.HeaderSize + nodeIdx * Tree64Node.ByteSize + 8;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref bufRef, (nuint)(uint)maskByteOff), e.LeafMask);
+                int cnt = e.ValCount;
+                Unsafe.CopyBlockUnaligned(
+                    ref Unsafe.Add(ref bufRef, (nuint)(uint)valByteOff),
+                    ref Unsafe.As<T, byte>(ref slab[e.ValStart]),
+                    (uint)(cnt * valSize));
+            }
+        }
     }
 
     private void EnsureEmitScratch(int minNodes, int minValues)
@@ -852,12 +1115,18 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         public int* BlockL1NodeIdx;
         public int* BlockLeafNodeBase;
         public int* BlockValBase;
+        public int LeafNodesOffset;
         public int ValuesOffset;
         public int ActiveCount;
+        public byte* SlotKindPtr;
+        public byte* SlotValCountPtr;
+        public int* SlotValIndexPtr;
+        public int* SlotNodeIndexPtr;
     }
 
 #if !NET10_0_OR_GREATER
     private static readonly Action<object?, nint, int> s_level6DirectBlockWorker = Level6DirectBlockWorker;
+    private static readonly Action<object?, nint, int> s_level6DirectBlockWorkerV2 = Level6DirectBlockWorkerV2;
 #endif
 
     private static unsafe void Level6DirectBlockWorker(object? stateObj, nint statePtr, int blockOrder)
@@ -873,7 +1142,6 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         ulong bm = s.NonEmptyPtr[rb];
         ulong mix = s.MixedPtr[rb];
         ulong unif = bm & ~mix;
-        int unifCnt = Tree64BitOps.PopCount(unif);
 
         int baseBX = ((rb >> 4) & 3) << 2;
         int baseBY = ((rb >> 2) & 3) << 2;
@@ -883,6 +1151,7 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         T* dstVals = (T*)(s.DstPtr + s.ValuesOffset);
         BrickEntry* entries = s.EntriesPtr;
         T* slab = s.SlabPtr;
+        bool rec = s.SlotKindPtr != null;
 
         // Write L1 node directly
         dstNodes[l1NodeIdx] = new Tree64Node(
@@ -900,7 +1169,13 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
             int bx = baseBX + ((lb >> 4) & 3);
             int by = baseBY + ((lb >> 2) & 3);
             int bz = baseBZ + (lb & 3);
-            dstVals[valCursor++] = entries[(bx << 8) | (by << 4) | bz].UniformValue;
+            int bIdx = (bx << 8) | (by << 4) | bz;
+            if (rec)
+            {
+                s.SlotKindPtr[bIdx] = 1;
+                s.SlotValIndexPtr[bIdx] = valCursor;
+            }
+            dstVals[valCursor++] = entries[bIdx].UniformValue;
         }
 
         // Write Mixed leaf nodes + copy their compacted values directly from slab -> destination!
@@ -913,22 +1188,110 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
             int bx = baseBX + ((lb >> 4) & 3);
             int by = baseBY + ((lb >> 2) & 3);
             int bz = baseBZ + (lb & 3);
-            ref BrickEntry e = ref entries[(bx << 8) | (by << 4) | bz];
+            int bIdx = (bx << 8) | (by << 4) | bz;
+            ref BrickEntry e = ref entries[bIdx];
             int cnt = e.ValCount;
+            if (rec)
+            {
+                s.SlotKindPtr[bIdx] = 2;
+                s.SlotValCountPtr[bIdx] = (byte)cnt;
+                s.SlotValIndexPtr[bIdx] = valCursor;
+                s.SlotNodeIndexPtr[bIdx] = leafNodeCursor;
+            }
             dstNodes[leafNodeCursor++] = new Tree64Node(0UL, e.LeafMask, 0u, (uint)valCursor);
             Unsafe.CopyBlockUnaligned(dstVals + valCursor, slab + e.ValStart, (uint)(cnt * valSize));
             valCursor += cnt;
         }
-        _ = unifCnt;
+    }
+
+    private static unsafe void Level6DirectBlockWorkerV2(object? stateObj, nint statePtr, int blockOrder)
+    {
+        ref var s = ref Unsafe.AsRef<Level6DirectEmitState>((void*)statePtr);
+        int rb = s.ActiveBlocks[blockOrder];
+        int l1NodeIdx = s.BlockL1NodeIdx[rb];
+        int leafNodeCursor = s.BlockLeafNodeBase[rb];
+        int valCursor = s.BlockValBase[rb];
+        int firstLeafNode = leafNodeCursor;
+        int firstL1Val = valCursor;
+
+        ulong bm = s.NonEmptyPtr[rb];
+        ulong mix = s.MixedPtr[rb];
+        ulong unif = bm & ~mix;
+
+        int baseBX = ((rb >> 4) & 3) << 2;
+        int baseBY = ((rb >> 2) & 3) << 2;
+        int baseBZ = (rb & 3) << 2;
+
+        Tree64InternalNodeV2* dstInternals = (Tree64InternalNodeV2*)(s.DstPtr + Tree64Codec.HeaderSizeV2);
+        Tree64LeafNodeV2* dstLeaves = (Tree64LeafNodeV2*)(s.DstPtr + s.LeafNodesOffset);
+        T* dstVals = (T*)(s.DstPtr + s.ValuesOffset);
+        BrickEntry* entries = s.EntriesPtr;
+        T* slab = s.SlabPtr;
+        bool rec = s.SlotKindPtr != null;
+
+        // Write 32 B L1 internal node directly (FirstChildIndex indexes 16 B leaf table!)
+        dstInternals[l1NodeIdx] = new Tree64InternalNodeV2(
+            mix,
+            unif,
+            mix != 0UL ? (uint)firstLeafNode : 0u,
+            unif != 0UL ? (uint)firstL1Val : 0u);
+
+        ulong uRem = unif;
+        while (uRem != 0UL)
+        {
+            int lb = Tree64BitOps.TrailingZeroCount(uRem);
+            uRem &= uRem - 1UL;
+            int bx = baseBX + ((lb >> 4) & 3);
+            int by = baseBY + ((lb >> 2) & 3);
+            int bz = baseBZ + (lb & 3);
+            int bIdx = (bx << 8) | (by << 4) | bz;
+            if (rec)
+            {
+                s.SlotKindPtr[bIdx] = 1;
+                s.SlotValIndexPtr[bIdx] = valCursor;
+            }
+            dstVals[valCursor++] = entries[bIdx].UniformValue;
+        }
+
+        int valSize = Unsafe.SizeOf<T>();
+        ulong mRem = mix;
+        while (mRem != 0UL)
+        {
+            int lb = Tree64BitOps.TrailingZeroCount(mRem);
+            mRem &= mRem - 1UL;
+            int bx = baseBX + ((lb >> 4) & 3);
+            int by = baseBY + ((lb >> 2) & 3);
+            int bz = baseBZ + (lb & 3);
+            int bIdx = (bx << 8) | (by << 4) | bz;
+            ref BrickEntry e = ref entries[bIdx];
+            int cnt = e.ValCount;
+            if (rec)
+            {
+                s.SlotKindPtr[bIdx] = 2;
+                s.SlotValCountPtr[bIdx] = (byte)cnt;
+                s.SlotValIndexPtr[bIdx] = valCursor;
+                s.SlotNodeIndexPtr[bIdx] = leafNodeCursor;
+            }
+            dstLeaves[leafNodeCursor++] = new Tree64LeafNodeV2(e.LeafMask, (uint)valCursor, (uint)cnt);
+            Unsafe.CopyBlockUnaligned(dstVals + valCursor, slab + e.ValStart, (uint)(cnt * valSize));
+            valCursor += cnt;
+        }
     }
 
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private unsafe bool TryEmitLevel6DirectV1Core(Span<byte> destination, out int bytesWritten, out byte[]? ownedPacket, bool allocateOwned)
+    private unsafe bool TryEmitLevel6DirectCore(
+        Span<byte> destination,
+        out int bytesWritten,
+        out byte[]? ownedPacket,
+        bool allocateOwned,
+        Tree64FormatVersion format,
+        bool recordInPlace)
     {
         ownedPacket = null;
         bytesWritten = 0;
+        bool isV2 = format == Tree64FormatVersion.V2;
 
         var nonEmptyArr = _blockNonEmpty!;
         var mixedArr = _blockMixedMask!;
@@ -996,21 +1359,34 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
 
         if (rootSubMask == 0UL)
         {
+            if (recordInPlace) _inPlaceValid = false;
             if (rootLeafMask == 0UL)
             {
-                if (allocateOwned) { ownedPacket = Tree64Codec<T>.BuildUniformOwned(default, 6); return true; }
-                return Tree64Codec<T>.TryBuildUniform(default, 6, destination, out bytesWritten);
+                if (allocateOwned)
+                {
+                    ownedPacket = isV2 ? Tree64Codec<T>.BuildUniformOwnedV2(default, 6) : Tree64Codec<T>.BuildUniformOwned(default, 6);
+                    return true;
+                }
+                return isV2
+                    ? Tree64Codec<T>.TryBuildUniformV2(default, 6, destination, out bytesWritten)
+                    : Tree64Codec<T>.TryBuildUniform(default, 6, destination, out bytesWritten);
             }
             if (rootLeafMask == ulong.MaxValue && allRootUniformSame)
             {
-                if (allocateOwned) { ownedPacket = Tree64Codec<T>.BuildUniformOwned(firstRootU, 6); return true; }
-                return Tree64Codec<T>.TryBuildUniform(firstRootU, 6, destination, out bytesWritten);
+                if (allocateOwned)
+                {
+                    ownedPacket = isV2 ? Tree64Codec<T>.BuildUniformOwnedV2(firstRootU, 6) : Tree64Codec<T>.BuildUniformOwned(firstRootU, 6);
+                    return true;
+                }
+                return isV2
+                    ? Tree64Codec<T>.TryBuildUniformV2(firstRootU, 6, destination, out bytesWritten)
+                    : Tree64Codec<T>.TryBuildUniform(firstRootU, 6, destination, out bytesWritten);
             }
         }
 
         // Compute exact node and value offsets for every active 16^3 block.
         int l1Start = 1;
-        int leafCursor = 1 + activeCount;
+        int leafCursor = isV2 ? 0 : 1 + activeCount;
         int valCursor = rootLeafCnt;
 
         for (int i = 0; i < activeCount; i++)
@@ -1028,13 +1404,28 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
             valCursor += unifCnt + mixedValSumArr[rb];
         }
 
-        int totalNodes = leafCursor;
         int totalValues = valCursor;
         int valueSize = Unsafe.SizeOf<T>();
-        int valueAlign = Math.Max(4, valueSize);
-        int rawNodeEnd = checked(Tree64Codec.HeaderSize + totalNodes * Tree64Node.ByteSize);
-        int valuesOffset = Tree64Codec.AlignUp(rawNodeEnd, valueAlign);
-        int totalBytes = Tree64Codec.AlignUp(checked(valuesOffset + totalValues * valueSize), 4);
+        int leafOffset = 0;
+        int valuesOffset;
+        int totalBytes;
+        int rawNodeEnd;
+
+        if (isV2)
+        {
+            int internalCount = 1 + activeCount;
+            int leafCount = leafCursor;
+            totalBytes = Tree64Codec<T>.ComputeTreeV2ByteLength(internalCount, leafCount, totalValues, out leafOffset, out valuesOffset);
+            rawNodeEnd = leafOffset + leafCount * Tree64LeafNodeV2.ByteSize;
+        }
+        else
+        {
+            int totalNodes = leafCursor;
+            int valueAlign = Math.Max(4, valueSize);
+            rawNodeEnd = checked(Tree64Codec.HeaderSize + totalNodes * Tree64Node.ByteSize);
+            valuesOffset = Tree64Codec.AlignUp(rawNodeEnd, valueAlign);
+            totalBytes = Tree64Codec.AlignUp(checked(valuesOffset + totalValues * valueSize), 4);
+        }
 
         Span<byte> outSpan;
         if (allocateOwned)
@@ -1050,14 +1441,24 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         {
             if (destination.Length < totalBytes)
             {
+                if (recordInPlace) _inPlaceValid = false;
                 bytesWritten = 0;
                 return false;
             }
             outSpan = destination.Slice(0, totalBytes);
         }
 
-        Tree64Codec.WriteHeader(outSpan, VoxelType<T>.SizeCode, 6, Tree64StorageKind.Tree,
-            (uint)totalNodes, (uint)totalValues, (uint)valuesOffset);
+        if (isV2)
+        {
+            Tree64Codec.WriteHeaderV2(outSpan, VoxelType<T>.SizeCode, 6, Tree64StorageKind.Tree,
+                (uint)(1 + activeCount), (uint)leafCursor, (uint)leafOffset, (uint)totalValues, (uint)valuesOffset);
+        }
+        else
+        {
+            Tree64Codec.WriteHeader(outSpan, VoxelType<T>.SizeCode, 6, Tree64StorageKind.Tree,
+                (uint)leafCursor, (uint)totalValues, (uint)valuesOffset);
+        }
+
         if (valuesOffset > rawNodeEnd)
             outSpan.Slice(rawNodeEnd, valuesOffset - rawNodeEnd).Clear();
         int rawValuesEnd = valuesOffset + totalValues * valueSize;
@@ -1065,15 +1466,23 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
             outSpan.Slice(rawValuesEnd, totalBytes - rawValuesEnd).Clear();
 
         // Write root node + root uniform leaf values
-        Tree64Node rootNode = new Tree64Node(
-            rootSubMask,
-            rootLeafMask,
-            activeCount > 0 ? 1u : 0u,
-            0u);
-        Unsafe.WriteUnaligned(ref Unsafe.Add(ref MemoryMarshal.GetReference(outSpan), Tree64Codec.HeaderSize), rootNode);
+        if (isV2)
+        {
+            var rootNodeV2 = new Tree64InternalNodeV2(rootSubMask, rootLeafMask, activeCount > 0 ? 1u : 0u, 0u);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref MemoryMarshal.GetReference(outSpan), Tree64Codec.HeaderSizeV2), rootNodeV2);
+        }
+        else
+        {
+            var rootNode = new Tree64Node(rootSubMask, rootLeafMask, activeCount > 0 ? 1u : 0u, 0u);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref MemoryMarshal.GetReference(outSpan), Tree64Codec.HeaderSize), rootNode);
+        }
+
         if (rootLeafCnt > 0)
             MemoryMarshal.AsBytes(rootLeafVals.Slice(0, rootLeafCnt))
                 .CopyTo(outSpan.Slice(valuesOffset, rootLeafCnt * valueSize));
+
+        if (recordInPlace)
+            EnsureInPlaceTables();
 
         if (activeCount > 0)
         {
@@ -1082,6 +1491,10 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
             fixed (T* slabPtr = _brickValSlab)
             fixed (ulong* nePtr = nonEmptyArr)
             fixed (ulong* mxPtr = mixedArr)
+            fixed (byte* skPtr = recordInPlace ? _inPlaceSlotKind : null)
+            fixed (byte* scPtr = recordInPlace ? _inPlaceSlotValCount : null)
+            fixed (int* svPtr = recordInPlace ? _inPlaceSlotValIndex : null)
+            fixed (int* snPtr = recordInPlace ? _inPlaceSlotNodeIndex : null)
             {
                 var state = new Level6DirectEmitState
                 {
@@ -1094,8 +1507,13 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
                     BlockL1NodeIdx = blockL1NodeIdx,
                     BlockLeafNodeBase = blockLeafNodeBase,
                     BlockValBase = blockValBase,
+                    LeafNodesOffset = leafOffset,
                     ValuesOffset = valuesOffset,
-                    ActiveCount = activeCount
+                    ActiveCount = activeCount,
+                    SlotKindPtr = skPtr,
+                    SlotValCountPtr = scPtr,
+                    SlotValIndexPtr = svPtr,
+                    SlotNodeIndexPtr = snPtr
                 };
 
                 int dop = totalBytes >= 131072
@@ -1104,18 +1522,41 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
                 if (dop > 1)
                 {
 #if NET10_0_OR_GREATER
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorker, null, (nint)(&state));
+                    if (isV2)
+                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorkerV2, null, (nint)(&state));
+                    else
+                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorker, null, (nint)(&state));
 #else
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, s_level6DirectBlockWorker, null, (nint)(&state));
+                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound,
+                        isV2 ? s_level6DirectBlockWorkerV2 : s_level6DirectBlockWorker, null, (nint)(&state));
 #endif
                 }
                 else
                 {
                     nint addr = (nint)(&state);
-                    for (int i = 0; i < activeCount; i++)
-                        Level6DirectBlockWorker(null, addr, i);
+                    if (isV2)
+                        for (int i = 0; i < activeCount; i++) Level6DirectBlockWorkerV2(null, addr, i);
+                    else
+                        for (int i = 0; i < activeCount; i++) Level6DirectBlockWorker(null, addr, i);
                 }
             }
+        }
+
+        if (recordInPlace)
+        {
+            ref byte hRef = ref MemoryMarshal.GetReference(outSpan);
+            _inPlaceHdr0 = Unsafe.ReadUnaligned<ulong>(ref hRef);
+            _inPlaceHdr1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 8));
+            if (isV2)
+            {
+                _inPlaceHdr2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 16));
+                _inPlaceHdr3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hRef, 24));
+            }
+            _inPlaceFormat = format;
+            _inPlaceTotalBytes = totalBytes;
+            _inPlaceLeafNodesOffset = leafOffset;
+            _inPlaceValuesOffset = valuesOffset;
+            _inPlaceValid = true;
         }
 
         bytesWritten = totalBytes;
@@ -1124,12 +1565,21 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
 
     private byte[] EmitLevel6DirectOwnedV1()
     {
-        TryEmitLevel6DirectV1Core(Span<byte>.Empty, out _, out byte[]? owned, allocateOwned: true);
+        TryEmitLevel6DirectCore(Span<byte>.Empty, out _, out byte[]? owned, allocateOwned: true, Tree64FormatVersion.V1, recordInPlace: false);
         return owned!;
     }
 
-    private bool TryEmitLevel6DirectV1(Span<byte> destination, out int bytesWritten) =>
-        TryEmitLevel6DirectV1Core(destination, out bytesWritten, out _, allocateOwned: false);
+    private byte[] EmitLevel6DirectOwnedV2()
+    {
+        TryEmitLevel6DirectCore(Span<byte>.Empty, out _, out byte[]? owned, allocateOwned: true, Tree64FormatVersion.V2, recordInPlace: false);
+        return owned!;
+    }
+
+    private bool TryEmitLevel6DirectV1(Span<byte> destination, out int bytesWritten, bool recordInPlace) =>
+        TryEmitLevel6DirectCore(destination, out bytesWritten, out _, allocateOwned: false, Tree64FormatVersion.V1, recordInPlace);
+
+    private bool TryEmitLevel6DirectV2(Span<byte> destination, out int bytesWritten, bool recordInPlace) =>
+        TryEmitLevel6DirectCore(destination, out bytesWritten, out _, allocateOwned: false, Tree64FormatVersion.V2, recordInPlace);
 
     private byte[] EmitCachedTreeOwned(Tree64FormatVersion format)
     {
@@ -1447,15 +1897,21 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         }
     }
 
-    /// <summary>Returns all pooled voxel, brick-slab, and emit scratch buffers to <see cref="ArrayPool{T}.Shared"/>.</summary>
+    /// <summary>Returns all pooled voxel, brick-slab, in-place layout, and emit scratch buffers to <see cref="ArrayPool{T}.Shared"/>.</summary>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _inPlaceValid = false;
         if (_voxels is not null) { ArrayPool<T>.Shared.Return(_voxels); _voxels = null; }
         if (_brickValSlab is not null) { ArrayPool<T>.Shared.Return(_brickValSlab); _brickValSlab = null; }
         if (_emitNodes is not null) { ArrayPool<Tree64Node>.Shared.Return(_emitNodes); _emitNodes = null; }
         if (_emitValues is not null) { ArrayPool<T>.Shared.Return(_emitValues); _emitValues = null; }
+        if (_inPlaceSlotKind is not null) { ArrayPool<byte>.Shared.Return(_inPlaceSlotKind); _inPlaceSlotKind = null; }
+        if (_inPlaceSlotValCount is not null) { ArrayPool<byte>.Shared.Return(_inPlaceSlotValCount); _inPlaceSlotValCount = null; }
+        if (_inPlaceSlotValIndex is not null) { ArrayPool<int>.Shared.Return(_inPlaceSlotValIndex); _inPlaceSlotValIndex = null; }
+        if (_inPlaceSlotNodeIndex is not null) { ArrayPool<int>.Shared.Return(_inPlaceSlotNodeIndex); _inPlaceSlotNodeIndex = null; }
+        if (_inPlaceDirtyBuf is not null) { ArrayPool<int>.Shared.Return(_inPlaceDirtyBuf); _inPlaceDirtyBuf = null; }
         _cachedTree = null;
     }
 }
@@ -1516,6 +1972,12 @@ public sealed class MutableTree64 : IDisposable
     /// <summary>Flushes dirty bricks directly into caller-owned 32-bit words.</summary>
     public bool TryFlush(Span<uint> destinationWords, out int wordsWritten, Tree64BuildOptions options = default) =>
         _inner.TryFlush(destinationWords, out wordsWritten, options);
+    /// <summary>Updates a caller-owned byte buffer in place when layout is unchanged, falling back to full flush otherwise.</summary>
+    public bool TryFlushInPlace(Span<byte> buffer, ref int bytesWritten, Tree64BuildOptions options = default) =>
+        _inner.TryFlushInPlace(buffer, ref bytesWritten, options);
+    /// <summary>Updates a caller-owned 32-bit word buffer in place when layout is unchanged, falling back to full flush otherwise.</summary>
+    public bool TryFlushInPlace(Span<uint> bufferWords, ref int wordsWritten, Tree64BuildOptions options = default) =>
+        _inner.TryFlushInPlace(bufferWords, ref wordsWritten, options);
     /// <inheritdoc />
     public void Dispose() => _inner.Dispose();
 }

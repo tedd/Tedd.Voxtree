@@ -943,6 +943,131 @@ public sealed class Tree64PublicApiTests
     }
 
     [Theory]
+    [InlineData(Tree64FormatVersion.V1)]
+    [InlineData(Tree64FormatVersion.V2)]
+    public void Phase6A_MutableTree64TryFlushInPlaceMatchesOracleAndAllocatesZero(Tree64FormatVersion format)
+    {
+        const int levels = 6;
+        const int side = 1 << levels;
+        const int count = 1 << (levels * 3);
+        var opts = format == Tree64FormatVersion.V2 ? Tree64BuildOptions.FormatV2 : default;
+        var oracle = CreateRichTerrain(levels);
+        var initial = Tree64FullConverter.Convert<uint>(oracle, levels, opts);
+        using var mut = new MutableTree64<uint>(initial);
+
+        var buf = new byte[Tree64.GetMaximumSize(levels)];
+        int bytesWritten = 0;
+
+        // 1. Initial flush populates buffer & layout cache
+        Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+        Assert.True(bytesWritten > 0);
+        Assert.Equal(initial.Data.ToArray(), buf.AsSpan(0, bytesWritten).ToArray());
+
+        // 2. Zero-dirty no-op stays valid and identical
+        int prevLen = bytesWritten;
+        Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+        Assert.Equal(prevLen, bytesWritten);
+
+        // 3. Collect mixed-brick non-zero voxels & perform same-count material swaps (in-place fast path!)
+        var rng = new Random(7001 + (int)format);
+        var editCoords = new (int x, int y, int z)[16];
+        int found = 0;
+        for (int tries = 0; tries < 20000 && found < 16; tries++)
+        {
+            int x = rng.Next(side), y = 16 + rng.Next(24), z = rng.Next(side);
+            if (oracle[(x * side + y) * side + z] != 0u)
+                editCoords[found++] = (x, y, z);
+        }
+        Assert.Equal(16, found);
+
+        var unpacked = new uint[count];
+        for (int round = 0; round < 4; round++)
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                var (x, y, z) = editCoords[i];
+                uint v = (uint)(100 + round * 20 + i);
+                oracle[(x * side + y) * side + z] = v;
+                mut.Set(x, y, z, v);
+            }
+            Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+            Assert.Equal(prevLen, bytesWritten); // Exact same size -> patched in-place!
+            var span = new Tree64Span(buf.AsSpan(0, bytesWritten));
+            Assert.True(span.IsWellFormed());
+            Assert.Equal(format, span.EncodingVersion);
+            span.CopyTo(unpacked);
+            Assert.Equal(oracle, unpacked);
+        }
+
+        // 4. Same-popcount LeafMask shift inside a mixed brick (clear one solid voxel, set one air voxel in same brick)
+        int shiftBrickX = -1, shiftBrickY = -1, shiftBrickZ = -1;
+        int solidIdx = -1, airIdx = -1;
+        for (int bx = 0; bx < 16 && shiftBrickX < 0; bx++)
+        for (int by = 0; by < 16 && shiftBrickX < 0; by++)
+        for (int bz = 0; bz < 16 && shiftBrickX < 0; bz++)
+        {
+            var brk = mut.GetBrick4x4x4Span(bx, by, bz);
+            int s = -1, a = -1;
+            for (int k = 0; k < 64; k++)
+            {
+                if (brk[k] != 0u && s < 0) s = k;
+                else if (brk[k] == 0u && a < 0) a = k;
+            }
+            if (s >= 0 && a >= 0) { shiftBrickX = bx; shiftBrickY = by; shiftBrickZ = bz; solidIdx = s; airIdx = a; }
+        }
+        Assert.True(shiftBrickX >= 0);
+        int sx = (shiftBrickX << 2) | ((solidIdx >> 4) & 3), sy = (shiftBrickY << 2) | ((solidIdx >> 2) & 3), sz = (shiftBrickZ << 2) | (solidIdx & 3);
+        int ax = (shiftBrickX << 2) | ((airIdx >> 4) & 3), ay = (shiftBrickY << 2) | ((airIdx >> 2) & 3), az = (shiftBrickZ << 2) | (airIdx & 3);
+        oracle[(sx * side + sy) * side + sz] = 0u;
+        oracle[(ax * side + ay) * side + az] = 321u;
+        mut.Set(sx, sy, sz, 0u);
+        mut.Set(ax, ay, az, 321u);
+        Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+        Assert.Equal(prevLen, bytesWritten);
+        Assert.True(new Tree64Span(buf.AsSpan(0, bytesWritten)).IsWellFormed());
+        new Tree64Span(buf.AsSpan(0, bytesWritten)).CopyTo(unpacked);
+        Assert.Equal(oracle, unpacked);
+
+        // 5. Strict 0 B steady-state allocation check on TryFlushInPlace!
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int iter = 0; iter < 8; iter++)
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                var (x, y, z) = editCoords[i];
+                uint v = (uint)(500 + iter * 16 + i);
+                oracle[(x * side + y) * side + z] = v;
+                mut.Set(x, y, z, v);
+            }
+            Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+        }
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(0L, allocAfter - allocBefore);
+
+        // 6. Structural fallback (voxel added into air increases popcount -> seamless full rewrite!)
+        oracle[(0 * side + 63) * side + 0] = 777u;
+        mut.Set(0, 63, 0, 777u);
+        Assert.True(mut.TryFlushInPlace(buf, ref bytesWritten, opts));
+        Assert.NotEqual(prevLen, bytesWritten);
+        Assert.True(new Tree64Span(buf.AsSpan(0, bytesWritten)).IsWellFormed());
+        new Tree64Span(buf.AsSpan(0, bytesWritten)).CopyTo(unpacked);
+        Assert.Equal(oracle, unpacked);
+
+        // 7. Word-span overload + stale/mismatched buffer seamlessly rewrites
+        var wordBuf = new uint[Tree64.GetMaximumWordCount(levels)];
+        int wordsWritten = 0;
+        Assert.True(mut.TryFlushInPlace(wordBuf, ref wordsWritten, opts));
+        Assert.Equal(bytesWritten >> 2, wordsWritten);
+        Assert.Equal(buf.AsSpan(0, bytesWritten).ToArray(), MemoryMarshal.AsBytes(wordBuf.AsSpan(0, wordsWritten)).ToArray());
+
+        // 8. Undersized buffer returns false on structural expansion without throwing
+        mut.Set(63, 63, 63, 888u);
+        int smallLen = 16;
+        Assert.False(mut.TryFlushInPlace(buf.AsSpan(0, 16), ref smallLen, opts));
+        Assert.Equal(0, smallLen);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
