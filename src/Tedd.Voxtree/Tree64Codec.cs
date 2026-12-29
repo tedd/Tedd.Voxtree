@@ -67,6 +67,34 @@ internal static class Tree64BitOps
     }
 }
 
+internal static class Tree64SimdTables
+{
+    // 2 KiB L1D-resident SIMD-12 compaction table (ALG-08/SIMD-12):
+    // CompressPerm8[m] packs the 0..7 bit positions set in 8-bit mask m into bytes 0..popcnt(m)-1.
+    // Drives VPMOVZXBD+VPERMD (uint), VPSHUFB (byte), and UnpackLow+VPSHUFB (ushort) with one 2 KiB table!
+    internal static readonly ulong[] CompressPerm8 = CreateCompressPerm8();
+
+    private static ulong[] CreateCompressPerm8()
+    {
+        var table = new ulong[256];
+        for (int m = 0; m < 256; m++)
+        {
+            ulong packed = 0UL;
+            int outLane = 0;
+            for (int bit = 0; bit < 8; bit++)
+            {
+                if ((m & (1 << bit)) != 0)
+                {
+                    packed |= (ulong)(uint)bit << (outLane << 3);
+                    outLane++;
+                }
+            }
+            table[m] = packed;
+        }
+        return table;
+    }
+}
+
 internal static class Tree64ThrowHelper
 {
     [System.Diagnostics.CodeAnalysis.DoesNotReturn]
@@ -935,6 +963,22 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             start = (uint)ValueCount;
             int absStart = ValueStart + ValueCount;
             ValueCount = next;
+#if NET10_0_OR_GREATER
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Values), (nuint)(uint)absStart);
+#else
+            return ref Values[absStart];
+#endif
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ref T ReserveValuesWithSlack(int count, int slack, out uint start)
+        {
+            int needed = ValueCount + count + slack;
+            if (needed > ValueCapacity)
+                GrowValues(needed);
+            start = (uint)ValueCount;
+            int absStart = ValueStart + ValueCount;
+            ValueCount += count;
 #if NET10_0_OR_GREATER
             return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Values), (nuint)(uint)absStart);
 #else

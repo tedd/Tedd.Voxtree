@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if NET10_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 
 namespace Tedd.Voxtree;
@@ -112,6 +113,64 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return uniformMask;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ReadVarUIntTrusted(ref byte bodyRef, ref nuint cursor)
+    {
+        uint b0 = Unsafe.Add(ref bodyRef, cursor);
+        if (b0 < 0x80u) { cursor++; return b0; }
+        uint b1 = Unsafe.Add(ref bodyRef, cursor + 1);
+        if (b1 < 0x80u) { cursor += 2; return (b0 & 0x7Fu) | (b1 << 7); }
+        return ReadVarUIntTrustedWide(ref bodyRef, ref cursor, b0, b1);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint ReadVarUIntTrustedWide(ref byte bodyRef, ref nuint cursor, uint b0, uint b1)
+    {
+        uint v = (b0 & 0x7Fu) | ((b1 & 0x7Fu) << 7);
+        cursor += 2;
+        uint b2 = Unsafe.Add(ref bodyRef, cursor++);
+        v |= (b2 & 0x7Fu) << 14;
+        if (b2 < 0x80u) return v;
+        uint b3 = Unsafe.Add(ref bodyRef, cursor++);
+        v |= (b3 & 0x7Fu) << 21;
+        if (b3 < 0x80u) return v;
+        uint b4 = Unsafe.Add(ref bodyRef, cursor++);
+        return v | (b4 << 28);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T ReadValueTrusted(ReadOnlySpan<byte> body, ref byte bodyRef, ref nuint cursor)
+    {
+        if (Unsafe.SizeOf<T>() == 1)
+        {
+            byte b0 = Unsafe.Add(ref bodyRef, cursor);
+            cursor += (nuint)(1 + (b0 >> 7));
+            return Unsafe.As<byte, T>(ref b0);
+        }
+        if (Unsafe.SizeOf<T>() == 2)
+        {
+            ushort v = (ushort)ReadVarUIntTrusted(ref bodyRef, ref cursor);
+            return Unsafe.As<ushort, T>(ref v);
+        }
+        if (Unsafe.SizeOf<T>() == 4)
+        {
+            uint v = ReadVarUIntTrusted(ref bodyRef, ref cursor);
+            return Unsafe.As<uint, T>(ref v);
+        }
+        if (Unsafe.SizeOf<T>() == 8)
+        {
+            uint b0 = Unsafe.Add(ref bodyRef, cursor);
+            if (b0 < 0x80u) { cursor++; ulong v1 = b0; return Unsafe.As<ulong, T>(ref v1); }
+            uint b1 = Unsafe.Add(ref bodyRef, cursor + 1);
+            if (b1 < 0x80u) { cursor += 2; ulong v2 = (b0 & 0x7Fu) | (b1 << 7); return Unsafe.As<ulong, T>(ref v2); }
+        }
+        int intCursor = (int)cursor;
+        if (!TryReadOctreeValue(body, ref intCursor, out T val))
+            Tree64ThrowHelper.ThrowMalformed();
+        cursor = (nuint)(uint)intCursor;
+        return val;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void DecodeOctreeNodeSlow(
         ReadOnlySpan<byte> body,
@@ -120,18 +179,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         Span<T> values,
         Span<uint> distances)
     {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)cursor;
         for (int c = 0; c < 8; c++)
         {
             if ((uniformMask & (1 << c)) != 0)
-            {
-                if (!TryReadOctreeValue(body, ref cursor, out values[c]))
-                    throw new FormatException("The source octree encoding is malformed.");
-            }
+                values[c] = ReadValueTrusted(body, ref bodyRef, ref cur);
             else
-            {
-                if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out distances[c]))
-                    throw new FormatException("The source octree encoding is malformed.");
-            }
+                distances[c] = ReadVarUIntTrusted(ref bodyRef, ref cur);
         }
     }
 
@@ -156,11 +211,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void DecodeOctreeLeaf8Slow(ReadOnlySpan<byte> body, int cursor, Span<T> values)
     {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)cursor;
         for (int g = 0; g < 8; g++)
-        {
-            if (!TryReadOctreeValue(body, ref cursor, out values[g]))
-                throw new FormatException("The source octree encoding is malformed.");
-        }
+            values[g] = ReadValueTrusted(body, ref bodyRef, ref cur);
     }
 
     // -------------------------------------------------------------------------
@@ -477,6 +531,98 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteUniformOctantToSlots(ref T slotRef, int bBase, byte tok)
+    {
+        if (Unsafe.SizeOf<T>() == 1)
+        {
+            ushort pair = (ushort)(tok | (tok << 8));
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), pair);
+            return;
+        }
+        if (Unsafe.SizeOf<T>() == 2)
+        {
+            uint pair = (uint)tok | ((uint)tok << 16);
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 8), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 32), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 40), pair);
+            return;
+        }
+        if (Unsafe.SizeOf<T>() == 4)
+        {
+            ulong pair = (uint)tok | ((ulong)(uint)tok << 32);
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 64), pair);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 80), pair);
+            return;
+        }
+        T v = FromSingleByteOctree(tok);
+        ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+        dstSlot = v;
+        Unsafe.Add(ref dstSlot, 1) = v;
+        Unsafe.Add(ref dstSlot, 4) = v;
+        Unsafe.Add(ref dstSlot, 5) = v;
+        Unsafe.Add(ref dstSlot, 16) = v;
+        Unsafe.Add(ref dstSlot, 17) = v;
+        Unsafe.Add(ref dstSlot, 20) = v;
+        Unsafe.Add(ref dstSlot, 21) = v;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WritePackedLeaf8ToSlots(ref T slotRef, int bBase, ulong gPacked)
+    {
+        if (Unsafe.SizeOf<T>() == 1)
+        {
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, (ushort)gPacked);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), (ushort)(gPacked >> 16));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), (ushort)(gPacked >> 32));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), (ushort)(gPacked >> 48));
+            return;
+        }
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+        {
+            Vector256<ulong> v64 = Avx2.ConvertToVector256Int32(Vector128.CreateScalarUnsafe(gPacked).AsByte()).AsUInt64();
+            Vector128<ulong> lo = v64.GetLower();
+            Vector128<ulong> hi = v64.GetUpper();
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, lo.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), lo.GetElement(1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 64), hi.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 80), hi.GetElement(1));
+            return;
+        }
+        if (Unsafe.SizeOf<T>() == 2 && Sse41.IsSupported)
+        {
+            Vector128<uint> v32 = Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe(gPacked).AsByte()).AsUInt32();
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, v32.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 8), v32.GetElement(1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 32), v32.GetElement(2));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 40), v32.GetElement(3));
+            return;
+        }
+#endif
+        ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+        dstSlot = FromSingleByteOctree((byte)gPacked);
+        Unsafe.Add(ref dstSlot, 1) = FromSingleByteOctree((byte)(gPacked >> 8));
+        Unsafe.Add(ref dstSlot, 4) = FromSingleByteOctree((byte)(gPacked >> 16));
+        Unsafe.Add(ref dstSlot, 5) = FromSingleByteOctree((byte)(gPacked >> 24));
+        Unsafe.Add(ref dstSlot, 16) = FromSingleByteOctree((byte)(gPacked >> 32));
+        Unsafe.Add(ref dstSlot, 17) = FromSingleByteOctree((byte)(gPacked >> 40));
+        Unsafe.Add(ref dstSlot, 20) = FromSingleByteOctree((byte)(gPacked >> 48));
+        Unsafe.Add(ref dstSlot, 21) = FromSingleByteOctree((byte)(gPacked >> 56));
+    }
+
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
@@ -513,28 +659,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             {
                 if (tok == 0) continue;
                 leafMask |= octMasks[o];
-                if (Unsafe.SizeOf<T>() == 1)
-                {
-                    ushort pair = (ushort)(tok | (tok << 8));
-                    ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
-                    Unsafe.WriteUnaligned(ref bRef, pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), pair);
-                }
-                else
-                {
-                    T v = FromSingleByteOctree(tok);
-                    ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
-                    dstSlot = v;
-                    Unsafe.Add(ref dstSlot, 1) = v;
-                    Unsafe.Add(ref dstSlot, 4) = v;
-                    Unsafe.Add(ref dstSlot, 5) = v;
-                    Unsafe.Add(ref dstSlot, 16) = v;
-                    Unsafe.Add(ref dstSlot, 17) = v;
-                    Unsafe.Add(ref dstSlot, 20) = v;
-                    Unsafe.Add(ref dstSlot, 21) = v;
-                }
+                WriteUniformOctantToSlots(ref slotRef, bBase, tok);
             }
             else
             {
@@ -569,31 +694,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         ulong lo = (nz & 3u) | ((nz & 0xCu) << 2);
                         ulong hi = ((nz >> 4) & 3u) | (((nz >> 4) & 0xCu) << 2);
                         leafMask |= (lo | (hi << 16)) << bBase;
-
-                        if (Unsafe.SizeOf<T>() == 1)
-                        {
-                            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
-                            Unsafe.WriteUnaligned(ref bRef, (ushort)gPacked);
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), (ushort)(gPacked >> 16));
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), (ushort)(gPacked >> 32));
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), (ushort)(gPacked >> 48));
-                        }
-                        else
-                        {
-                            ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
-                            dstSlot = FromSingleByteOctree((byte)gPacked);
-                            Unsafe.Add(ref dstSlot, 1) = FromSingleByteOctree((byte)(gPacked >> 8));
-                            Unsafe.Add(ref dstSlot, 4) = FromSingleByteOctree((byte)(gPacked >> 16));
-                            Unsafe.Add(ref dstSlot, 5) = FromSingleByteOctree((byte)(gPacked >> 24));
-                            Unsafe.Add(ref dstSlot, 16) = FromSingleByteOctree((byte)(gPacked >> 32));
-                            Unsafe.Add(ref dstSlot, 17) = FromSingleByteOctree((byte)(gPacked >> 40));
-                            Unsafe.Add(ref dstSlot, 20) = FromSingleByteOctree((byte)(gPacked >> 48));
-                            Unsafe.Add(ref dstSlot, 21) = FromSingleByteOctree((byte)(gPacked >> 56));
-                        }
+                        WritePackedLeaf8ToSlots(ref slotRef, bBase, gPacked);
                         continue;
                     }
                 }
-                leafMask |= DecodeLeaf8IntoSlotsSlow(body, gCursor, bBase, ref slotRef);
+                leafMask |= DecodeLeaf8IntoSlotsSlow(body, ref bodyRef, (nuint)(uint)gCursor, bBase, ref slotRef);
             }
         }
 
@@ -601,14 +706,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static ulong DecodeLeaf8IntoSlotsSlow(ReadOnlySpan<byte> body, int gCursor, int bBase, ref T slotRef)
+    private static ulong DecodeLeaf8IntoSlotsSlow(ReadOnlySpan<byte> body, ref byte bodyRef, nuint gCur, int bBase, ref T slotRef)
     {
         var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         ulong bits = 0UL;
         for (int g = 0; g < 8; g++)
         {
-            if (!TryReadOctreeValue(body, ref gCursor, out T v))
-                throw new FormatException("The source octree encoding is malformed.");
+            T v = ReadValueTrusted(body, ref bodyRef, ref gCur);
             if (!IsZero(in v))
             {
                 int b = bBase + gOffsets[g];
@@ -629,11 +733,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         byte pUniform,
         ref TopDownScratch scratch)
     {
-        Span<T> pVals = stackalloc T[8];
-        Span<uint> pDists = stackalloc uint[8];
         Span<T> slotValues = stackalloc T[64];
-        Span<T> gVals = stackalloc T[8];
-        DecodeOctreeNodeSlow(body, nodeOffset + 1, pUniform, pVals, pDists);
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)(nodeOffset + 1);
 
         ulong leafMask = 0UL;
         var baseSlots = Tree64OctreeTables.OctantBaseSlot;
@@ -645,32 +748,67 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int bBase = baseSlots[o];
             if ((pUniform & (1 << o)) != 0)
             {
-                T v = pVals[o];
+                T v = ReadValueTrusted(body, ref bodyRef, ref cur);
                 if (!IsZero(in v))
                 {
                     leafMask |= octMasks[o];
-                    slotValues[bBase] = v;
-                    slotValues[bBase + 1] = v;
-                    slotValues[bBase + 4] = v;
-                    slotValues[bBase + 5] = v;
-                    slotValues[bBase + 16] = v;
-                    slotValues[bBase + 17] = v;
-                    slotValues[bBase + 20] = v;
-                    slotValues[bBase + 21] = v;
+                    ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                    dstSlot = v;
+                    Unsafe.Add(ref dstSlot, 1) = v;
+                    Unsafe.Add(ref dstSlot, 4) = v;
+                    Unsafe.Add(ref dstSlot, 5) = v;
+                    Unsafe.Add(ref dstSlot, 16) = v;
+                    Unsafe.Add(ref dstSlot, 17) = v;
+                    Unsafe.Add(ref dstSlot, 20) = v;
+                    Unsafe.Add(ref dstSlot, 21) = v;
                 }
             }
             else
             {
-                int cOff = nodeOffset - (int)pDists[o];
-                DecodeOctreeLeaf8(body, cOff, gVals);
+                int cOff = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+                int gCursor = cOff + 1;
+                if (BitConverter.IsLittleEndian && (uint)(body.Length - gCursor) >= 8u)
+                {
+                    ulong gPacked = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)gCursor));
+                    if ((gPacked & 0x8080808080808080UL) == 0UL)
+                    {
+                        if (gPacked == 0UL) continue;
+                        uint nz;
+#if NET10_0_OR_GREATER
+                        if (Vector128.IsHardwareAccelerated)
+                        {
+                            uint zm = Vector128.Equals(Vector128.CreateScalarUnsafe(gPacked).AsByte(), Vector128<byte>.Zero).ExtractMostSignificantBits();
+                            nz = (~zm) & 0xFFu;
+                        }
+                        else
+#endif
+                        {
+                            nz =
+                                ((gPacked & 0xFFUL) != 0 ? 1u : 0u) |
+                                (((gPacked >> 8) & 0xFFUL) != 0 ? 2u : 0u) |
+                                (((gPacked >> 16) & 0xFFUL) != 0 ? 4u : 0u) |
+                                (((gPacked >> 24) & 0xFFUL) != 0 ? 8u : 0u) |
+                                (((gPacked >> 32) & 0xFFUL) != 0 ? 16u : 0u) |
+                                (((gPacked >> 40) & 0xFFUL) != 0 ? 32u : 0u) |
+                                (((gPacked >> 48) & 0xFFUL) != 0 ? 64u : 0u) |
+                                ((gPacked >> 56) != 0 ? 128u : 0u);
+                        }
+                        ulong lo = (nz & 3u) | ((nz & 0xCu) << 2);
+                        ulong hi = ((nz >> 4) & 3u) | (((nz >> 4) & 0xCu) << 2);
+                        leafMask |= (lo | (hi << 16)) << bBase;
+                        WritePackedLeaf8ToSlots(ref slotRef, bBase, gPacked);
+                        continue;
+                    }
+                }
+                nuint gCur = (nuint)(uint)gCursor;
                 for (int g = 0; g < 8; g++)
                 {
-                    T v = gVals[g];
+                    T v = ReadValueTrusted(body, ref bodyRef, ref gCur);
                     if (!IsZero(in v))
                     {
                         int b = bBase + gOffsets[g];
                         leafMask |= 1UL << b;
-                        slotValues[b] = v;
+                        Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
                     }
                 }
             }
@@ -680,24 +818,114 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsUniformLeaf64(ref T slotRef, in T first)
+    {
+#if NET10_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated)
+        {
+            if (Unsafe.SizeOf<T>() == 4)
+            {
+                ref uint uRef = ref Unsafe.As<T, uint>(ref slotRef);
+                Vector256<uint> vF = Vector256.Create(Unsafe.As<T, uint>(ref Unsafe.AsRef(in first)));
+                Vector256<uint> diff =
+                    (Vector256.LoadUnsafe(ref uRef, 0) ^ vF) | (Vector256.LoadUnsafe(ref uRef, 8) ^ vF) |
+                    (Vector256.LoadUnsafe(ref uRef, 16) ^ vF) | (Vector256.LoadUnsafe(ref uRef, 24) ^ vF) |
+                    (Vector256.LoadUnsafe(ref uRef, 32) ^ vF) | (Vector256.LoadUnsafe(ref uRef, 40) ^ vF) |
+                    (Vector256.LoadUnsafe(ref uRef, 48) ^ vF) | (Vector256.LoadUnsafe(ref uRef, 56) ^ vF);
+                return diff == Vector256<uint>.Zero;
+            }
+            if (Unsafe.SizeOf<T>() == 1)
+            {
+                ref byte bRef = ref Unsafe.As<T, byte>(ref slotRef);
+                Vector256<byte> vF = Vector256.Create(Unsafe.As<T, byte>(ref Unsafe.AsRef(in first)));
+                return ((Vector256.LoadUnsafe(ref bRef, 0) ^ vF) | (Vector256.LoadUnsafe(ref bRef, 32) ^ vF)) == Vector256<byte>.Zero;
+            }
+            if (Unsafe.SizeOf<T>() == 2)
+            {
+                ref ushort sRef = ref Unsafe.As<T, ushort>(ref slotRef);
+                Vector256<ushort> vF = Vector256.Create(Unsafe.As<T, ushort>(ref Unsafe.AsRef(in first)));
+                Vector256<ushort> diff =
+                    (Vector256.LoadUnsafe(ref sRef, 0) ^ vF) | (Vector256.LoadUnsafe(ref sRef, 16) ^ vF) |
+                    (Vector256.LoadUnsafe(ref sRef, 32) ^ vF) | (Vector256.LoadUnsafe(ref sRef, 48) ^ vF);
+                return diff == Vector256<ushort>.Zero;
+            }
+        }
+#endif
+        for (nuint k = 1; k < 64; k++)
+            if (!AreEqual(in Unsafe.Add(ref slotRef, k), in first))
+                return false;
+        return true;
+    }
+
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompactLeaf64UInt32(ulong leafMask, ref uint srcU, ref uint dstU)
+    {
+        ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+        nuint outIdx = 0;
+        ulong m = leafMask;
+        for (nuint off = 0; m != 0UL; off += 8, m >>= 8)
+        {
+            uint m8 = (uint)m & 0xFFu;
+            if (m8 == 0u) continue;
+            Vector256<uint> v = Vector256.LoadUnsafe(ref srcU, off);
+            Vector256<int> perm = Avx2.ConvertToVector256Int32(Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)m8)).AsByte());
+            Avx2.PermuteVar8x32(v, perm.AsUInt32()).StoreUnsafe(ref dstU, outIdx);
+            outIdx += (nuint)BitOperations.PopCount(m8);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompactLeaf64Byte(ulong leafMask, ref byte srcB, ref byte dstB)
+    {
+        ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+        nuint outIdx = 0;
+        ulong m = leafMask;
+        for (nuint off = 0; m != 0UL; off += 8, m >>= 8)
+        {
+            uint m8 = (uint)m & 0xFFu;
+            if (m8 == 0u) continue;
+            ulong v8 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcB, off));
+            Vector128<byte> perm = Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)m8)).AsByte();
+            Vector128<byte> compacted = Ssse3.Shuffle(Vector128.CreateScalarUnsafe(v8).AsByte(), perm);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstB, outIdx), compacted.AsUInt64().GetElement(0));
+            outIdx += (nuint)BitOperations.PopCount(m8);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompactLeaf64UInt16(ulong leafMask, ref ushort srcS, ref ushort dstS)
+    {
+        ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+        Vector128<byte> ones = Vector128.Create((byte)1);
+        nuint outIdx = 0;
+        ulong m = leafMask;
+        for (nuint off = 0; m != 0UL; off += 8, m >>= 8)
+        {
+            uint m8 = (uint)m & 0xFFu;
+            if (m8 == 0u) continue;
+            Vector128<ushort> v = Vector128.LoadUnsafe(ref srcS, off);
+            Vector128<byte> p8 = Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)m8)).AsByte();
+            Vector128<byte> p2 = p8 + p8;
+            Vector128<byte> p16 = Sse2.UnpackLow(p2, p2 + ones);
+            Ssse3.Shuffle(v.AsByte(), p16).AsUInt16().StoreUnsafe(ref dstS, outIdx);
+            outIdx += (nuint)BitOperations.PopCount(m8);
+        }
+    }
+#endif
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static SubtreeOutcome FinalizeOctreeLeaf4(ulong leafMask, Span<T> slotValues, ref TopDownScratch scratch)
     {
         if (leafMask == 0UL)
             return SubtreeOutcome.Empty;
 
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+
         if (leafMask == ulong.MaxValue)
         {
-            T first = slotValues[0];
-            bool allSame = true;
-            for (int k = 1; k < 64; k++)
-            {
-                if (!AreEqual(in slotValues[k], in first))
-                {
-                    allSame = false;
-                    break;
-                }
-            }
-            if (allSame)
+            T first = slotRef;
+            if (IsUniformLeaf64(ref slotRef, in first))
                 return SubtreeOutcome.Uniform(first);
 
             ref T fullDst = ref scratch.ReserveValues(64, out uint fvFull);
@@ -706,14 +934,33 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         int count = Tree64BitOps.PopCount(leafMask);
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+        {
+            ref uint dstU = ref Unsafe.As<T, uint>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxU));
+            CompactLeaf64UInt32(leafMask, ref Unsafe.As<T, uint>(ref slotRef), ref dstU);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxU));
+        }
+        if (Unsafe.SizeOf<T>() == 1 && Ssse3.IsSupported)
+        {
+            ref byte dstB = ref Unsafe.As<T, byte>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxB));
+            CompactLeaf64Byte(leafMask, ref Unsafe.As<T, byte>(ref slotRef), ref dstB);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxB));
+        }
+        if (Unsafe.SizeOf<T>() == 2 && Ssse3.IsSupported)
+        {
+            ref ushort dstS = ref Unsafe.As<T, ushort>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxS));
+            CompactLeaf64UInt16(leafMask, ref Unsafe.As<T, ushort>(ref slotRef), ref dstS);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxS));
+        }
+#endif
         ref T dst = ref scratch.ReserveValues(count, out uint fvIdx);
-        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
-        nuint outIdx = 0;
+        nuint outScalar = 0;
         ulong rem = leafMask;
         while (rem != 0UL)
         {
             int b = Tree64BitOps.TrailingZeroCount(rem);
-            Unsafe.Add(ref dst, outIdx++) = Unsafe.Add(ref slotRef, (nuint)(uint)b);
+            Unsafe.Add(ref dst, outScalar++) = Unsafe.Add(ref slotRef, (nuint)(uint)b);
             rem &= rem - 1UL;
         }
         return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdx));
@@ -1128,9 +1375,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return any;
     }
 
-#if NET10_0_OR_GREATER
-    [SkipLocalsInit]
-#endif
+    // Zero-decode canonical LEB128 occupancy filler (ALG-05): a canonical varint is 0 iff its first byte == 0!
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool FillOccupancyOctLevel2Slow(
         ReadOnlySpan<byte> body,
@@ -1140,10 +1385,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int side, int wordsPerRow,
         ref ulong occRef)
     {
-        Span<T> vals = stackalloc T[8];
-        Span<uint> dists = stackalloc uint[8];
-        DecodeOctreeNodeSlow(body, nodeOffset + 1, uniformMask, vals, dists);
         ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)(nodeOffset + 1);
 
         int planeWords = side * wordsPerRow;
         int wz = bz >> 6;
@@ -1160,8 +1403,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             if ((uniformMask & (1 << c)) != 0)
             {
-                if (!IsZero(in vals[c]))
+                uint b0 = Unsafe.Add(ref bodyRef, cur++);
+                if (b0 != 0u)
                 {
+                    if (b0 >= 0x80u)
+                    {
+                        while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                    }
                     ulong mask2 = 3UL << shift;
                     Unsafe.Add(ref occRef, row) |= mask2;
                     Unsafe.Add(ref occRef, row + uWpr) |= mask2;
@@ -1172,7 +1420,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
             else
             {
-                int childOffset = nodeOffset - (int)dists[c];
+                int childOffset = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
                 if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
                     any = true;
             }
@@ -1239,12 +1487,20 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static uint ReadLeaf2x2x2NonZeroMaskSlow(ReadOnlySpan<byte> body, int cursor)
     {
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)cursor;
         uint nz = 0u;
         for (int g = 0; g < 8; g++)
         {
-            if (!TryReadOctreeValue(body, ref cursor, out T v))
-                throw new FormatException("The source octree encoding is malformed.");
-            if (!IsZero(in v)) nz |= 1u << g;
+            uint b0 = Unsafe.Add(ref bodyRef, cur++);
+            if (b0 != 0u)
+            {
+                nz |= 1u << g;
+                if (b0 >= 0x80u)
+                {
+                    while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                }
+            }
         }
         return nz;
     }
@@ -1921,28 +2177,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int bBase = baseSlots[o];
             if ((pUniform & (1 << o)) != 0)
             {
-                if (Unsafe.SizeOf<T>() == 1)
-                {
-                    ushort pair = (ushort)(tok | (tok << 8));
-                    ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
-                    Unsafe.WriteUnaligned(ref bRef, pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), pair);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), pair);
-                }
-                else
-                {
-                    T v = FromSingleByteOctree(tok);
-                    ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
-                    dstSlot = v;
-                    Unsafe.Add(ref dstSlot, 1) = v;
-                    Unsafe.Add(ref dstSlot, 4) = v;
-                    Unsafe.Add(ref dstSlot, 5) = v;
-                    Unsafe.Add(ref dstSlot, 16) = v;
-                    Unsafe.Add(ref dstSlot, 17) = v;
-                    Unsafe.Add(ref dstSlot, 20) = v;
-                    Unsafe.Add(ref dstSlot, 21) = v;
-                }
+                WriteUniformOctantToSlots(ref slotRef, bBase, tok);
             }
             else
             {
@@ -1953,30 +2188,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     ulong gPacked = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)gCursor));
                     if ((gPacked & 0x8080808080808080UL) == 0UL)
                     {
-                        if (Unsafe.SizeOf<T>() == 1)
-                        {
-                            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
-                            Unsafe.WriteUnaligned(ref bRef, (ushort)gPacked);
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 4), (ushort)(gPacked >> 16));
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), (ushort)(gPacked >> 32));
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 20), (ushort)(gPacked >> 48));
-                        }
-                        else
-                        {
-                            ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
-                            dstSlot = FromSingleByteOctree((byte)gPacked);
-                            Unsafe.Add(ref dstSlot, 1) = FromSingleByteOctree((byte)(gPacked >> 8));
-                            Unsafe.Add(ref dstSlot, 4) = FromSingleByteOctree((byte)(gPacked >> 16));
-                            Unsafe.Add(ref dstSlot, 5) = FromSingleByteOctree((byte)(gPacked >> 24));
-                            Unsafe.Add(ref dstSlot, 16) = FromSingleByteOctree((byte)(gPacked >> 32));
-                            Unsafe.Add(ref dstSlot, 17) = FromSingleByteOctree((byte)(gPacked >> 40));
-                            Unsafe.Add(ref dstSlot, 20) = FromSingleByteOctree((byte)(gPacked >> 48));
-                            Unsafe.Add(ref dstSlot, 21) = FromSingleByteOctree((byte)(gPacked >> 56));
-                        }
+                        WritePackedLeaf8ToSlots(ref slotRef, bBase, gPacked);
                         continue;
                     }
                 }
-                DecodeLeaf8IntoSlotsMaskedSlow(body, gCursor, bBase, octShell, ref slotRef);
+                DecodeLeaf8IntoSlotsMaskedSlow(body, ref bodyRef, (nuint)(uint)gCursor, bBase, octShell, ref slotRef);
             }
         }
 
@@ -1984,16 +2200,21 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void DecodeLeaf8IntoSlotsMaskedSlow(ReadOnlySpan<byte> body, int gCursor, int bBase, ulong octShell, ref T slotRef)
+    private static void DecodeLeaf8IntoSlotsMaskedSlow(ReadOnlySpan<byte> body, ref byte bodyRef, nuint gCur, int bBase, ulong octShell, ref T slotRef)
     {
         var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         for (int g = 0; g < 8; g++)
         {
-            if (!TryReadOctreeValue(body, ref gCursor, out T v))
-                throw new FormatException("The source octree encoding is malformed.");
             int b = bBase + gOffsets[g];
             if ((octShell & (1UL << b)) != 0UL)
-                Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
+            {
+                Unsafe.Add(ref slotRef, (nuint)(uint)b) = ReadValueTrusted(body, ref bodyRef, ref gCur);
+            }
+            else
+            {
+                if (Unsafe.Add(ref bodyRef, gCur++) >= 0x80u)
+                    while (Unsafe.Add(ref bodyRef, gCur++) >= 0x80u) { }
+            }
         }
     }
 
@@ -2008,11 +2229,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ulong shellMask,
         ref TopDownScratch scratch)
     {
-        Span<T> pVals = stackalloc T[8];
-        Span<uint> pDists = stackalloc uint[8];
         Span<T> slotValues = stackalloc T[64];
-        Span<T> gVals = stackalloc T[8];
-        DecodeOctreeNodeSlow(body, nodeOffset + 1, pUniform, pVals, pDists);
+        ref T slotRef = ref MemoryMarshal.GetReference(slotValues);
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        nuint cur = (nuint)(uint)(nodeOffset + 1);
 
         var baseSlots = Tree64OctreeTables.OctantBaseSlot;
         var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
@@ -2021,30 +2241,39 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         for (int o = 0; o < 8; o++)
         {
             ulong octShell = shellMask & octMasks[o];
-            if (octShell == 0UL) continue;
+            if (octShell == 0UL)
+            {
+                if (Unsafe.Add(ref bodyRef, cur++) >= 0x80u)
+                    while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                continue;
+            }
 
             int bBase = baseSlots[o];
             if ((pUniform & (1 << o)) != 0)
             {
-                T v = pVals[o];
+                T v = ReadValueTrusted(body, ref bodyRef, ref cur);
                 ulong remOct = octShell;
                 while (remOct != 0UL)
                 {
                     int b = Tree64BitOps.TrailingZeroCount(remOct);
-                    slotValues[b] = v;
+                    Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
                     remOct &= remOct - 1UL;
                 }
             }
             else
             {
-                int cOff = nodeOffset - (int)pDists[o];
-                DecodeOctreeLeaf8(body, cOff, gVals);
-                for (int g = 0; g < 8; g++)
+                int cOff = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+                int gCursor = cOff + 1;
+                if (BitConverter.IsLittleEndian && (uint)(body.Length - gCursor) >= 8u)
                 {
-                    int b = bBase + gOffsets[g];
-                    if ((octShell & (1UL << b)) != 0UL)
-                        slotValues[b] = gVals[g];
+                    ulong gPacked = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)gCursor));
+                    if ((gPacked & 0x8080808080808080UL) == 0UL)
+                    {
+                        WritePackedLeaf8ToSlots(ref slotRef, bBase, gPacked);
+                        continue;
+                    }
                 }
+                DecodeLeaf8IntoSlotsMaskedSlow(body, ref bodyRef, (nuint)(uint)gCursor, bBase, octShell, ref slotRef);
             }
         }
 
