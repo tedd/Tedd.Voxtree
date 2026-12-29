@@ -411,25 +411,80 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return EmitOctreeParentNode(pUniformMask, pVals, pOffs, ref writer, out result);
     }
 
+    internal interface ITree64OctreeReader
+    {
+        void ReadInternal(ref byte dataRef, uint nodeIndex, out ulong childMask, out ulong leafMask, out uint firstChild, out uint firstVal);
+        void ReadLeaf(ref byte dataRef, ref byte leafBase, uint nodeIndex, out ulong leafMask, out uint firstVal);
+        void ExpandToLinear(ReadOnlySpan<byte> data, int levels, uint leafNodesOffset, uint valuesOffset, Span<T> destination);
+    }
+
+    internal readonly struct V1OctreeReader : ITree64OctreeReader
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadInternal(ref byte dataRef, uint nodeIndex, out ulong childMask, out ulong leafMask, out uint firstChild, out uint firstVal)
+        {
+            ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
+            childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+            firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadLeaf(ref byte dataRef, ref byte leafBase, uint nodeIndex, out ulong leafMask, out uint firstVal)
+        {
+            ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        }
+
+        public void ExpandToLinear(ReadOnlySpan<byte> data, int levels, uint leafNodesOffset, uint valuesOffset, Span<T> destination) =>
+            CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset, destination, DenseVoxelLayout.Linear);
+    }
+
+    internal readonly struct V2OctreeReader : ITree64OctreeReader
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadInternal(ref byte dataRef, uint nodeIndex, out ulong childMask, out ulong leafMask, out uint firstChild, out uint firstVal)
+        {
+            ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)nodeIndex << 5));
+            childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+            firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadLeaf(ref byte dataRef, ref byte leafBase, uint nodeIndex, out ulong leafMask, out uint firstVal)
+        {
+            ref byte lr = ref Unsafe.Add(ref leafBase, (nuint)nodeIndex << 4);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref lr);
+            firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8));
+        }
+
+        public void ExpandToLinear(ReadOnlySpan<byte> data, int levels, uint leafNodesOffset, uint valuesOffset, Span<T> destination) =>
+            CopyToFastV2(data, levels, Tree64StorageKind.Tree, leafNodesOffset, valuesOffset, destination, DenseVoxelLayout.Linear);
+    }
+
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static bool EncodeTree64Leaf4ToOctree(
+    private static bool EncodeTree64Leaf4ToOctree<TReader>(
         ref byte dataRef,
+        ref byte leafBase,
         ref T valBase,
         uint nodeIndex,
         ref OctBytesWriter writer,
-        out OctSubtree result)
+        out OctSubtree result) where TReader : struct, ITree64OctreeReader
     {
-        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
-        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+        default(TReader).ReadLeaf(ref dataRef, ref leafBase, nodeIndex, out ulong leafMask, out uint fv);
         if (leafMask == 0UL)
         {
             result = OctSubtree.Uniform(default);
             return true;
         }
 
-        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        nuint vc = fv;
         if (leafMask == ulong.MaxValue)
         {
             // All 64 voxels present sequentially in valBase[vc..vc+64): zero scratch copy, zero PopCountPrefix!
@@ -454,28 +509,26 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static bool EncodeTree64NodeToOctree(
+    private static bool EncodeTree64NodeToOctree<TReader>(
         ref byte dataRef,
+        ref byte leafBase,
         ref T valBase,
         uint nodeIndex,
         int octLevel,
         ref OctBytesWriter writer,
-        out OctSubtree result)
+        out OctSubtree result) where TReader : struct, ITree64OctreeReader
     {
         if (octLevel == 2)
-            return EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, nodeIndex, ref writer, out result);
+            return EncodeTree64Leaf4ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, nodeIndex, ref writer, out result);
 
-        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
-        ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
-        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+        default(TReader).ReadInternal(ref dataRef, nodeIndex, out ulong childMask, out ulong leafMask, out uint firstChild, out uint fv);
         if ((childMask | leafMask) == 0UL)
         {
             result = OctSubtree.Uniform(default);
             return true;
         }
 
-        uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
-        nuint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        nuint firstVal = fv;
 
         // Unpack child indices and leaf values once in sequential slot order (eliminates repeated PopCountPrefix).
         Span<uint> childSlotIdx = stackalloc uint[64];
@@ -567,8 +620,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 {
                     uint childIdx = Unsafe.Add(ref cIdxRef, (nuint)(uint)b);
                     bool ok = nextOctLevel == 2
-                        ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref writer, out var sub)
-                        : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, nextOctLevel, ref writer, out sub);
+                        ? EncodeTree64Leaf4ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, ref writer, out var sub)
+                        : EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, nextOctLevel, ref writer, out sub);
                     if (!ok) { result = default; return false; }
                     if (sub.IsUniform) { gUniformMask |= (byte)(1 << g); gVals[g] = sub.Value; }
                     else { gOffs[g] = sub.NodeOffset; }
@@ -601,6 +654,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     private unsafe struct ToOctreeParallelState
     {
         public byte* DataPtr;
+        public byte* LeafPtr;
         public T* ValPtr;
         public int ChildOctLevel;
         public int WorkCount;
@@ -614,10 +668,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public byte* UniformBuf;
     }
 
-    private static unsafe void ToOctreeBalancedWorker(object? overflowObj, nint stateAddr, int task)
+    private static unsafe void ToOctreeBalancedWorker<TReader>(object? overflowObj, nint stateAddr, int task)
+        where TReader : struct, ITree64OctreeReader
     {
         ref readonly var s = ref *(ToOctreeParallelState*)stateAddr;
         ref byte dataRef = ref Unsafe.AsRef<byte>(s.DataPtr);
+        ref byte leafBase = ref Unsafe.AsRef<byte>(s.LeafPtr);
         ref T valBase = ref Unsafe.AsRef<T>(s.ValPtr);
 
         // Strided distribution balances heavy/light active slots evenly across all workers.
@@ -629,8 +685,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             var writer = new OctBytesWriter(slot, startPos: 0, limit: s.SlotCap);
 
             bool ok = s.ChildOctLevel == 2
-                ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref writer, out var sub)
-                : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, s.ChildOctLevel, ref writer, out sub);
+                ? EncodeTree64Leaf4ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, ref writer, out var sub)
+                : EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, s.ChildOctLevel, ref writer, out sub);
 
             if (!ok && s.ExactSubCap > s.SlotCap)
             {
@@ -638,8 +694,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 var extra = ArrayPool<byte>.Shared.Rent(s.ExactSubCap);
                 var extraWriter = new OctBytesWriter(extra.AsSpan(0, s.ExactSubCap), startPos: 0, limit: s.ExactSubCap);
                 ok = s.ChildOctLevel == 2
-                    ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref extraWriter, out sub)
-                    : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, s.ChildOctLevel, ref extraWriter, out sub);
+                    ? EncodeTree64Leaf4ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, ref extraWriter, out sub)
+                    : EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, childIdx, s.ChildOctLevel, ref extraWriter, out sub);
 
                 if (!ok || sub.IsUniform)
                 {
@@ -694,13 +750,23 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return true;
     }
 
-    internal static unsafe bool TryToOctreeV2(
+    internal static bool TryToOctreeV2(
         ReadOnlySpan<byte> data,
         int levels,
         Tree64StorageKind kind,
         uint valuesOffset,
         Span<byte> destination,
-        out int bytesWritten)
+        out int bytesWritten) =>
+        TryToOctreeV2Core<V1OctreeReader>(data, levels, kind, 0u, valuesOffset, destination, out bytesWritten);
+
+    internal static unsafe bool TryToOctreeV2Core<TReader>(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint leafNodesOffset,
+        uint valuesOffset,
+        Span<byte> destination,
+        out int bytesWritten) where TReader : struct, ITree64OctreeReader
     {
         bytesWritten = 0;
         if (levels > Octree.MaxLevels)
@@ -718,7 +784,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             if (levels == 0)
                 return TryWriteOctreeV2Uniform(ReadValueUnchecked(data, valuesOffset, 0), 0, destination, out bytesWritten);
-            var ownedDense = ToOctreeV2Owned(data, levels, kind, valuesOffset);
+            var ownedDense = ToOctreeV2OwnedCore<TReader>(data, levels, kind, leafNodesOffset, valuesOffset);
             if (ownedDense.Length > destination.Length)
                 return false;
             ownedDense.CopyTo(destination);
@@ -728,7 +794,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         if (!BitConverter.IsLittleEndian && ValueSize > 1)
         {
-            var ownedBe = ToOctreeV2Owned(data, levels, kind, valuesOffset);
+            var ownedBe = ToOctreeV2OwnedCore<TReader>(data, levels, kind, leafNodesOffset, valuesOffset);
             if (ownedBe.Length > destination.Length)
                 return false;
             ownedBe.CopyTo(destination);
@@ -742,7 +808,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (levels >= 6 && (levels & 1) == 0 &&
             VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.CoherenceSensitive) > 1)
         {
-            if (TryToOctreeV2ParallelEvenCore(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out _, allocateOwned: false, out bool handled))
+            if (TryToOctreeV2ParallelEvenCore<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength, destination, out bytesWritten, out _, allocateOwned: false, out bool handled))
                 return true;
             if (handled)
                 return false;
@@ -755,17 +821,18 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             Span<byte> target = direct ? destination : rented!.AsSpan(0, denseLength);
             ref byte dataRef = ref MemoryMarshal.GetReference(data);
+            ref byte leafBase = ref Unsafe.Add(ref dataRef, (nuint)leafNodesOffset);
             ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
             var writer = new OctBytesWriter(target, OctreeV2HeaderSize, denseLength);
 
             bool ok;
             OctSubtree root;
             if (levels == 1)
-                ok = EncodeLevel1Tree64ToOctree(ref dataRef, ref valBase, ref writer, out root);
+                ok = EncodeLevel1Tree64ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, ref writer, out root);
             else if ((levels & 1) == 0)
-                ok = EncodeTree64NodeToOctree(ref dataRef, ref valBase, 0u, levels, ref writer, out root);
+                ok = EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, 0u, levels, ref writer, out root);
             else
-                ok = EncodeOddRootTree64ToOctree(ref dataRef, ref valBase, levels, ref writer, out root);
+                ok = EncodeOddRootTree64ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, levels, ref writer, out root);
 
             if (ok && root.IsUniform)
                 return TryWriteOctreeV2Uniform(root.Value, levels, destination, out bytesWritten);
@@ -792,9 +859,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (destination.Length < denseLength)
                 return false;
             WriteOctreeV2Header(destination, levels, StorageKind.Dense);
-            CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
-                MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)),
-                DenseVoxelLayout.Linear);
+            default(TReader).ExpandToLinear(data, levels, leafNodesOffset, valuesOffset,
+                MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)));
             bytesWritten = denseLength;
             return true;
         }
@@ -804,14 +870,22 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
-#if NET10_0_OR_GREATER
-    [SkipLocalsInit]
-#endif
-    internal static unsafe byte[] ToOctreeV2Owned(
+    internal static byte[] ToOctreeV2Owned(
         ReadOnlySpan<byte> data,
         int levels,
         Tree64StorageKind kind,
-        uint valuesOffset)
+        uint valuesOffset) =>
+        ToOctreeV2OwnedCore<V1OctreeReader>(data, levels, kind, 0u, valuesOffset);
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    internal static unsafe byte[] ToOctreeV2OwnedCore<TReader>(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint leafNodesOffset,
+        uint valuesOffset) where TReader : struct, ITree64OctreeReader
     {
         if (kind == Tree64StorageKind.Empty)
             return VoxelCodec<T>.BuildUniformOwned(default, levels);
@@ -847,8 +921,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             var temp = ArrayPool<T>.Shared.Rent(count);
             try
             {
-                CopyToFast(data, levels, kind, valuesOffset, temp.AsSpan(0, count), DenseVoxelLayout.Morton);
-                return VoxelCodec<T>.BuildOwned(temp.AsSpan(0, count), levels, DenseVoxelLayout.Morton);
+                default(TReader).ExpandToLinear(data, levels, leafNodesOffset, valuesOffset, temp.AsSpan(0, count));
+                return VoxelCodec<T>.BuildOwned(temp.AsSpan(0, count), levels, DenseVoxelLayout.Linear);
             }
             finally
             {
@@ -862,7 +936,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (levels >= 6 && (levels & 1) == 0 &&
             VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.CoherenceSensitive) > 1)
         {
-            if (TryToOctreeV2ParallelEvenCore(data, levels, valuesOffset, denseLength, Span<byte>.Empty, out _, out var par, allocateOwned: true, out _))
+            if (TryToOctreeV2ParallelEvenCore<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength, Span<byte>.Empty, out _, out var par, allocateOwned: true, out _))
                 return par!;
         }
 
@@ -871,6 +945,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         try
         {
             ref byte dataRef = ref MemoryMarshal.GetReference(data);
+            ref byte leafBase = ref Unsafe.Add(ref dataRef, (nuint)leafNodesOffset);
             ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
             var writer = new OctBytesWriter(scratch.AsSpan(0, denseLength), OctreeV2HeaderSize, denseLength);
 
@@ -878,15 +953,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             OctSubtree root;
             if (levels == 1)
             {
-                ok = EncodeLevel1Tree64ToOctree(ref dataRef, ref valBase, ref writer, out root);
+                ok = EncodeLevel1Tree64ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, ref writer, out root);
             }
             else if ((levels & 1) == 0)
             {
-                ok = EncodeTree64NodeToOctree(ref dataRef, ref valBase, 0u, levels, ref writer, out root);
+                ok = EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, 0u, levels, ref writer, out root);
             }
             else
             {
-                ok = EncodeOddRootTree64ToOctree(ref dataRef, ref valBase, levels, ref writer, out root);
+                ok = EncodeOddRootTree64ToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, levels, ref writer, out root);
             }
 
             if (ok && root.IsUniform)
@@ -910,7 +985,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 }
             }
 
-            return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+            return BuildDenseOctreeV2FromTree64<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength);
         }
         finally
         {
@@ -921,14 +996,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static bool EncodeOddRootTree64ToOctree(
-        ref byte dataRef, ref T valBase, int levels, ref OctBytesWriter writer, out OctSubtree root)
+    private static bool EncodeOddRootTree64ToOctree<TReader>(
+        ref byte dataRef, ref byte leafBase, ref T valBase, int levels, ref OctBytesWriter writer, out OctSubtree root)
+        where TReader : struct, ITree64OctreeReader
     {
-        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
-        ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr) & Tree64Codec.OddRootActiveMask;
-        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8)) & Tree64Codec.OddRootActiveMask;
-        uint cc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
-        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        default(TReader).ReadInternal(ref dataRef, 0u, out ulong childMask, out ulong leafMask, out uint cc, out uint fv);
+        childMask &= Tree64Codec.OddRootActiveMask;
+        leafMask &= Tree64Codec.OddRootActiveMask;
+        nuint vc = fv;
 
         Span<T> rVals = stackalloc T[8];
         Span<int> rOffs = stackalloc int[8];
@@ -941,7 +1016,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             ulong bit = 1UL << oddSlots[c0];
             if ((childMask & bit) != 0UL)
             {
-                if (!EncodeTree64NodeToOctree(ref dataRef, ref valBase, cc++, childOctLevel, ref writer, out var sub))
+                if (!EncodeTree64NodeToOctree<TReader>(ref dataRef, ref leafBase, ref valBase, cc++, childOctLevel, ref writer, out var sub))
                 {
                     root = default;
                     return false;
@@ -963,13 +1038,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return EmitOctreeParentNode(rMask, rVals, rOffs, ref writer, out root);
     }
 
-    private static bool EncodeLevel1Tree64ToOctree(
-        ref byte dataRef, ref T valBase, ref OctBytesWriter writer, out OctSubtree result)
+    private static bool EncodeLevel1Tree64ToOctree<TReader>(
+        ref byte dataRef, ref byte leafBase, ref T valBase, ref OctBytesWriter writer, out OctSubtree result)
+        where TReader : struct, ITree64OctreeReader
     {
-        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
-        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8)) & Tree64Codec.OddRootActiveMask;
+        default(TReader).ReadLeaf(ref dataRef, ref leafBase, 0u, out ulong leafMask, out uint fv);
+        leafMask &= Tree64Codec.OddRootActiveMask;
         if (leafMask == 0UL) { result = OctSubtree.Uniform(default); return true; }
-        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        nuint vc = fv;
         Span<T> vals = stackalloc T[8];
         var oddSlots = Tree64LookupTables.OddRootSlots;
         for (int i = 0; i < 8; i++)
@@ -987,8 +1063,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             in vals[4], in vals[5], in vals[6], in vals[7], ref writer, out result);
     }
 
-    private static byte[] BuildDenseOctreeV2FromTree64(
-        ReadOnlySpan<byte> data, int levels, uint valuesOffset, int denseLength)
+    private static byte[] BuildDenseOctreeV2FromTree64<TReader>(
+        ReadOnlySpan<byte> data, int levels, uint leafNodesOffset, uint valuesOffset, int denseLength)
+        where TReader : struct, ITree64OctreeReader
     {
 #if NET10_0_OR_GREATER
         var encoded = GC.AllocateUninitializedArray<byte>(denseLength);
@@ -996,35 +1073,33 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         var encoded = new byte[denseLength];
 #endif
         WriteOctreeV2Header(encoded, levels, StorageKind.Dense);
-        CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
-            MemoryMarshal.Cast<byte, T>(encoded.AsSpan(OctreeV2HeaderSize)), DenseVoxelLayout.Linear);
+        default(TReader).ExpandToLinear(data, levels, leafNodesOffset, valuesOffset,
+            MemoryMarshal.Cast<byte, T>(encoded.AsSpan(OctreeV2HeaderSize)));
         return encoded;
     }
 
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static unsafe bool TryToOctreeV2ParallelEvenCore(
+    private static unsafe bool TryToOctreeV2ParallelEvenCore<TReader>(
         ReadOnlySpan<byte> data,
         int levels,
+        uint leafNodesOffset,
         uint valuesOffset,
         int denseLength,
         Span<byte> destination,
         out int bytesWritten,
         out byte[]? ownedResult,
         bool allocateOwned,
-        out bool handled)
+        out bool handled) where TReader : struct, ITree64OctreeReader
     {
         bytesWritten = 0;
         ownedResult = null;
         handled = false;
         ref byte dataRef = ref MemoryMarshal.GetReference(data);
         ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
-        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
-        ulong rChildMask = Unsafe.ReadUnaligned<ulong>(ref nr);
-        ulong rLeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
-        uint rFirstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
-        nuint rFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        default(TReader).ReadInternal(ref dataRef, 0u, out ulong rChildMask, out ulong rLeafMask, out uint rFirstChild, out uint rFv);
+        nuint rFirstVal = rFv;
 
         // Pre-unpack root 64 slots once in sequential order.
         Span<uint> slotChildIdx = stackalloc uint[64];
@@ -1101,6 +1176,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 var state = new ToOctreeParallelState
                 {
                     DataPtr = dataPtr,
+                    LeafPtr = dataPtr + leafNodesOffset,
                     ValPtr = (T*)(dataPtr + valuesOffset),
                     ChildOctLevel = levels - 2,
                     WorkCount = workCount,
@@ -1114,10 +1190,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     UniformBuf = uniformBuf
                 };
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, &ToOctreeBalancedWorker, overflow, (nint)(&state));
+                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, &ToOctreeBalancedWorker<TReader>, overflow, (nint)(&state));
 #else
                 nint addr = (nint)(&state);
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, t => ToOctreeBalancedWorker(overflow, addr, t));
+                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, t => ToOctreeBalancedWorker<TReader>(overflow, addr, t));
 #endif
             }
 
@@ -1143,7 +1219,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     if (!m.Completed)
                     {
                         handled = true;
-                        return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+                        return EmitDenseFallback<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
                     }
 
                     if (m.IsUniform)
@@ -1177,7 +1253,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 if (payloadEnd + OctreeMinNodeSize + 1 >= denseLength)
                 {
                     handled = true;
-                    return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+                    return EmitDenseFallback<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
                 }
 
                 int c0NodeOffset = (int)payloadEnd;
@@ -1230,7 +1306,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 totalLength >= denseLength)
             {
                 handled = true;
-                return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+                return EmitDenseFallback<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
             }
 
             handled = true;
@@ -1303,15 +1379,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         AreEqual(in d1Vals[7], in first);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool EmitDenseFallback(
-        ReadOnlySpan<byte> data, int levels, uint valuesOffset, int denseLength,
+    private static bool EmitDenseFallback<TReader>(
+        ReadOnlySpan<byte> data, int levels, uint leafNodesOffset, uint valuesOffset, int denseLength,
         Span<byte> destination, out int bytesWritten, out byte[]? ownedResult, bool allocateOwned)
+        where TReader : struct, ITree64OctreeReader
     {
         ownedResult = null;
         bytesWritten = 0;
         if (allocateOwned)
         {
-            ownedResult = BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+            ownedResult = BuildDenseOctreeV2FromTree64<TReader>(data, levels, leafNodesOffset, valuesOffset, denseLength);
             bytesWritten = ownedResult.Length;
             return true;
         }
@@ -1319,9 +1396,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return false;
         int voxelCount = 1 << (levels * 3);
         WriteOctreeV2Header(destination, levels, StorageKind.Dense);
-        CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
-            MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)),
-            DenseVoxelLayout.Linear);
+        default(TReader).ExpandToLinear(data, levels, leafNodesOffset, valuesOffset,
+            MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)));
         bytesWritten = denseLength;
         return true;
     }
