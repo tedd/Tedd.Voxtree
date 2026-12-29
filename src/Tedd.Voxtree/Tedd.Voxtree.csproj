@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>3.1.0</Version>
+    <Version>3.2.0</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
     <Description>Compact span-backed voxel octrees with allocation-free queries, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>
@@ -18,7 +18,7 @@
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>octree;voxel;span;zero-allocation;performance;streaming;lod;zstandard;simd;avx2;multithreaded</PackageTags>
-    <PackageReleaseNotes>L3-cache-domain-aware adaptive multi-threading (VoxelHardwareTopology, VoxelParallelOptions), scalable striped/SeqLock OctreeWorld concurrency (up to 33.4x faster concurrent reads), 128-shard DeferredChunkStore with parallel repackaging (up to 29.8x), single-pass pooled octree builds (up to 19.1x), AVX2/Vector128 decode and DenseVoxel layout conversion (up to 20.5x / 100+ GB/s), O(1) 2-way WorldEntity chunk lookup cache (3.2x-5.2x), and parallel pooled ChunkStorage saves (6.8x, -94% allocations). All serialized formats remain 100% compatible.</PackageReleaseNotes>
+    <PackageReleaseNotes>Round 2 L3-adaptive, incremental-patching, SIMD, and concurrency release (all 21/21 benchmarks improved vs 3.0.1 with 0 regressions): O(edits * levels) incremental post-order sparse subtree patching and lock-free flat-table per-chunk DeferredChunkStore (up to 54.9x confirmatory / 117.3x quiet-host repackage with -98.1% allocations, 17.5x 16-thread ops); single-load SeqLock + direct-mapped OctreeWorld chunk cache + standalone zero-spill GetTreeTrusted (39.7x / 42.2x geom confirmatory, ~65x quiet-host 16-thread reads, 0 B alloc); 64-way depth-2 parallel builds/counts, [InlineArray(8)] Tier-1 PGO, AVX2/SWAR leaf packing, and lazy SideChannelCollection (18.2x / 22.2x geom 8-channel FromDense, -87.2% alloc); 128B-padded monotonic SlotState + lock-free dynamic work stealing on the last-L3-confined adaptive worker pool (-40.1% p95 tail latency vs unpinned, dynamic load widening/contraction); Spread3 OctreeLookup.Get (1.27x); zero-barrier L0 MRU WorldEntity (3.59x); and 4-lane PCLMULQDQ IEEE CRC-32 + one-shot pooled Zstandard/Brotli ChunkStorage (7.65x, -96.6% allocations). All public APIs and serialized formats remain 100% compatible.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

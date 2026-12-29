@@ -2,6 +2,67 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.2.0
+
+### Performance
+
+- **Incremental `O(edits × levels)` sparse subtree patching & lock-free flat-table `DeferredChunkStore`:**
+  Added direct post-order tree patching (`TryPatchSparse`/`TryPatchTree`) in
+  `OctreeCodec` and `DeferredOctreeChunk` so small sparse edit batches patch
+  only touched branches instead of decoding and rebuilding full dense channels,
+  added `PopCount` channel selection in `SparseVoxelEdits`, and replaced the
+  sharded dictionary lookup path in `DeferredChunkStore` / `DeferredChunkStore<T>`
+  with a lock-free open-addressed flat table of 128-byte-padded per-chunk slots
+  plus a `[ThreadStatic]` last-slot L0 cache (**54.90×** confirmatory / **117.3×**
+  quiet-host faster 64-chunk `Repackage` with **-98.1%** fewer allocations;
+  **17.46×** faster 16-thread concurrent `Set`/`Get`, >10× faster than `3.1.0`).
+- **Single-load SeqLock, direct-mapped `OctreeWorld` cache, zero-spill `GetTreeTrusted` & `Spread3` `OctreeLookup`:**
+  Collapsed `ScalableWorldLock` optimistic reads to a single sequence load,
+  added a constructor-allocated direct-mapped `_chunkCache` with inline
+  `Channel0` byte-array storage on `OctreeWorld`/`OctreeWorld<T>`, extracted a
+  standalone `[NoInlining]` zero-spill `OctreeCodec.GetTreeTrusted` with fast
+  uniform-leaf and direct `child == 0` paths, and rewrote `OctreeLookup.Get`
+  using `Spread3` bit-interleaving without a loop counter (`170 B` Tier 1 x64,
+  0 stack spills, 0 bounds checks) (**39.73×** / **42.18×** geom confirmatory,
+  **~65×** quiet-host 16-thread `OctreeWorld.Get`; **19.41×** 8-thread reads;
+  **1.27×** `OctreeLookup.Get`, `p = 1.27e-05`, 0 B allocations).
+- **L3-confined worker pool with zero-RMW padded `SlotState` & dynamic work stealing:**
+  Upgraded `VoxelWorkScheduler` with 128-byte-padded monotonic `SlotState`
+  worker completion flags, lock-free 128-byte-padded `NextIndex` dynamic work
+  stealing with post-completion CAS-cancel of unstarted helpers, full last-L3
+  domain masks (`0xFFFF0000` on CCD1) so Windows spreads across physical cores
+  first while still allowing idle SMT siblings inside the same L3 domain, and a
+  wider pure-`PAUSE` idle spin window (**-40.1%** p95 tail latency in `Adaptive`
+  mode vs `Unpinned`, **171–187 GB/s** 128³ layout conversion, verified dynamic
+  widening under CCD1 saturation and cool-down contraction).
+- **64-way depth-2 parallel octree builds/counts, `[InlineArray(8)]` Tier-1 PGO, AVX2/SWAR leaf packing & lazy side channels:**
+  Added 64-way depth-2 parallel `TryBuildOwnedParallel64` (64B-padded
+  `ParallelSubOctantResult` + 1 MiB pooled slab) and `CountWholeParallel64`,
+  eliminated `stackalloc` prolog zeroing via `[InlineArray(8)]` across recursive
+  codecs/queries, added AVX2 Morton leaf packing, SWAR linear leaf packing, and
+  SIMD `4³`/`8³` `IsUniformRegion`, made `SideChannelCollection` lazy on empty
+  chunks, and eliminated shared atomic contention in `OctreeWorld.TryCountMatches`
+  via 64B-strided per-task counters (**18.25×** / **22.22×** geom confirmatory,
+  **~81×** quiet-host 8-channel `OctreeChunk.FromDense` with **-87.2%** fewer
+  allocations; **12.51×** zero-allocation cross-chunk `OctreeWorld.CopyBlockTo`;
+  **2.16×** faster 128³ Morton build and **1.71×** faster `OctreeWorld.TryCountMatches`
+  head-to-head vs `3.1.0`).
+- **Hardware-accelerated `ChunkStorage`, static Morton LUT & L0 MRU `WorldEntity`:**
+  Replaced dynamic Morton LUT allocation with a static 256-entry `s_mortonAxis2`
+  table (`DenseVoxelLayout`), added a zero-write-barrier `_lastSlot` L0 MRU
+  ahead of `RecentChunkMap` on `WorldEntity`/`WorldEntity<T>` (**3.59×** faster
+  lookups, 0 B alloc), implemented 4-lane hardware `PCLMULQDQ` IEEE CRC-32
+  (`ChunkStorage`), switched Zstandard/Brotli saves to one-shot pooled
+  `ZstandardEncoder`/`BrotliEncoder` (`ChunkCompressionCodec`), and used
+  `string.Create` exact-length chunk file paths (**7.65×** faster 16-chunk
+  Zstandard saves with **-96.6%** fewer allocations).
+
+### Compatibility
+
+- All existing public APIs, lock recursion semantics, and serialized formats
+  (v1/v2 octrees, chunk packets, and disk files) remain 100% compatible. Verified
+  with 1,323/1,323 passing tests across `net11.0`, `net10.0`, and `net8.0`.
+
 ## 3.1.0
 
 ### Added

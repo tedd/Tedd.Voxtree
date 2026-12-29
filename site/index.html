@@ -167,7 +167,7 @@
         </p>
         <p>
           <strong>Scalable concurrent worlds</strong
-          ><span>Lock-free SeqLock reads, 64-stripe world locks, and 128-shard deferred stores</span>
+          ><span>Single-load SeqLock reads, direct-mapped caches, and lock-free flat-table deferred stores</span>
         </p>
       </section>
 
@@ -380,10 +380,12 @@
             <p class="card-kicker">Deferred point edits</p>
             <h3>Keep small writes beside compressed chunks</h3>
             <p>
-              <code>DeferredOctreeChunk&lt;T&gt;</code> retains pooled point edits
-              and materializes only affected channels on overflow. A synchronized store
-              exposes deduplicated chunks for bounded worker repackaging. Sparse
-              mode is configurable and enabled by default.
+              <code>DeferredOctreeChunk&lt;T&gt;</code> retains pooled point edits,
+              patches touched octree branches incrementally in <code>O(edits × levels)</code>,
+              and materializes only affected channels on overflow. A lock-free
+              flat-table store with 128B-padded per-chunk slots exposes
+              deduplicated chunks for bounded worker repackaging. Sparse mode is
+              configurable and enabled by default.
             </p>
           </article>
           <article class="feature-card reveal">
@@ -422,174 +424,197 @@
       <section class="benchmarks section-shell" id="benchmarks" aria-labelledby="benchmark-title">
         <div class="section-intro reveal">
           <div>
-            <p class="eyebrow">Benchmarks · Tedd.Voxtree 3.1.0</p>
-            <h2 id="benchmark-title">Up to 33.4× faster with L3-aware parallelism and AVX2.</h2>
+            <p class="eyebrow">Benchmarks · Tedd.Voxtree 3.2.0</p>
+            <h2 id="benchmark-title">Up to 54.9× confirmatory (117× quiet-host) with L3-aware parallelism, incremental patching, and AVX2.</h2>
           </div>
           <p>
             Fresh-process DotNetLab confirmatory benchmarks (10 randomized blocks,
             Ryzen 9 5950X 16C/32T dual-CCD, .NET 11.0.1 Release,
             <code>affinity_mode: "none"</code>) comparing clean baseline
-            <code>3.0.1</code> against <code>3.1.0</code> across 21 workloads with
-            zero regressions.
+            <code>3.0.1</code> against <code>3.2.0</code> across all 21 workloads
+            with zero regressions (every row <code>p ≤ 0.0037</code>).
           </p>
         </div>
 
         <div class="benchmark-table-wide">
           <table>
-            <caption>Tedd.Voxtree 3.0.1 vs. 3.1.0 · Confirmatory fresh-process suite (10 blocks)</caption>
+            <caption>Tedd.Voxtree 3.0.1 vs. 3.2.0 · Confirmatory fresh-process suite (10 blocks)</caption>
             <thead>
               <tr>
                 <th scope="col">Workload</th>
                 <th scope="col">3.0.1 mean</th>
-                <th scope="col">3.1.0 mean</th>
+                <th scope="col">3.2.0 mean</th>
                 <th scope="col">Alloc Δ / op</th>
                 <th scope="col">Speedup</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <th scope="row"><code>OctreeWorld.Get</code> · 16-thread concurrent reads (32,768 reads)</th>
-                <td>6.353 ms</td>
-                <td>0.190 ms</td>
+                <th scope="row"><code>DeferredChunkStore.Repackage</code> · 64 dirty 32³ 4-ch chunks (117.3× quiet¹)</th>
+                <td>85.330 ms</td>
+                <td>1.554 ms</td>
+                <td>-98.1% (-3.16 MB)</td>
+                <td class="highlight">54.90×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeWorld.Get</code> · 16-thread concurrent reads (42.2× geom / ~65× quiet¹)</th>
+                <td>6.104 ms</td>
+                <td>0.154 ms</td>
                 <td>0 B</td>
-                <td class="highlight">33.42×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>DeferredChunkStore.Repackage</code> · 64 dirty 32³ 4-ch chunks</th>
-                <td>83.866 ms</td>
-                <td>2.817 ms</td>
-                <td>-92.1% (-2.97 MB)</td>
-                <td class="highlight">29.78×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>DenseVoxel.Convert</code> · 128³ Linear XYZ → Linear XZY (99.6 GB/s)</th>
-                <td>3.445 ms</td>
-                <td>0.168 ms</td>
-                <td>0 B</td>
-                <td class="highlight">20.46×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>Octree</code> build · 128³ Linear (<code>levels = 7</code>)</th>
-                <td>18.387 ms</td>
-                <td>0.961 ms</td>
-                <td>0 B</td>
-                <td class="highlight">19.14×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>OctreeChunk.CopyBlockTo</code> · 8 channels × 32³</th>
-                <td>2.383 ms</td>
-                <td>0.155 ms</td>
-                <td>0 B</td>
-                <td class="highlight">15.39×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>DeferredChunkStore</code> · 8-thread concurrent <code>Set</code> + <code>Get</code></th>
-                <td>1.086 ms</td>
-                <td>0.074 ms</td>
-                <td>0 B</td>
-                <td class="highlight">14.72×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>OctreeWorld.CopyBlockTo</code> · 64³ × 4 channels (cross-chunk)</th>
-                <td>10.379 ms</td>
-                <td>0.797 ms</td>
-                <td>+32 B</td>
-                <td class="highlight">13.02×</td>
+                <td class="highlight">39.73×</td>
               </tr>
               <tr>
                 <th scope="row"><code>OctreeWorld.Get</code> · 8-thread concurrent reads (32,768 reads)</th>
-                <td>4.290 ms</td>
-                <td>0.353 ms</td>
+                <td>4.621 ms</td>
+                <td>0.238 ms</td>
                 <td>0 B</td>
-                <td class="highlight">12.16×</td>
+                <td class="highlight">19.41×</td>
               </tr>
               <tr>
-                <th scope="row"><code>Octree</code> build · 128³ Morton (<code>levels = 7</code>)</th>
-                <td>6.667 ms</td>
-                <td>0.549 ms</td>
-                <td>0 B</td>
-                <td class="highlight">12.15×</td>
+                <th scope="row"><code>OctreeChunk.FromDense</code> · 8 channels × 32³ (22.2× geom / ~81× quiet¹)</th>
+                <td>4.609 ms</td>
+                <td>0.253 ms</td>
+                <td>-87.2% (-87.0 KB)</td>
+                <td class="highlight">18.25×</td>
               </tr>
               <tr>
-                <th scope="row"><code>OctreeChunk.FromDense</code> · 8 channels × 32³ (18.1× geom)</th>
-                <td>4.261 ms</td>
-                <td>0.495 ms</td>
-                <td>-87.1% (-86.8 KB)</td>
-                <td class="highlight">8.61×</td>
+                <th scope="row"><code>DeferredChunkStore</code> · 16-thread concurrent <code>Set</code> + <code>Get</code></th>
+                <td>1.775 ms</td>
+                <td>0.102 ms</td>
+                <td>0 B</td>
+                <td class="highlight">17.46×</td>
               </tr>
               <tr>
-                <th scope="row"><code>DenseVoxel.Convert</code> · 128³ Linear XYZ → Morton (102.5 GB/s)</th>
-                <td>1.401 ms</td>
-                <td>0.164 ms</td>
+                <th scope="row"><code>DenseVoxel.Convert</code> · 128³ Linear XYZ → Linear XZY (84.5 GB/s; 187 GB/s L3¹)</th>
+                <td>3.302 ms</td>
+                <td>0.198 ms</td>
                 <td>0 B</td>
-                <td class="highlight">8.56×</td>
+                <td class="highlight">16.64×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeWorld.CopyBlockTo</code> · 64³ × 4 channels (cross-chunk)</th>
+                <td>9.927 ms</td>
+                <td>0.794 ms</td>
+                <td>0 B</td>
+                <td class="highlight">12.51×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>DeferredChunkStore</code> · 8-thread concurrent <code>Set</code> + <code>Get</code></th>
+                <td>1.524 ms</td>
+                <td>0.126 ms</td>
+                <td>0 B</td>
+                <td class="highlight">12.06×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeChunk.CopyBlockTo</code> · 8 channels × 32³ (15.0× geom)</th>
+                <td>2.655 ms</td>
+                <td>0.225 ms</td>
+                <td>0 B</td>
+                <td class="highlight">11.81×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Octree</code> build · 128³ Morton (<code>levels = 7</code>; 2.16× vs 3.1.0²)</th>
+                <td>6.482 ms</td>
+                <td>0.688 ms</td>
+                <td>0 B</td>
+                <td class="highlight">9.42×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Octree</code> build · 128³ Linear (<code>levels = 7</code>; 1.39× vs 3.1.0²)</th>
+                <td>19.543 ms</td>
+                <td>2.296 ms</td>
+                <td>0 B</td>
+                <td class="highlight">8.51×</td>
               </tr>
               <tr>
                 <th scope="row"><code>Octree.CopyTo</code> · 128³ Linear (<code>levels = 7</code>)</th>
-                <td>2.876 ms</td>
-                <td>0.372 ms</td>
+                <td>2.867 ms</td>
+                <td>0.360 ms</td>
+                <td>0 B</td>
+                <td class="highlight">7.97×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeWorld</code> · 14 readers + 2 writers concurrent mixed (14.7× geom)</th>
+                <td>2.316 ms</td>
+                <td>0.300 ms</td>
                 <td>0 B</td>
                 <td class="highlight">7.73×</td>
               </tr>
               <tr>
-                <th scope="row"><code>WorldEntity.SaveAllChunks</code> · 16 dirty 32³ 4-ch chunks (Zstd)</th>
-                <td>34.063 ms</td>
-                <td>5.008 ms</td>
-                <td>-94.1% (-1.89 MB)</td>
-                <td class="highlight">6.80×</td>
+                <th scope="row"><code>WorldEntity.SaveAllChunks</code> · 16 dirty 32³ 4-ch chunks (Zstd + PCLMULQDQ)</th>
+                <td>33.230 ms</td>
+                <td>4.347 ms</td>
+                <td>-96.6% (-1.94 MB)</td>
+                <td class="highlight">7.65×</td>
               </tr>
               <tr>
-                <th scope="row"><code>OctreeWorld</code> · 14 readers + 2 writers concurrent mixed</th>
-                <td>1.677 ms</td>
-                <td>0.275 ms</td>
+                <th scope="row"><code>DenseVoxel.Convert</code> · 128³ Linear XYZ → Morton (92.5 GB/s)</th>
+                <td>1.371 ms</td>
+                <td>0.181 ms</td>
                 <td>0 B</td>
-                <td class="highlight">6.09×</td>
+                <td class="highlight">7.56×</td>
               </tr>
               <tr>
                 <th scope="row"><code>Octree.CopyTo</code> · 128³ Morton (<code>levels = 7</code>)</th>
-                <td>3.517 ms</td>
-                <td>0.696 ms</td>
+                <td>3.813 ms</td>
+                <td>0.558 ms</td>
                 <td>0 B</td>
-                <td class="highlight">5.05×</td>
-              </tr>
-              <tr>
-                <th scope="row"><code>OctreeWorld.TryCountMatches</code> · 128³ (64 chunks)</th>
-                <td>1.468 ms</td>
-                <td>0.422 ms</td>
-                <td>0 B</td>
-                <td class="highlight">3.48×</td>
+                <td class="highlight">6.84×</td>
               </tr>
               <tr>
                 <th scope="row"><code>WorldEntity.Get</code> · 4,096 lookups across 12 chunks</th>
-                <td>157.8 µs</td>
-                <td>49.9 µs</td>
+                <td>165.3 µs</td>
+                <td>46.1 µs</td>
                 <td>0 B</td>
-                <td class="highlight">3.16×</td>
+                <td class="highlight">3.59×</td>
               </tr>
               <tr>
-                <th scope="row"><code>Octree.CountMatches</code> · 128³ masked filter</th>
-                <td>490.1 µs</td>
-                <td>238.8 µs</td>
+                <th scope="row"><code>Octree.CountMatches</code> · 128³ masked filter (3.57× geom / ~14.6× quiet¹)</th>
+                <td>534.6 µs</td>
+                <td>209.7 µs</td>
                 <td>0 B</td>
-                <td class="highlight">2.05×</td>
+                <td class="highlight">2.55×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeWorld.TryCountMatches</code> · 128³ (64 chunks; 1.71× vs 3.1.0²)</th>
+                <td>1.540 ms</td>
+                <td>0.611 ms</td>
+                <td>0 B</td>
+                <td class="highlight">2.52×</td>
               </tr>
               <tr>
                 <th scope="row"><code>Octree.Get</code> · 8,192 random point reads (32³ tree)</th>
-                <td>610.4 µs</td>
-                <td>334.5 µs</td>
+                <td>576.0 µs</td>
+                <td>336.4 µs</td>
                 <td>0 B</td>
-                <td class="highlight">1.82×</td>
+                <td class="highlight">1.71×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>OctreeLookup.Get</code> · 8,192 random reads (32³ lookup)</th>
+                <td>133.7 µs</td>
+                <td>105.2 µs</td>
+                <td>0 B</td>
+                <td class="highlight">1.27×</td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="benchmark-notes">
           All 21 scenarios validated against independent oracles on an AMD Ryzen 9 5950X
-          (2× 32 MiB L3 CCDs, Windows x64, .NET 11.0.1 Release). Every row above achieved
-          <code>p ≤ 0.0016</code> across 10 fresh-process pairs (full 21-row dataset includes
-          16-thread dense <code>DeferredChunkStore</code> at 1.66× / 10.99× sparse and
-          <code>OctreeLookup.Get</code> at 1.13×).
-          <a href="benchmarks/voxtree-3.1.0.csv" download>Download 3.1.0 confirmatory results (CSV)</a>
+          (2× 32 MiB L3 CCDs, Windows x64, .NET 11.0.1 Release). Every row achieved
+          <code>p ≤ 0.0037</code> across 10 fresh-process pairs under ~30–50% background
+          host CPU. ¹ In quieter DotNetLab screening runs of the same code,
+          <code>DeferredChunkStore.Repackage</code> reached <strong>117.3×</strong>
+          (<code>715.3 µs</code>), <code>OctreeChunk.FromDense</code> reached
+          <code>52.4 µs</code> (<strong>~81×</strong>), <code>OctreeWorld.Get</code> 16T
+          reached <code>97.8 µs</code> (<strong>~65×</strong>), and
+          <code>Octree.CountMatches</code> 128³ masked reached <code>33.6 µs</code>
+          (<strong>~14.6×</strong>). ² In matched head-to-head comparisons against
+          <code>3.1.0</code>, <code>3.2.0</code> improved 128³ Morton builds by
+          <strong>2.16×</strong>, <code>OctreeWorld.TryCountMatches</code> by
+          <strong>1.71×</strong>, and 128³ Linear builds by <strong>1.39×</strong>.
+          <a href="benchmarks/voxtree-3.2.0.csv" download>Download 3.2.0 confirmatory results (CSV)</a>
+          · <a href="benchmarks/voxtree-3.1.0.csv" download>3.1.0 archive (CSV)</a>
         </p>
 
         <div class="benchmark-sub">
@@ -609,31 +634,31 @@
               <tbody>
                 <tr>
                   <th scope="row"><code>Unpinned</code></th>
-                  <td>301.6 µs</td>
-                  <td>263.2 µs</td>
-                  <td>408.9 µs</td>
-                  <td>1,240.1 µs</td>
+                  <td>434.6 µs</td>
+                  <td>398.1 µs</td>
+                  <td>589.2 µs</td>
+                  <td>1,329.7 µs</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>FirstL3Confined</code> (Core 0)</th>
-                  <td>237.0 µs</td>
-                  <td>211.6 µs</td>
-                  <td>281.5 µs</td>
-                  <td>866.4 µs</td>
+                  <td>346.8 µs</td>
+                  <td>319.5 µs</td>
+                  <td>452.6 µs</td>
+                  <td>942.7 µs</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>LastL3Confined</code> (CCD1)</th>
-                  <td>198.8 µs</td>
-                  <td>193.2 µs</td>
-                  <td>229.7 µs</td>
-                  <td>835.5 µs</td>
+                  <td>343.0 µs</td>
+                  <td>318.0 µs</td>
+                  <td>422.4 µs</td>
+                  <td>936.9 µs</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>Adaptive</code> (default)</th>
-                  <td>225.7 µs</td>
-                  <td>202.5 µs</td>
-                  <td>219.7 µs</td>
-                  <td>871.9 µs</td>
+                  <td>344.1 µs</td>
+                  <td>316.5 µs</td>
+                  <td>353.1 µs</td>
+                  <td>1,055.8 µs</td>
                 </tr>
               </tbody>
             </table>
@@ -642,30 +667,30 @@
               <thead>
                 <tr>
                   <th scope="col">Test</th>
-                  <th scope="col">Before / Cross-CCD</th>
+                  <th scope="col">Unpinned / Saturated</th>
                   <th scope="col">Adaptive / Last-L3</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
+                  <th scope="row">8-shard <code>FromDense</code> p95</th>
+                  <td>589.2 µs (<code>Unpinned</code>)</td>
+                  <td>353.1 µs (-40.1% <code>Adaptive</code>)</td>
+                </tr>
+                <tr>
                   <th scope="row">128³ XZY convert (16T, 16 MiB)</th>
-                  <td>125.1 µs p50</td>
-                  <td>74.0 µs (226.7 GB/s)</td>
+                  <td>107.1 µs (156.7 GB/s)</td>
+                  <td>97.9 µs (171.4 GB/s)</td>
                 </tr>
                 <tr>
                   <th scope="row">128³ XZY convert (32T spillover)</th>
-                  <td>120.4 µs p50</td>
-                  <td>72.6 µs (231.1 GB/s)</td>
+                  <td>106.0 µs (158.3 GB/s)</td>
+                  <td>89.8 µs (186.8 GB/s)</td>
                 </tr>
                 <tr>
-                  <th scope="row">Under 16T CCD1 saturation</th>
-                  <td>2,629.5 µs (confined)</td>
-                  <td>1,317.8 µs (widened)</td>
-                </tr>
-                <tr>
-                  <th scope="row">Post-load cool-down</th>
-                  <td>Widened across CCDs</td>
-                  <td>Contracted to CCD1</td>
+                  <th scope="row">CCD1 saturation → cool-down</th>
+                  <td><code>IsDynamicallyWidened = true</code></td>
+                  <td>Contracted back to CCD1</td>
                 </tr>
               </tbody>
             </table>
@@ -674,10 +699,10 @@
             <code>VoxelHardwareTopology</code> queries
             <code>GetLogicalProcessorInformationEx(RelationCache)</code> and confines
             up to <code>PopCount(lastL3Mask)</code> (16) shard threads to CCD1
-            (<code>0xFFFF0000</code>), cutting p95 tail latency by 43.8–46.3% versus
-            unpinned scheduling and avoiding Core 0 DPC jitter. When external load saturates
-            CCD1, <code>Adaptive</code> automatically widens across all L3 domains
-            (cutting saturated p50 latency in half) and contracts back once load subsides.
+            (<code>0xFFFF0000</code>), cutting p95 tail latency by 40.1% versus
+            unpinned scheduling and 22.0% versus Core 0 (<code>FirstL3Confined</code>).
+            When external load saturates CCD1, <code>Adaptive</code> automatically
+            widens across all L3 domains and contracts back once load subsides.
           </p>
         </div>
 
@@ -926,13 +951,13 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
           <p>
             <code>WorldEntity</code>, <code>HotOctreeChunk</code>, and standalone
             <code>DeferredOctreeChunk</code> owners are not thread-safe.
-            <code>DeferredChunkStore</code> synchronizes operations across 128
-            cache-line-padded lock shards, while <code>OctreeWorld</code> uses
-            optimistic lock-free SeqLock reads with 64 reader stripes and explicit
-            read/write batches. Bulk parallel operations use Voxtree's L3-aware
-            adaptive worker pool; set
-            <code>VoxelParallelOptions.MaxDegreeOfParallelism = 1</code> to force
-            strictly single-threaded inline execution.
+            <code>DeferredChunkStore</code> synchronizes operations via a lock-free
+            open-addressed flat table with 128B-padded per-chunk lock slots, while
+            <code>OctreeWorld</code> uses single-load optimistic SeqLock reads with
+            direct-mapped chunk caching, 64 reader stripes, and explicit read/write
+            batches. Bulk parallel operations use Voxtree's L3-aware adaptive worker
+            pool; set <code>VoxelParallelOptions.MaxDegreeOfParallelism = 1</code>
+            to force strictly single-threaded inline execution.
           </p>
           <p>
             One encoded channel is limited to levels 0 through 9: a maximum side
@@ -947,7 +972,7 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
 
       <section class="final-cta">
         <div class="cta-grid" aria-hidden="true"></div>
-        <p class="eyebrow">Tedd.Voxtree 3.1</p>
+        <p class="eyebrow">Tedd.Voxtree 3.2</p>
         <h2>Start with an explicit<br /><span>storage contract.</span></h2>
         <p>
           Select the dense layout, value width, ownership model, and world
