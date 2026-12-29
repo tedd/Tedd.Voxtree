@@ -3,8 +3,10 @@ using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 #if NET10_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 
 namespace Tedd.Voxtree;
@@ -84,6 +86,19 @@ internal static partial class GenericOctreeCodec<TStorage>
         if (ValueSize == sizeof(uint) && OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
             return BuildDenseOwned(source, levels, layout, denseLength);
 
+        if (levels >= 6 && VoxelWorkScheduler.ComputeTargetConcurrency(64, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            var parallel = TryBuildOwnedParallel64(source, levels, layout, denseLength);
+            if (parallel is not null)
+                return parallel;
+        }
+
+        return BuildOwnedSinglePass(source, levels, layout, denseLength);
+    }
+
+    private static byte[] BuildOwnedSinglePass(ReadOnlySpan<TStorage> source, int levels,
+        DenseVoxelLayout layout, int denseLength)
+    {
         var scratch = ArrayPool<byte>.Shared.Rent(denseLength);
         try
         {
@@ -100,6 +115,290 @@ internal static partial class GenericOctreeCodec<TStorage>
         finally
         {
             ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
+    private readonly unsafe struct ParallelBuild64State
+    {
+        public readonly TStorage* Source;
+        public readonly int SourceLength;
+        public readonly int Levels;
+        public readonly DenseVoxelLayout Layout;
+        public readonly byte* Slab;
+        public readonly int SlotCap;
+        public readonly int ExactSubCap;
+        public readonly GenericParallelSubOctantMeta* Meta;
+        public readonly byte* UniformSlots; // 64 bytes stride per worker -> zero false sharing
+
+        public ParallelBuild64State(TStorage* source, int sourceLength, int levels, DenseVoxelLayout layout,
+            byte* slab, int slotCap, int exactSubCap, GenericParallelSubOctantMeta* meta, byte* uniformSlots)
+        {
+            Source = source; SourceLength = sourceLength; Levels = levels; Layout = layout;
+            Slab = slab; SlotCap = slotCap; ExactSubCap = exactSubCap; Meta = meta; UniformSlots = uniformSlots;
+        }
+    }
+
+    private static unsafe void BuildSubOctantWorker(object? overflowObj, nint statePtr, int idx)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ParallelBuild64State>((void*)statePtr);
+        int c0 = idx >> 3;
+        int c1 = idx & 7;
+        int subLevels = s.Levels - 2;
+        Span<byte> slot = new Span<byte>(s.Slab + (long)idx * s.SlotCap, s.SlotCap);
+        var writer = new OctreeWriter(slot, startPosition: 0, limit: s.SlotCap);
+        bool ok;
+        SubtreeResult sub;
+        int mortonStart = 0;
+        int subCount = 0;
+        int side = 0;
+        LinearStrides strides = default;
+        int childBase = 0;
+
+        if (s.Layout == DenseVoxelLayout.Morton)
+        {
+            subCount = s.SourceLength >> 6;
+            mortonStart = ((OctreeCodec.MortonChild(c0) << 3) | OctreeCodec.MortonChild(c1)) * subCount;
+            ok = BuildMortonSubtree(new ReadOnlySpan<TStorage>(s.Source + mortonStart, subCount), subLevels, -1, ref writer, out sub);
+        }
+        else
+        {
+            side = 1 << s.Levels;
+            strides = new LinearStrides(s.Layout, side);
+            childBase = strides.ChildOffset(c0, side >> 1) + strides.ChildOffset(c1, side >> 2);
+            ok = BuildLinearSubtree(new ReadOnlySpan<TStorage>(s.Source, s.SourceLength), subLevels,
+                childBase, side, side * side, in strides, ref writer, out sub);
+        }
+
+        if (!ok && s.ExactSubCap > s.SlotCap)
+        {
+            var overflow = (byte[]?[])overflowObj!;
+            var extra = ArrayPool<byte>.Shared.Rent(s.ExactSubCap);
+            var extraWriter = new OctreeWriter(extra.AsSpan(0, s.ExactSubCap), startPosition: 0, limit: s.ExactSubCap);
+            ok = s.Layout == DenseVoxelLayout.Morton
+                ? BuildMortonSubtree(new ReadOnlySpan<TStorage>(s.Source + mortonStart, subCount), subLevels, -1, ref extraWriter, out sub)
+                : BuildLinearSubtree(new ReadOnlySpan<TStorage>(s.Source, s.SourceLength), subLevels,
+                    childBase, side, side * side, in strides, ref extraWriter, out sub);
+
+            if (!ok || sub.IsUniform)
+            {
+                ArrayPool<byte>.Shared.Return(extra);
+                if (ok && sub.IsUniform)
+                    Unsafe.WriteUnaligned(s.UniformSlots + idx * 64, sub.Value);
+                s.Meta[idx] = new GenericParallelSubOctantMeta
+                {
+                    Completed = ok,
+                    IsUniform = ok && sub.IsUniform,
+                    Length = 0,
+                    RootOffset = 0
+                };
+                return;
+            }
+
+            overflow[idx] = extra;
+            s.Meta[idx] = new GenericParallelSubOctantMeta
+            {
+                Completed = true,
+                IsUniform = false,
+                Length = extraWriter.Position,
+                RootOffset = sub.NodeOffset
+            };
+            return;
+        }
+
+        if (ok && sub.IsUniform)
+            Unsafe.WriteUnaligned(s.UniformSlots + idx * 64, sub.Value);
+        s.Meta[idx] = new GenericParallelSubOctantMeta
+        {
+            Completed = ok,
+            IsUniform = ok && sub.IsUniform,
+            Length = ok && !sub.IsUniform ? writer.Position : 0,
+            RootOffset = ok && !sub.IsUniform ? sub.NodeOffset : 0
+        };
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe byte[]? TryBuildOwnedParallel64(ReadOnlySpan<TStorage> source, int levels,
+        DenseVoxelLayout layout, int denseLength)
+    {
+        int subVoxels = 1 << ((levels - 2) * 3);
+        int exactSubCap = levels <= 7
+            ? Math.Min(denseLength, checked((int)(((long)(subVoxels - 1) / 7L) * MaximumNodeSize + 64L)))
+            : (denseLength >> 6) + 4096;
+        int slotCap = levels <= 6
+            ? ((exactSubCap + 127) & ~127)
+            : Math.Min(exactSubCap, 16384);
+        var profile = layout == DenseVoxelLayout.Morton && levels <= 7
+            ? VoxelWorkProfile.CoherenceSensitive
+            : VoxelWorkProfile.ComputeHeavy;
+
+        var slab = ArrayPool<byte>.Shared.Rent(64 * slotCap);
+        var overflow = ArrayPool<byte[]?>.Shared.Rent(64);
+        Array.Clear(overflow, 0, 64);
+        GenericParallelSubOctantMeta* meta = stackalloc GenericParallelSubOctantMeta[64];
+        byte* uniformSlots = stackalloc byte[64 * 64];
+        try
+        {
+            fixed (TStorage* srcPtr = source)
+            fixed (byte* slabPtr = slab)
+            {
+                var state = new ParallelBuild64State(srcPtr, source.Length, levels, layout,
+                    slabPtr, slotCap, exactSubCap, meta, uniformSlots);
+#if NET10_0_OR_GREATER
+                VoxelWorkScheduler.Execute(64, profile, &BuildSubOctantWorker, overflow, (nint)(&state));
+#else
+                nint stateAddr = (nint)(&state);
+                VoxelWorkScheduler.Execute(64, profile, i => BuildSubOctantWorker(overflow, stateAddr, i));
+#endif
+            }
+
+            long payloadEnd = HeaderSize;
+            Span<SubtreeResult> depth1Children = stackalloc SubtreeResult[8];
+            Span<byte> depth1Headers = stackalloc byte[8 * MaximumNodeSize];
+            Span<int> depth1HeaderLens = stackalloc int[8];
+            Span<SubtreeResult> depth2Children = stackalloc SubtreeResult[8];
+            bool allRootUniform = true;
+            TStorage rootFirstValue = default;
+
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                int baseIdx = c0 << 3;
+                bool c0Uniform = true;
+                TStorage c0First = meta[baseIdx].IsUniform
+                    ? Unsafe.ReadUnaligned<TStorage>(uniformSlots + baseIdx * 64)
+                    : default;
+                long c0Start = payloadEnd;
+
+                for (int c1 = 0; c1 < 8; c1++)
+                {
+                    int idx = baseIdx + c1;
+                    ref readonly var r = ref meta[idx];
+                    if (!r.Completed)
+                    {
+                        if (levels >= 8) return null;
+                        return BuildDenseOwned(source, levels, layout, denseLength);
+                    }
+                    if (r.IsUniform)
+                    {
+                        var val = Unsafe.ReadUnaligned<TStorage>(uniformSlots + idx * 64);
+                        depth2Children[c1] = SubtreeResult.Uniform(val);
+                        if (!val.Equals(c0First)) c0Uniform = false;
+                    }
+                    else
+                    {
+                        c0Uniform = false;
+                        depth2Children[c1] = SubtreeResult.Node((int)payloadEnd + r.RootOffset);
+                        payloadEnd += r.Length;
+                    }
+                }
+
+                if (c0Uniform)
+                {
+                    payloadEnd = c0Start;
+                    depth1HeaderLens[c0] = 0;
+                    depth1Children[c0] = SubtreeResult.Uniform(c0First);
+                    if (c0 == 0) rootFirstValue = c0First;
+                    else if (!c0First.Equals(rootFirstValue)) allRootUniform = false;
+                }
+                else
+                {
+                    allRootUniform = false;
+                    if (payloadEnd + MinimumNodeSize + 1 >= denseLength)
+                        return BuildDenseOwned(source, levels, layout, denseLength);
+
+                    int c0NodeOffset = (int)payloadEnd;
+                    var hdrSlice = depth1Headers.Slice(c0 * MaximumNodeSize, MaximumNodeSize);
+                    var hdrWriter = new OctreeWriter(hdrSlice, startPosition: 0, limit: MaximumNodeSize);
+                    byte mask = 0;
+                    for (int c1 = 0; c1 < 8; c1++)
+                        if (depth2Children[c1].IsUniform) mask |= (byte)(1 << c1);
+                    hdrWriter.WriteByte(mask);
+                    for (int c1 = 0; c1 < 8; c1++)
+                    {
+                        if (depth2Children[c1].IsUniform)
+                            hdrWriter.WriteValue(depth2Children[c1].Value);
+                        else
+                            hdrWriter.WriteVarUInt((uint)(c0NodeOffset - depth2Children[c1].NodeOffset));
+                    }
+                    int hdrLen = hdrWriter.Position;
+                    depth1HeaderLens[c0] = hdrLen;
+                    depth1Children[c0] = SubtreeResult.Node(c0NodeOffset);
+                    payloadEnd += hdrLen;
+                }
+            }
+
+            if (allRootUniform)
+                return BuildUniformOwned(rootFirstValue, levels);
+
+            if (payloadEnd + MinimumNodeSize + 1 >= denseLength)
+                return BuildDenseOwned(source, levels, layout, denseLength);
+
+            Span<byte> rootScratch = stackalloc byte[MaximumNodeSize];
+            var rootWriter = new OctreeWriter(rootScratch, startPosition: 0, limit: MaximumNodeSize);
+            int rootNodeOffset = (int)payloadEnd;
+            byte rootMask = 0;
+            for (int c0 = 0; c0 < 8; c0++)
+                if (depth1Children[c0].IsUniform) rootMask |= (byte)(1 << c0);
+            rootWriter.WriteByte(rootMask);
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                if (depth1Children[c0].IsUniform)
+                    rootWriter.WriteValue(depth1Children[c0].Value);
+                else
+                    rootWriter.WriteVarUInt((uint)(rootNodeOffset - depth1Children[c0].NodeOffset));
+            }
+            int rootLen = rootWriter.Position;
+            if (rootLen < MinimumNodeSize || rootLen > MaximumNodeSize || rootLen > byte.MaxValue)
+                return BuildDenseOwned(source, levels, layout, denseLength);
+            int totalLength = rootNodeOffset + rootLen + 1;
+            if (totalLength >= denseLength)
+                return BuildDenseOwned(source, levels, layout, denseLength);
+
+#if NET10_0_OR_GREATER
+            var encoded = GC.AllocateUninitializedArray<byte>(totalLength);
+#else
+            var encoded = new byte[totalLength];
+#endif
+            WriteHeader(encoded, levels, StorageKind.Tree);
+            int dstPos = HeaderSize;
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                int hdrLen = depth1HeaderLens[c0];
+                if (hdrLen == 0) continue;
+                int baseIdx = c0 << 3;
+                for (int c1 = 0; c1 < 8; c1++)
+                {
+                    int idx = baseIdx + c1;
+                    int len = meta[idx].Length;
+                    if (len > 0)
+                    {
+                        if (overflow[idx] is { } extra)
+                            extra.AsSpan(0, len).CopyTo(encoded.AsSpan(dstPos, len));
+                        else
+                            slab.AsSpan(idx * slotCap, len).CopyTo(encoded.AsSpan(dstPos, len));
+                        dstPos += len;
+                    }
+                }
+                depth1Headers.Slice(c0 * MaximumNodeSize, hdrLen).CopyTo(encoded.AsSpan(dstPos, hdrLen));
+                dstPos += hdrLen;
+            }
+            rootScratch[..rootLen].CopyTo(encoded.AsSpan(dstPos, rootLen));
+            encoded[totalLength - 1] = (byte)rootLen;
+            return encoded;
+        }
+        finally
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                if (overflow[i] is { } b)
+                {
+                    ArrayPool<byte>.Shared.Return(b);
+                    overflow[i] = null;
+                }
+            }
+            ArrayPool<byte[]?>.Shared.Return(overflow);
+            ArrayPool<byte>.Shared.Return(slab);
         }
     }
 
@@ -676,24 +975,203 @@ internal static partial class GenericOctreeCodec<TStorage>
         : BuildLinearSubtree(source, levels, 0, 1 << levels, 1 << (levels * 2),
             new LinearStrides(layout, 1 << levels), ref writer, out result);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong PermuteMorton8Bytes(ulong m) =>
+        (m & 0xFF00FF00_00FF00FFUL) |
+        ((m & 0x00000000_FF00FF00UL) << 24) |
+        ((m & 0x00FF00FF_00000000UL) >> 24);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ToSingleByteOrHigh(TStorage value)
+    {
+        if (Unsafe.SizeOf<TStorage>() == 1)
+            return Unsafe.As<TStorage, byte>(ref value);
+        if (Unsafe.SizeOf<TStorage>() == 2)
+            return Unsafe.As<TStorage, ushort>(ref value);
+        if (Unsafe.SizeOf<TStorage>() == 4)
+            return Unsafe.As<TStorage, uint>(ref value);
+        if (Unsafe.SizeOf<TStorage>() == 8)
+        {
+            ulong v = Unsafe.As<TStorage, ulong>(ref value);
+            return v < 0x80UL ? (uint)v : 0x80u;
+        }
+        var w = Unsafe.As<TStorage, VoxelUInt128>(ref value);
+        return (w.High == 0 && w.Low < 0x80UL) ? (uint)w.Low : 0x80u;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TStorage FromLowByte(byte b)
+    {
+        if (Unsafe.SizeOf<TStorage>() == 1)
+            return Unsafe.As<byte, TStorage>(ref b);
+        if (Unsafe.SizeOf<TStorage>() == 2)
+        {
+            ushort u = b;
+            return Unsafe.As<ushort, TStorage>(ref u);
+        }
+        if (Unsafe.SizeOf<TStorage>() == 4)
+        {
+            uint u = b;
+            return Unsafe.As<uint, TStorage>(ref u);
+        }
+        if (Unsafe.SizeOf<TStorage>() == 8)
+        {
+            ulong u = b;
+            return Unsafe.As<ulong, TStorage>(ref u);
+        }
+        var w = new VoxelUInt128 { Low = b, High = 0 };
+        return Unsafe.As<VoxelUInt128, TStorage>(ref w);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static bool BuildLinearSubtree(ReadOnlySpan<TStorage> source, int level, int baseIndex,
         int rowStride, int planeStride,
         in LinearStrides strides, ref OctreeWriter writer, out SubtreeResult result)
     {
+        if (level == 1)
+        {
+            ref TStorage srcRef = ref MemoryMarshal.GetReference(source);
+            int sx = strides.X, sy = strides.Y, sz = strides.Z;
+            if (sz == 1 && BitConverter.IsLittleEndian)
+            {
+                if (Unsafe.SizeOf<TStorage>() == 1)
+                {
+                    ref byte bRef = ref Unsafe.As<TStorage, byte>(ref srcRef);
+                    ushort r0 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref bRef, (nuint)(uint)baseIndex));
+                    ushort r1 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref bRef, (nuint)(uint)(baseIndex + sy)));
+                    int xBase = baseIndex + sx;
+                    ushort r2 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref bRef, (nuint)(uint)xBase));
+                    ushort r3 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref bRef, (nuint)(uint)(xBase + sy)));
+                    ulong packed = (ulong)r0 | ((ulong)r1 << 16) | ((ulong)r2 << 32) | ((ulong)r3 << 48);
+                    byte b0 = (byte)r0;
+                    if (packed == b0 * 0x0101010101010101UL)
+                    {
+                        result = SubtreeResult.Uniform(Unsafe.As<byte, TStorage>(ref b0));
+                        return true;
+                    }
+                    if ((packed & 0x8080808080808080UL) == 0)
+                    {
+                        int nodeOffset = writer.Position;
+                        if (!writer.WriteSingleByteNodePacked(byte.MaxValue, packed))
+                        {
+                            result = default;
+                            return false;
+                        }
+                        result = SubtreeResult.Node(nodeOffset);
+                        return true;
+                    }
+                    byte b1 = (byte)(r0 >> 8), b2 = (byte)r1, b3 = (byte)(r1 >> 8),
+                         b4 = (byte)r2, b5 = (byte)(r2 >> 8), b6 = (byte)r3, b7 = (byte)(r3 >> 8);
+                    return WriteLeafWide(
+                        Unsafe.As<byte, TStorage>(ref b0), Unsafe.As<byte, TStorage>(ref b1),
+                        Unsafe.As<byte, TStorage>(ref b2), Unsafe.As<byte, TStorage>(ref b3),
+                        Unsafe.As<byte, TStorage>(ref b4), Unsafe.As<byte, TStorage>(ref b5),
+                        Unsafe.As<byte, TStorage>(ref b6), Unsafe.As<byte, TStorage>(ref b7),
+                        ref writer, out result);
+                }
+                if (Unsafe.SizeOf<TStorage>() == 2)
+                {
+                    ref ushort uRef = ref Unsafe.As<TStorage, ushort>(ref srcRef);
+                    uint r0 = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)baseIndex)));
+                    uint r1 = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)(baseIndex + sy))));
+                    int xBase = baseIndex + sx;
+                    uint r2 = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)xBase)));
+                    uint r3 = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)(xBase + sy))));
+                    ushort lv0 = (ushort)r0;
+                    uint v0Pair = (uint)lv0 | ((uint)lv0 << 16);
+                    if (((r0 ^ v0Pair) | (r1 ^ v0Pair) | (r2 ^ v0Pair) | (r3 ^ v0Pair)) == 0)
+                    {
+                        result = SubtreeResult.Uniform(Unsafe.As<ushort, TStorage>(ref lv0));
+                        return true;
+                    }
+                    if (((r0 | r1 | r2 | r3) & ~0x007F_007Fu) == 0)
+                    {
+                        ulong packed = (ushort)(r0 | (r0 >> 8))
+                            | ((ulong)(ushort)(r1 | (r1 >> 8)) << 16)
+                            | ((ulong)(ushort)(r2 | (r2 >> 8)) << 32)
+                            | ((ulong)(ushort)(r3 | (r3 >> 8)) << 48);
+                        int nodeOffset = writer.Position;
+                        if (!writer.WriteSingleByteNodePacked(byte.MaxValue, packed))
+                        {
+                            result = default;
+                            return false;
+                        }
+                        result = SubtreeResult.Node(nodeOffset);
+                        return true;
+                    }
+                    ushort u1 = (ushort)(r0 >> 16), u2 = (ushort)r1, u3 = (ushort)(r1 >> 16),
+                           u4 = (ushort)r2, u5 = (ushort)(r2 >> 16), u6 = (ushort)r3, u7 = (ushort)(r3 >> 16);
+                    return WriteLeafWide(
+                        Unsafe.As<ushort, TStorage>(ref lv0), Unsafe.As<ushort, TStorage>(ref u1),
+                        Unsafe.As<ushort, TStorage>(ref u2), Unsafe.As<ushort, TStorage>(ref u3),
+                        Unsafe.As<ushort, TStorage>(ref u4), Unsafe.As<ushort, TStorage>(ref u5),
+                        Unsafe.As<ushort, TStorage>(ref u6), Unsafe.As<ushort, TStorage>(ref u7),
+                        ref writer, out result);
+                }
+                if (Unsafe.SizeOf<TStorage>() == 4)
+                {
+                    ref uint iRef = ref Unsafe.As<TStorage, uint>(ref srcRef);
+                    ulong r0 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref iRef, (nuint)(uint)baseIndex)));
+                    ulong r1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref iRef, (nuint)(uint)(baseIndex + sy))));
+                    int xBase = baseIndex + sx;
+                    ulong r2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref iRef, (nuint)(uint)xBase)));
+                    ulong r3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref iRef, (nuint)(uint)(xBase + sy))));
+                    uint lv0 = (uint)r0;
+                    ulong v0Pair = (ulong)lv0 | ((ulong)lv0 << 32);
+                    if (((r0 ^ v0Pair) | (r1 ^ v0Pair) | (r2 ^ v0Pair) | (r3 ^ v0Pair)) == 0)
+                    {
+                        result = SubtreeResult.Uniform(Unsafe.As<uint, TStorage>(ref lv0));
+                        return true;
+                    }
+                    if (((r0 | r1 | r2 | r3) & ~0x0000007F_0000007FUL) == 0)
+                    {
+                        ulong packed = (ushort)(r0 | (r0 >> 24))
+                            | ((ulong)(ushort)(r1 | (r1 >> 24)) << 16)
+                            | ((ulong)(ushort)(r2 | (r2 >> 24)) << 32)
+                            | ((ulong)(ushort)(r3 | (r3 >> 24)) << 48);
+                        int nodeOffset = writer.Position;
+                        if (!writer.WriteSingleByteNodePacked(byte.MaxValue, packed))
+                        {
+                            result = default;
+                            return false;
+                        }
+                        result = SubtreeResult.Node(nodeOffset);
+                        return true;
+                    }
+                    uint i1 = (uint)(r0 >> 32), i2 = (uint)r1, i3 = (uint)(r1 >> 32),
+                         i4 = (uint)r2, i5 = (uint)(r2 >> 32), i6 = (uint)r3, i7 = (uint)(r3 >> 32);
+                    return WriteLeafWide(
+                        Unsafe.As<uint, TStorage>(ref lv0), Unsafe.As<uint, TStorage>(ref i1),
+                        Unsafe.As<uint, TStorage>(ref i2), Unsafe.As<uint, TStorage>(ref i3),
+                        Unsafe.As<uint, TStorage>(ref i4), Unsafe.As<uint, TStorage>(ref i5),
+                        Unsafe.As<uint, TStorage>(ref i6), Unsafe.As<uint, TStorage>(ref i7),
+                        ref writer, out result);
+                }
+            }
+            return BuildLinearLeafStrided(source, baseIndex, in strides, ref writer, out result);
+        }
+
         if (level == 0)
         {
             result = SubtreeResult.Uniform(source[baseIndex]);
             return true;
         }
 
-        if (level >= 2 && IsUniformRegion(source, baseIndex, 1 << level, rowStride, planeStride))
+        if (IsUniformRegion(source, baseIndex, 1 << level, rowStride, planeStride))
         {
             result = SubtreeResult.Uniform(source[baseIndex]);
             return true;
         }
 
         var subtreeStart = writer.Position;
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out SubtreeResult8 childrenBuf);
+        Span<SubtreeResult> children = childrenBuf;
+#else
         Span<SubtreeResult> children = stackalloc SubtreeResult[8];
+#endif
         var half = 1 << (level - 1);
         var allUniform = true;
         var firstValue = default(TStorage);
@@ -721,23 +1199,157 @@ internal static partial class GenericOctreeCodec<TStorage>
         return WriteNode(children, ref writer, out result);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool BuildLinearLeafStrided(ReadOnlySpan<TStorage> source, int baseIndex,
+        in LinearStrides strides, ref OctreeWriter writer, out SubtreeResult result)
+    {
+        ref TStorage srcRef = ref MemoryMarshal.GetReference(source);
+        int sx = strides.X, sy = strides.Y, sz = strides.Z;
+        TStorage v0 = Unsafe.Add(ref srcRef, (nuint)(uint)baseIndex);
+        TStorage v1 = Unsafe.Add(ref srcRef, (nuint)(uint)(baseIndex + sz));
+        TStorage v2 = Unsafe.Add(ref srcRef, (nuint)(uint)(baseIndex + sy));
+        TStorage v3 = Unsafe.Add(ref srcRef, (nuint)(uint)(baseIndex + sy + sz));
+        int xb = baseIndex + sx;
+        TStorage v4 = Unsafe.Add(ref srcRef, (nuint)(uint)xb);
+        TStorage v5 = Unsafe.Add(ref srcRef, (nuint)(uint)(xb + sz));
+        TStorage v6 = Unsafe.Add(ref srcRef, (nuint)(uint)(xb + sy));
+        TStorage v7 = Unsafe.Add(ref srcRef, (nuint)(uint)(xb + sy + sz));
+        if (v0.Equals(v1) && v0.Equals(v2) && v0.Equals(v3) &&
+            v0.Equals(v4) && v0.Equals(v5) && v0.Equals(v6) && v0.Equals(v7))
+        {
+            result = SubtreeResult.Uniform(v0);
+            return true;
+        }
+        uint t0 = ToSingleByteOrHigh(v0), t1 = ToSingleByteOrHigh(v1),
+             t2 = ToSingleByteOrHigh(v2), t3 = ToSingleByteOrHigh(v3),
+             t4 = ToSingleByteOrHigh(v4), t5 = ToSingleByteOrHigh(v5),
+             t6 = ToSingleByteOrHigh(v6), t7 = ToSingleByteOrHigh(v7);
+        if (((t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & ~0x7Fu) == 0 && BitConverter.IsLittleEndian)
+        {
+            int nodeOffset = writer.Position;
+            if (!writer.WriteSingleByteNode(byte.MaxValue, t0, t1, t2, t3, t4, t5, t6, t7))
+            {
+                result = default;
+                return false;
+            }
+            result = SubtreeResult.Node(nodeOffset);
+            return true;
+        }
+        return WriteLeafWide(v0, v1, v2, v3, v4, v5, v6, v7, ref writer, out result);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int UniformPrefixLength(ReadOnlySpan<TStorage> source)
     {
         var value = source[0];
 #if NET10_0_OR_GREATER
-        var length = source.IndexOfAnyExcept(value);
-        return length < 0 ? source.Length : length;
-#else
-        var length = 1;
-        while (length < source.Length && source[length].Equals(value)) length++;
-        return length;
+        if (Unsafe.SizeOf<TStorage>() <= sizeof(ulong))
+        {
+            var length = source.IndexOfAnyExcept(value);
+            return length < 0 ? source.Length : length;
+        }
 #endif
+        var len = 1;
+        while (len < source.Length && source[len].Equals(value)) len++;
+        return len;
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static bool BuildMortonSubtree(ReadOnlySpan<TStorage> source, int level, int uniformPrefix,
         ref OctreeWriter writer, out SubtreeResult result)
     {
+        if (level == 1)
+        {
+            ref TStorage srcRef = ref MemoryMarshal.GetReference(source);
+            if (Unsafe.SizeOf<TStorage>() == 1 && BitConverter.IsLittleEndian)
+            {
+                ulong m = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<TStorage, byte>(ref srcRef));
+                byte b0 = (byte)m;
+                if (m == b0 * 0x0101010101010101UL)
+                {
+                    result = SubtreeResult.Uniform(Unsafe.As<byte, TStorage>(ref b0));
+                    return true;
+                }
+                if ((m & 0x8080808080808080UL) == 0)
+                {
+                    int nodeOffset = writer.Position;
+                    if (!writer.WriteSingleByteNodePacked(byte.MaxValue, PermuteMorton8Bytes(m)))
+                    {
+                        result = default;
+                        return false;
+                    }
+                    result = SubtreeResult.Node(nodeOffset);
+                    return true;
+                }
+                byte b4 = (byte)(m >> 32), b2 = (byte)(m >> 16), b6 = (byte)(m >> 48),
+                     b1 = (byte)(m >> 8), b5 = (byte)(m >> 40), b3 = (byte)(m >> 24), b7 = (byte)(m >> 56);
+                return WriteLeafWide(
+                    Unsafe.As<byte, TStorage>(ref b0), Unsafe.As<byte, TStorage>(ref b4),
+                    Unsafe.As<byte, TStorage>(ref b2), Unsafe.As<byte, TStorage>(ref b6),
+                    Unsafe.As<byte, TStorage>(ref b1), Unsafe.As<byte, TStorage>(ref b5),
+                    Unsafe.As<byte, TStorage>(ref b3), Unsafe.As<byte, TStorage>(ref b7),
+                    ref writer, out result);
+            }
+#if NET10_0_OR_GREATER
+            if (Unsafe.SizeOf<TStorage>() == 4 && Avx2.IsSupported)
+            {
+                Vector256<uint> v = Vector256.LoadUnsafe(ref Unsafe.As<TStorage, uint>(ref srcRef));
+                uint first = v.GetElement(0);
+                if (Vector256.EqualsAll(v, Vector256.Create(first)))
+                {
+                    result = SubtreeResult.Uniform(Unsafe.As<uint, TStorage>(ref first));
+                    return true;
+                }
+                if (Avx.TestZ(v, Vector256.Create(~0x7Fu)))
+                {
+                    var wire = Avx2.PermuteVar8x32(v, Vector256.Create(0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u));
+                    var p16 = Sse2.PackSignedSaturate(wire.GetLower().AsInt32(), wire.GetUpper().AsInt32());
+                    ulong packed = Sse2.PackUnsignedSaturate(p16, p16).AsUInt64().ToScalar();
+                    int nodeOffset = writer.Position;
+                    if (!writer.WriteSingleByteNodePacked(byte.MaxValue, packed))
+                    {
+                        result = default;
+                        return false;
+                    }
+                    result = SubtreeResult.Node(nodeOffset);
+                    return true;
+                }
+            }
+#endif
+            TStorage m0 = srcRef;
+            TStorage m1 = Unsafe.Add(ref srcRef, 1);
+            TStorage m2 = Unsafe.Add(ref srcRef, 2);
+            TStorage m3 = Unsafe.Add(ref srcRef, 3);
+            TStorage m4 = Unsafe.Add(ref srcRef, 4);
+            TStorage m5 = Unsafe.Add(ref srcRef, 5);
+            TStorage m6 = Unsafe.Add(ref srcRef, 6);
+            TStorage m7 = Unsafe.Add(ref srcRef, 7);
+            if (m0.Equals(m1) && m0.Equals(m2) && m0.Equals(m3) &&
+                m0.Equals(m4) && m0.Equals(m5) && m0.Equals(m6) && m0.Equals(m7))
+            {
+                result = SubtreeResult.Uniform(m0);
+                return true;
+            }
+            uint t0 = ToSingleByteOrHigh(m0), t1 = ToSingleByteOrHigh(m4),
+                 t2 = ToSingleByteOrHigh(m2), t3 = ToSingleByteOrHigh(m6),
+                 t4 = ToSingleByteOrHigh(m1), t5 = ToSingleByteOrHigh(m5),
+                 t6 = ToSingleByteOrHigh(m3), t7 = ToSingleByteOrHigh(m7);
+            if (((t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & ~0x7Fu) == 0 && BitConverter.IsLittleEndian)
+            {
+                int nodeOffset = writer.Position;
+                if (!writer.WriteSingleByteNode(byte.MaxValue, t0, t1, t2, t3, t4, t5, t6, t7))
+                {
+                    result = default;
+                    return false;
+                }
+                result = SubtreeResult.Node(nodeOffset);
+                return true;
+            }
+            return WriteLeafWide(m0, m4, m2, m6, m1, m5, m3, m7, ref writer, out result);
+        }
+
         var value = source[0];
         if (uniformPrefix < 0) uniformPrefix = UniformPrefixLength(source);
         if (uniformPrefix == source.Length)
@@ -746,15 +1358,18 @@ internal static partial class GenericOctreeCodec<TStorage>
             return true;
         }
 
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out SubtreeResult8 childrenBuf);
+        Span<SubtreeResult> children = childrenBuf;
+#else
         Span<SubtreeResult> children = stackalloc SubtreeResult[8];
+#endif
         var childCount = source.Length >> 3;
         for (var child = 0; child < 8; child++)
         {
             var start = OctreeCodec.MortonChild(child) * childCount;
             if (start + childCount <= uniformPrefix)
                 children[child] = SubtreeResult.Uniform(value);
-            else if (level == 1)
-                children[child] = SubtreeResult.Uniform(source[start]);
             // Preserve the known first run and its mismatch instead of rescanning it at each depth.
             else if (!BuildMortonSubtree(source.Slice(start, childCount), level - 1,
                          start < uniformPrefix ? uniformPrefix - start : -1, ref writer, out children[child]))
@@ -766,15 +1381,67 @@ internal static partial class GenericOctreeCodec<TStorage>
         return WriteNode(children, ref writer, out result);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool WriteLeafWide(
+        TStorage v0, TStorage v1, TStorage v2, TStorage v3,
+        TStorage v4, TStorage v5, TStorage v6, TStorage v7,
+        ref OctreeWriter writer, out SubtreeResult result)
+    {
+        int nodeOffset = writer.Position;
+        if (!writer.WriteByte(byte.MaxValue) ||
+            !writer.WriteValue(v0) || !writer.WriteValue(v1) ||
+            !writer.WriteValue(v2) || !writer.WriteValue(v3) ||
+            !writer.WriteValue(v4) || !writer.WriteValue(v5) ||
+            !writer.WriteValue(v6) || !writer.WriteValue(v7))
+        {
+            result = default;
+            return false;
+        }
+        result = SubtreeResult.Node(nodeOffset);
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool WriteNode(scoped ReadOnlySpan<SubtreeResult> children,
         ref OctreeWriter writer, out SubtreeResult result)
     {
-        byte uniformMask = 0;
-        for (var child = 0; child < 8; child++)
-            if (children[child].IsUniform) uniformMask |= (byte)(1 << child);
-
         var nodeOffset = writer.Position;
+        byte uniformMask = 0;
+        uint t0 = children[0].IsUniform ? ToSingleByteOrHigh(children[0].Value) : (uint)(nodeOffset - children[0].NodeOffset);
+        uint t1 = children[1].IsUniform ? ToSingleByteOrHigh(children[1].Value) : (uint)(nodeOffset - children[1].NodeOffset);
+        uint t2 = children[2].IsUniform ? ToSingleByteOrHigh(children[2].Value) : (uint)(nodeOffset - children[2].NodeOffset);
+        uint t3 = children[3].IsUniform ? ToSingleByteOrHigh(children[3].Value) : (uint)(nodeOffset - children[3].NodeOffset);
+        uint t4 = children[4].IsUniform ? ToSingleByteOrHigh(children[4].Value) : (uint)(nodeOffset - children[4].NodeOffset);
+        uint t5 = children[5].IsUniform ? ToSingleByteOrHigh(children[5].Value) : (uint)(nodeOffset - children[5].NodeOffset);
+        uint t6 = children[6].IsUniform ? ToSingleByteOrHigh(children[6].Value) : (uint)(nodeOffset - children[6].NodeOffset);
+        uint t7 = children[7].IsUniform ? ToSingleByteOrHigh(children[7].Value) : (uint)(nodeOffset - children[7].NodeOffset);
+        if (children[0].IsUniform) uniformMask |= 1;
+        if (children[1].IsUniform) uniformMask |= 2;
+        if (children[2].IsUniform) uniformMask |= 4;
+        if (children[3].IsUniform) uniformMask |= 8;
+        if (children[4].IsUniform) uniformMask |= 16;
+        if (children[5].IsUniform) uniformMask |= 32;
+        if (children[6].IsUniform) uniformMask |= 64;
+        if (children[7].IsUniform) uniformMask |= 128;
+
+        if (((t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & ~0x7Fu) == 0 && BitConverter.IsLittleEndian)
+        {
+            if (!writer.WriteSingleByteNode(uniformMask, t0, t1, t2, t3, t4, t5, t6, t7))
+            {
+                result = default;
+                return false;
+            }
+            result = SubtreeResult.Node(nodeOffset);
+            return true;
+        }
+
+        return WriteNodeWide(uniformMask, children, nodeOffset, ref writer, out result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool WriteNodeWide(byte uniformMask, scoped ReadOnlySpan<SubtreeResult> children,
+        int nodeOffset, ref OctreeWriter writer, out SubtreeResult result)
+    {
         if (!writer.WriteByte(uniformMask))
         {
             result = default;
@@ -820,6 +1487,169 @@ internal static partial class GenericOctreeCodec<TStorage>
             return false;
 
         if (size == rowStride) return IsUniform(source.Slice(start, size * size * size));
+
+        if (Unsafe.SizeOf<TStorage>() == 1 && BitConverter.IsLittleEndian)
+        {
+            ref byte bRef = ref Unsafe.As<TStorage, byte>(ref srcRef);
+            byte bv = Unsafe.As<TStorage, byte>(ref value);
+            if (size == 4)
+            {
+                uint target = bv * 0x01010101u;
+                for (int x = 0; x < 4; x++)
+                {
+                    int plane = start + x * planeStride;
+                    uint diff =
+                        (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bRef, (nuint)(uint)plane)) ^ target) |
+                        (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bRef, (nuint)(uint)(plane + rowStride))) ^ target) |
+                        (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bRef, (nuint)(uint)(plane + rowStride * 2))) ^ target) |
+                        (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bRef, (nuint)(uint)(plane + rowStride * 3))) ^ target);
+                    if (diff != 0) return false;
+                }
+                return true;
+            }
+            if (size == 8)
+            {
+                ulong target = bv * 0x0101010101010101UL;
+                for (int x = 0; x < 8; x++)
+                {
+                    int plane = start + x * planeStride;
+                    for (int y = 0; y < 8; y += 4)
+                    {
+                        int row = plane + y * rowStride;
+                        ulong diff =
+                            (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, (nuint)(uint)row)) ^ target) |
+                            (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, (nuint)(uint)(row + rowStride))) ^ target) |
+                            (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, (nuint)(uint)(row + rowStride * 2))) ^ target) |
+                            (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, (nuint)(uint)(row + rowStride * 3))) ^ target);
+                        if (diff != 0) return false;
+                    }
+                }
+                return true;
+            }
+#if NET10_0_OR_GREATER
+            if (size == 16 && Vector128.IsHardwareAccelerated)
+            {
+                Vector128<byte> target = Vector128.Create(bv);
+                for (int x = 0; x < 16; x++)
+                {
+                    int plane = start + x * planeStride;
+                    for (int y = 0; y < 16; y += 4)
+                    {
+                        int row = plane + y * rowStride;
+                        Vector128<byte> diff =
+                            (Vector128.LoadUnsafe(ref bRef, (nuint)(uint)row) ^ target) |
+                            (Vector128.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride)) ^ target) |
+                            (Vector128.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride * 2)) ^ target) |
+                            (Vector128.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride * 3)) ^ target);
+                        if (diff != Vector128<byte>.Zero) return false;
+                    }
+                }
+                return true;
+            }
+            if (size == 32 && Vector256.IsHardwareAccelerated)
+            {
+                Vector256<byte> target = Vector256.Create(bv);
+                for (int x = 0; x < 32; x++)
+                {
+                    int plane = start + x * planeStride;
+                    for (int y = 0; y < 32; y += 4)
+                    {
+                        int row = plane + y * rowStride;
+                        Vector256<byte> diff =
+                            (Vector256.LoadUnsafe(ref bRef, (nuint)(uint)row) ^ target) |
+                            (Vector256.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride)) ^ target) |
+                            (Vector256.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride * 2)) ^ target) |
+                            (Vector256.LoadUnsafe(ref bRef, (nuint)(uint)(row + rowStride * 3)) ^ target);
+                        if (diff != Vector256<byte>.Zero) return false;
+                    }
+                }
+                return true;
+            }
+#endif
+        }
+        else if (Unsafe.SizeOf<TStorage>() == 2 && BitConverter.IsLittleEndian)
+        {
+            ref ushort uRef = ref Unsafe.As<TStorage, ushort>(ref srcRef);
+            ushort uv = Unsafe.As<TStorage, ushort>(ref value);
+            if (size == 4)
+            {
+                ulong target = uv * 0x0001000100010001UL;
+                for (int x = 0; x < 4; x++)
+                {
+                    int plane = start + x * planeStride;
+                    ulong diff =
+                        (Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)plane))) ^ target) |
+                        (Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)(plane + rowStride)))) ^ target) |
+                        (Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)(plane + rowStride * 2)))) ^ target) |
+                        (Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref uRef, (nuint)(uint)(plane + rowStride * 3)))) ^ target);
+                    if (diff != 0) return false;
+                }
+                return true;
+            }
+#if NET10_0_OR_GREATER
+            if (size == 8 && Vector128.IsHardwareAccelerated)
+            {
+                Vector128<ushort> target = Vector128.Create(uv);
+                for (int x = 0; x < 8; x++)
+                {
+                    int plane = start + x * planeStride;
+                    for (int y = 0; y < 8; y += 4)
+                    {
+                        int row = plane + y * rowStride;
+                        Vector128<ushort> diff =
+                            (Vector128.LoadUnsafe(ref uRef, (nuint)(uint)row) ^ target) |
+                            (Vector128.LoadUnsafe(ref uRef, (nuint)(uint)(row + rowStride)) ^ target) |
+                            (Vector128.LoadUnsafe(ref uRef, (nuint)(uint)(row + rowStride * 2)) ^ target) |
+                            (Vector128.LoadUnsafe(ref uRef, (nuint)(uint)(row + rowStride * 3)) ^ target);
+                        if (diff != Vector128<ushort>.Zero) return false;
+                    }
+                }
+                return true;
+            }
+#endif
+        }
+#if NET10_0_OR_GREATER
+        else if (Unsafe.SizeOf<TStorage>() == 4)
+        {
+            ref uint iRef = ref Unsafe.As<TStorage, uint>(ref srcRef);
+            uint iv = Unsafe.As<TStorage, uint>(ref value);
+            if (size == 4 && Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> target = Vector128.Create(iv);
+                for (int x = 0; x < 4; x++)
+                {
+                    int plane = start + x * planeStride;
+                    Vector128<uint> diff =
+                        (Vector128.LoadUnsafe(ref iRef, (nuint)(uint)plane) ^ target) |
+                        (Vector128.LoadUnsafe(ref iRef, (nuint)(uint)(plane + rowStride)) ^ target) |
+                        (Vector128.LoadUnsafe(ref iRef, (nuint)(uint)(plane + rowStride * 2)) ^ target) |
+                        (Vector128.LoadUnsafe(ref iRef, (nuint)(uint)(plane + rowStride * 3)) ^ target);
+                    if (diff != Vector128<uint>.Zero) return false;
+                }
+                return true;
+            }
+            if (size == 8 && Vector256.IsHardwareAccelerated)
+            {
+                Vector256<uint> target = Vector256.Create(iv);
+                for (int x = 0; x < 8; x++)
+                {
+                    int plane = start + x * planeStride;
+                    for (int y = 0; y < 8; y += 4)
+                    {
+                        int row = plane + y * rowStride;
+                        Vector256<uint> diff =
+                            (Vector256.LoadUnsafe(ref iRef, (nuint)(uint)row) ^ target) |
+                            (Vector256.LoadUnsafe(ref iRef, (nuint)(uint)(row + rowStride)) ^ target) |
+                            (Vector256.LoadUnsafe(ref iRef, (nuint)(uint)(row + rowStride * 2)) ^ target) |
+                            (Vector256.LoadUnsafe(ref iRef, (nuint)(uint)(row + rowStride * 3)) ^ target);
+                        if (diff != Vector256<uint>.Zero) return false;
+                    }
+                }
+                return true;
+            }
+        }
+#endif
+
         for (var x = 0; x < size; x++)
         {
             var plane = start + x * planeStride;
@@ -961,6 +1791,14 @@ internal static partial class GenericOctreeCodec<TStorage>
         }
     }
 
+#if NET10_0_OR_GREATER
+    [InlineArray(8)]
+    private struct SubtreeResult8
+    {
+        private SubtreeResult _e0;
+    }
+#endif
+
     private readonly struct SubtreeResult
     {
         private SubtreeResult(bool isUniform, TStorage value, int nodeOffset)
@@ -1005,26 +1843,109 @@ internal static partial class GenericOctreeCodec<TStorage>
             _limit = measureOnly ? limit : destination.Length;
             Position = HeaderSize;
         }
+
+        internal OctreeWriter(Span<byte> destination, int startPosition, int limit)
+        {
+            _destination = destination;
+            _measureOnly = false;
+            _limit = limit;
+            Position = startPosition;
+        }
+
         internal int Position { get; private set; }
         internal void Rewind(int position) => Position = position;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool WriteBytes(ReadOnlySpan<byte> bytes)
         {
-            if ((long)Position + bytes.Length > _limit) return false;
-            if (!_measureOnly && bytes.Length > 0) bytes.CopyTo(_destination.Slice(Position, bytes.Length));
-            Position += bytes.Length;
+            int pos = Position;
+            int len = bytes.Length;
+            if ((long)pos + len > _limit) return false;
+            if (!_measureOnly && len > 0) bytes.CopyTo(_destination.Slice(pos, len));
+            Position = pos + len;
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool WriteByte(byte value)
         {
-            if (Position == int.MaxValue || (uint)Position >= (uint)_limit) return false;
-            if (!_measureOnly) _destination[Position] = value;
-            Position++;
+            int pos = Position;
+            if ((uint)pos >= (uint)_limit) return false;
+            if (!_measureOnly)
+                Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos) = value;
+            Position = pos + 1;
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool WriteSingleByteNodePacked(byte uniformMask, ulong packed)
+        {
+            int pos = Position;
+            if ((uint)pos + 9u > (uint)_limit) return false;
+            if (!_measureOnly)
+            {
+                ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos);
+                dst = uniformMask;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 1), packed);
+            }
+            Position = pos + 9;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool WriteSingleByteNode(byte uniformMask,
+            uint t0, uint t1, uint t2, uint t3, uint t4, uint t5, uint t6, uint t7)
+        {
+            int pos = Position;
+            if ((uint)pos + 9u > (uint)_limit) return false;
+            if (!_measureOnly)
+            {
+                ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos);
+                dst = uniformMask;
+                ulong packed = (ulong)t0 | ((ulong)t1 << 8) | ((ulong)t2 << 16) | ((ulong)t3 << 24) |
+                               ((ulong)t4 << 32) | ((ulong)t5 << 40) | ((ulong)t6 << 48) | ((ulong)t7 << 56);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 1), packed);
+            }
+            Position = pos + 9;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool WriteValue(TStorage value)
+        {
+            if (Unsafe.SizeOf<TStorage>() == 1)
+            {
+                byte b = Unsafe.As<TStorage, byte>(ref value);
+                if (b < 0x80) return WriteByte(b);
+                int pos = Position;
+                if ((long)pos + 2L > _limit) return false;
+                if (!_measureOnly)
+                {
+                    ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos);
+                    dst = (byte)(b | 0x80);
+                    Unsafe.Add(ref dst, 1) = 1;
+                }
+                Position = pos + 2;
+                return true;
+            }
+            if (Unsafe.SizeOf<TStorage>() == 2)
+                return WriteVarUInt(Unsafe.As<TStorage, ushort>(ref value));
+            if (Unsafe.SizeOf<TStorage>() == 4)
+                return WriteVarUInt(Unsafe.As<TStorage, uint>(ref value));
+            if (Unsafe.SizeOf<TStorage>() == 8)
+            {
+                ulong v = Unsafe.As<TStorage, ulong>(ref value);
+                if (v < 0x80UL) return WriteByte((byte)v);
+                if (v < 0x4000UL) return WriteVarUInt((uint)v);
+                return WriteValueWide(value);
+            }
+            var w = Unsafe.As<TStorage, VoxelUInt128>(ref value);
+            if (w.High == 0 && w.Low < 0x80UL) return WriteByte((byte)w.Low);
+            return WriteValueWide(value);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool WriteValueWide(TStorage value)
         {
             while (StorageInteger<TStorage>.HasMoreThanSevenBits(value))
             {
@@ -1034,7 +1955,35 @@ internal static partial class GenericOctreeCodec<TStorage>
             return WriteByte(StorageInteger<TStorage>.LowByte(value));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool WriteVarUInt(uint value)
+        {
+            int pos = Position;
+            if (value < 0x80u)
+            {
+                if ((uint)pos >= (uint)_limit) return false;
+                if (!_measureOnly)
+                    Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos) = (byte)value;
+                Position = pos + 1;
+                return true;
+            }
+            if (value < 0x4000u)
+            {
+                if ((long)pos + 2L > _limit) return false;
+                if (!_measureOnly)
+                {
+                    ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_destination), (nuint)(uint)pos);
+                    dst = (byte)(value | 0x80u);
+                    Unsafe.Add(ref dst, 1) = (byte)(value >> 7);
+                }
+                Position = pos + 2;
+                return true;
+            }
+            return WriteVarUIntWide(value);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool WriteVarUIntWide(uint value)
         {
             while (value >= 0x80)
             {
@@ -1044,4 +1993,13 @@ internal static partial class GenericOctreeCodec<TStorage>
             return WriteByte((byte)value);
         }
     }
+}
+
+[StructLayout(LayoutKind.Explicit, Size = 64)]
+internal struct GenericParallelSubOctantMeta
+{
+    [FieldOffset(0)] public bool Completed;
+    [FieldOffset(1)] public bool IsUniform;
+    [FieldOffset(4)] public int Length;
+    [FieldOffset(8)] public int RootOffset;
 }
