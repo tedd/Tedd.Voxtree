@@ -21,23 +21,31 @@ public sealed class Tree64<T> where T : unmanaged
 
     private sealed class Snapshot
     {
-        internal static readonly Snapshot Unbuilt = new(System.Array.Empty<byte>(), ReadOnlyMemory<byte>.Empty, default, 0u, 0u, 0u);
+        internal static readonly Snapshot Unbuilt = new(System.Array.Empty<byte>(), ReadOnlyMemory<byte>.Empty, 0, default, 0u, 0u, 0u, 0u, 0u);
 
         internal readonly byte[]? BackingArray;
         internal readonly ReadOnlyMemory<byte> Memory;
         internal readonly int Length;
+        internal readonly byte FormatVersionByte;
         internal readonly Tree64StorageKind Kind;
-        internal readonly uint NodeCount;
+        internal readonly uint NodeCount;           // V1: total NodeCount; V2: InternalNodeCount
+        internal readonly uint LeafNodeCount;       // V1: 0; V2: LeafNodeCount
+        internal readonly uint LeafNodesByteOffset; // V1: 0; V2: LeafNodesByteOffset
         internal readonly uint ValueCount;
         internal readonly uint ValuesByteOffset;
 
-        internal Snapshot(byte[]? backingArray, ReadOnlyMemory<byte> memory, Tree64StorageKind kind, uint nodeCount, uint valueCount, uint valuesByteOffset)
+        internal Snapshot(
+            byte[]? backingArray, ReadOnlyMemory<byte> memory, byte formatVersionByte, Tree64StorageKind kind,
+            uint nodeCount, uint leafNodeCount, uint leafNodesByteOffset, uint valueCount, uint valuesByteOffset)
         {
             BackingArray = backingArray;
             Memory = memory;
             Length = memory.Length;
+            FormatVersionByte = formatVersionByte;
             Kind = kind;
             NodeCount = nodeCount;
+            LeafNodeCount = leafNodeCount;
+            LeafNodesByteOffset = leafNodesByteOffset;
             ValueCount = valueCount;
             ValuesByteOffset = valuesByteOffset;
         }
@@ -53,14 +61,16 @@ public sealed class Tree64<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void PublishEncoded(byte[] encoded)
     {
-        Tree64Codec.TryReadHeader(encoded, VoxelType<T>.SizeCode, out _, out var kind,
-            out uint nc, out uint vc, out uint vo);
-        Volatile.Write(ref _snapshot, new Snapshot(encoded, encoded, kind, nc, vc, vo));
+        Tree64Codec.TryReadHeaderAny(encoded, VoxelType<T>.SizeCode, out byte ver, out _, out var kind,
+            out uint nc, out uint lc, out uint lo, out uint vc, out uint vo);
+        Volatile.Write(ref _snapshot, new Snapshot(encoded, encoded, ver, kind, nc, lc, lo, vc, vo));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void PublishTrustedSnapshot(byte[]? backingArray, ReadOnlyMemory<byte> memory, Tree64StorageKind kind, uint nc, uint vc, uint vo) =>
-        Volatile.Write(ref _snapshot, new Snapshot(backingArray, memory, kind, nc, vc, vo));
+    private void PublishTrustedSnapshot(
+        byte[]? backingArray, ReadOnlyMemory<byte> memory, byte ver, Tree64StorageKind kind,
+        uint nc, uint lc, uint lo, uint vc, uint vo) =>
+        Volatile.Write(ref _snapshot, new Snapshot(backingArray, memory, ver, kind, nc, lc, lo, vc, vo));
 
     /// <summary>Creates an unbuilt 64-tree with the specified log2 side length (<c>0..10</c>).</summary>
     public Tree64(int levels)
@@ -100,11 +110,11 @@ public sealed class Tree64<T> where T : unmanaged
     {
         if (ownedBuffer is null) throw new ArgumentNullException(nameof(ownedBuffer));
         VoxelType<T>.Validate();
-        if (!Tree64Codec.TryReadTrustedHeader(ownedBuffer, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
-                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+        if (!Tree64Codec.TryReadTrustedHeaderAny(ownedBuffer, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out byte ver, out int levels, out var kind, out uint nc, out uint lc, out uint lo, out uint vc, out uint vo))
             throw new FormatException("The encoded Tree64 header or byte length is malformed.");
         var tree = new Tree64<T>(levels);
-        tree.PublishTrustedSnapshot(ownedBuffer, ownedBuffer, kind, nc, vc, vo);
+        tree.PublishTrustedSnapshot(ownedBuffer, ownedBuffer, ver, kind, nc, lc, lo, vc, vo);
         return tree;
     }
 
@@ -116,15 +126,15 @@ public sealed class Tree64<T> where T : unmanaged
     {
         VoxelType<T>.Validate();
         var span = memory.Span;
-        if (!Tree64Codec.TryReadTrustedHeader(span, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
-                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+        if (!Tree64Codec.TryReadTrustedHeaderAny(span, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out byte ver, out int levels, out var kind, out uint nc, out uint lc, out uint lo, out uint vc, out uint vo))
             throw new FormatException("The encoded Tree64 header or byte length is malformed.");
         byte[]? exactArray = MemoryMarshal.TryGetArray(memory, out var seg) &&
                              seg.Offset == 0 && seg.Count == seg.Array!.Length
             ? seg.Array
             : null;
         var tree = new Tree64<T>(levels);
-        tree.PublishTrustedSnapshot(exactArray, memory, kind, nc, vc, vo);
+        tree.PublishTrustedSnapshot(exactArray, memory, ver, kind, nc, lc, lo, vc, vo);
         return tree;
     }
 
@@ -132,12 +142,12 @@ public sealed class Tree64<T> where T : unmanaged
     public static Tree64<T> FromTrustedEncoded(ReadOnlySpan<byte> encoded)
     {
         VoxelType<T>.Validate();
-        if (!Tree64Codec.TryReadTrustedHeader(encoded, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
-                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+        if (!Tree64Codec.TryReadTrustedHeaderAny(encoded, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out byte ver, out int levels, out var kind, out uint nc, out uint lc, out uint lo, out uint vc, out uint vo))
             throw new FormatException("The encoded Tree64 header or byte length is malformed.");
         var copy = encoded.ToArray();
         var tree = new Tree64<T>(levels);
-        tree.PublishTrustedSnapshot(copy, copy, kind, nc, vc, vo);
+        tree.PublishTrustedSnapshot(copy, copy, ver, kind, nc, lc, lo, vc, vo);
         return tree;
     }
 
@@ -265,9 +275,13 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        byte[]? updated = Tree64Codec<T>.WithVoxelOwnedV1(
-            snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
-            x, y, z, value, out bool unchanged);
+        byte[]? updated = snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.WithVoxelOwnedV2(
+                snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.LeafNodeCount, snap.LeafNodesByteOffset,
+                snap.ValueCount, snap.ValuesByteOffset, x, y, z, value, out bool unchanged)
+            : Tree64Codec<T>.WithVoxelOwnedV1(
+                snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
+                x, y, z, value, out unchanged);
         return unchanged ? new Tree64<T>(_levels, snap) : CreateOwned(_levels, updated!);
     }
 
@@ -280,14 +294,24 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        byte[]? updated = Tree64Codec<T>.WithBrick4x4x4OwnedV1(
-            snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
-            brickX, brickY, brickZ, brick64, out bool unchanged);
+        byte[]? updated = snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.WithBrick4x4x4OwnedV2(
+                snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.LeafNodeCount, snap.LeafNodesByteOffset,
+                snap.ValueCount, snap.ValuesByteOffset, brickX, brickY, brickZ, brick64, out bool unchanged)
+            : Tree64Codec<T>.WithBrick4x4x4OwnedV1(
+                snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
+                brickX, brickY, brickZ, brick64, out unchanged);
         return unchanged ? new Tree64<T>(_levels, snap) : CreateOwned(_levels, updated!);
     }
 
     /// <summary>Gets whether this instance contains a completed build.</summary>
     public bool IsBuilt => Volatile.Read(ref _snapshot).Length != 0;
+
+    /// <summary>Gets the binary wire format version of the current snapshot (<see cref="Tree64FormatVersion.V1"/> or <see cref="Tree64FormatVersion.V2"/>).</summary>
+    public Tree64FormatVersion EncodingVersion =>
+        Volatile.Read(ref _snapshot).FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64FormatVersion.V2
+            : Tree64FormatVersion.V1;
 
     /// <summary>Gets the log2 side length (<c>0..10</c>).</summary>
     public int Levels => _levels;
@@ -311,7 +335,8 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return new Tree64Span<T>(snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset, trusted: true);
+        return new Tree64Span<T>(snap.GetSpan(), snap.FormatVersionByte, _levels, snap.Kind,
+            snap.NodeCount, snap.LeafNodeCount, snap.LeafNodesByteOffset, snap.ValueCount, snap.ValuesByteOffset, trusted: true);
     }
 
     /// <summary>Returns the current snapshot as 32-bit words ready for direct GPU upload.</summary>
@@ -328,12 +353,35 @@ public sealed class Tree64<T> where T : unmanaged
     public void Build(ReadOnlySpan<T> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
         PublishEncoded(Tree64Codec<T>.BuildFromDenseOwned(values, _levels, layout, minLeafLevel));
 
+    /// <summary>Builds this 64-tree from a dense volume with explicit execution and binary format options.</summary>
+    public void Build(ReadOnlySpan<T> values, Tree64BuildOptions options, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0)
+    {
+        using var fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
+        using var dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        PublishEncoded(Tree64Codec<T>.BuildFromDenseOwned(values, _levels, layout, minLeafLevel));
+    }
+
     /// <summary>Builds this 64-tree keeping only the exposed voxel shell of a dense volume.</summary>
     public void BuildShell(
         ReadOnlySpan<T> values,
         DenseVoxelLayout layout = DenseVoxelLayout.Linear,
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected) =>
         PublishEncoded(Tree64Codec<T>.BuildFromDenseShellOwned(values, _levels, layout, connectivity));
+
+    /// <summary>Encodes a dense volume directly into caller-owned bytes with explicit execution and binary format options.</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<T> values,
+        int levels,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64BuildOptions options,
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear,
+        int minLeafLevel = 0)
+    {
+        using var fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
+        using var dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        return Tree64Codec<T>.TryBuildFromDense(values, levels, destination, out bytesWritten, layout, minLeafLevel);
+    }
 
     /// <summary>Encodes a dense volume directly into caller-owned bytes without allocating a result array.</summary>
     public static bool TryBuild(
@@ -620,7 +668,9 @@ public sealed class Tree64<T> where T : unmanaged
             ? ref MemoryMarshal.GetReference<byte>(arr)
             : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
-        return Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
+        return snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.GetTrustedV2(ref dataRef, _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset, x, y, z, out lodLevel)
+            : Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
     }
 
     /// <summary>Gets the leaf LOD level at <c>(x, y, z)</c> and outputs its value.</summary>
@@ -651,7 +701,9 @@ public sealed class Tree64<T> where T : unmanaged
             ? ref MemoryMarshal.GetReference<byte>(arr)
             : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
-        value = Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
+        value = snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.GetTrustedV2(ref dataRef, _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset, x, y, z, out lodLevel)
+            : Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
         return true;
     }
 
@@ -682,8 +734,12 @@ public sealed class Tree64<T> where T : unmanaged
             ? ref MemoryMarshal.GetReference<byte>(arr)
             : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
-        Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
-            xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
+        if (snap.FormatVersionByte == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.GetBatchTrustedV2(ref dataRef, _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset,
+                xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
+        else
+            Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
+                xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
     }
 
     /// <summary>Reads a batch of voxel coordinates and their stored leaf LOD levels.</summary>
@@ -702,8 +758,12 @@ public sealed class Tree64<T> where T : unmanaged
             ? ref MemoryMarshal.GetReference<byte>(arr)
             : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
-        Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
-            xs, ys, zs, destination, lodLevels, writeLod: true);
+        if (snap.FormatVersionByte == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.GetBatchTrustedV2(ref dataRef, _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset,
+                xs, ys, zs, destination, lodLevels, writeLod: true);
+        else
+            Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
+                xs, ys, zs, destination, lodLevels, writeLod: true);
     }
 
     /// <summary>Extracts an axis-aligned sub-box <c>[minX..minX+sizeX) x [minY..minY+sizeY) x [minZ..minZ+sizeZ)</c> in linear XYZ order directly from sparse nodes.</summary>
@@ -712,8 +772,12 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        Tree64Codec<T>.CopyRegionTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
-            minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
+        if (snap.FormatVersionByte == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.CopyRegionTrustedV2(snap.GetSpan(), _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset,
+                minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
+        else
+            Tree64Codec<T>.CopyRegionTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
+                minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
     }
 
     /// <summary>Casts a batch of rays through this 64-tree, returning the number of hits.</summary>
@@ -727,8 +791,11 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return Tree64Codec<T>.RaycastBatchAosTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
-            origins, directions, maxDistance, hits, hitMask);
+        return snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastBatchAosTrustedV2(snap.GetSpan(), _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset,
+                origins, directions, maxDistance, hits, hitMask)
+            : Tree64Codec<T>.RaycastBatchAosTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
+                origins, directions, maxDistance, hits, hitMask);
     }
 
     /// <summary>Casts a Structure-of-Arrays (SoA) batch of rays with AVX2 8-wide AABB pre-culling and multi-core partitioning, returning the number of hits.</summary>
@@ -742,8 +809,11 @@ public sealed class Tree64<T> where T : unmanaged
         var snap = Volatile.Read(ref _snapshot);
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return Tree64Codec<T>.RaycastBatchSoaTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
-            originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
+        return snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastBatchSoaTrustedV2(snap.GetSpan(), _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset,
+                originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask)
+            : Tree64Codec<T>.RaycastBatchSoaTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
+                originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
     }
 
     /// <summary>Converts this 64-tree into an 8-way <see cref="Octree{T}"/> (requires <c>Levels &lt;= 9</c>).</summary>
@@ -758,8 +828,10 @@ public sealed class Tree64<T> where T : unmanaged
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        return Octree<T>.CreateOwned(_levels,
-            Tree64Codec<T>.ToOctreeV2Owned(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset));
+        byte[] octBytes = snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.ToOctreeV2FromPacketV2(snap.GetSpan(), _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset)
+            : Tree64Codec<T>.ToOctreeV2Owned(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset);
+        return Octree<T>.CreateOwned(_levels, octBytes);
     }
 
     /// <summary>
@@ -772,7 +844,9 @@ public sealed class Tree64<T> where T : unmanaged
         if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        return Tree64Codec<T>.TryToOctreeV2(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset, destination, out bytesWritten);
+        return snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.TryToOctreeV2FromPacketV2(snap.GetSpan(), _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset, destination, out bytesWritten)
+            : Tree64Codec<T>.TryToOctreeV2(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset, destination, out bytesWritten);
     }
 
     /// <summary>Casts a ray through this sparse 64-tree using hierarchical DDA.</summary>
@@ -792,7 +866,9 @@ public sealed class Tree64<T> where T : unmanaged
             ? ref MemoryMarshal.GetReference<byte>(arr)
             : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
-        return Tree64Codec<T>.Raycast(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, origin, direction, maxDistance, out hit);
+        return snap.FormatVersionByte == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastV2(ref dataRef, _levels, snap.Kind, snap.LeafNodesByteOffset, snap.ValuesByteOffset, origin, direction, maxDistance, out hit)
+            : Tree64Codec<T>.Raycast(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, origin, direction, maxDistance, out hit);
     }
 }
 
@@ -1042,6 +1118,8 @@ public sealed class Tree64
 
     /// <summary>Gets whether this tree is built.</summary>
     public bool IsBuilt => _inner.IsBuilt;
+    /// <summary>Gets the binary wire format version of the current snapshot (<see cref="Tree64FormatVersion.V1"/> or <see cref="Tree64FormatVersion.V2"/>).</summary>
+    public Tree64FormatVersion EncodingVersion => _inner.EncodingVersion;
     /// <summary>Gets the log2 side length.</summary>
     public int Levels => _inner.Levels;
     /// <summary>Gets the voxel count per axis.</summary>
@@ -1065,6 +1143,14 @@ public sealed class Tree64
     /// <summary>Builds from a dense volume.</summary>
     public void Build(ReadOnlySpan<uint> values, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
         _inner.Build(values, layout, minLeafLevel);
+    /// <summary>Builds from a dense volume with explicit execution and binary format options.</summary>
+    public void Build(ReadOnlySpan<uint> values, Tree64BuildOptions options, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
+        _inner.Build(values, options, layout, minLeafLevel);
+    /// <summary>Encodes a dense volume directly into caller-owned bytes with explicit execution and binary format options.</summary>
+    public static bool TryBuild(
+        ReadOnlySpan<uint> values, int levels, Span<byte> destination, out int bytesWritten,
+        Tree64BuildOptions options, DenseVoxelLayout layout = DenseVoxelLayout.Linear, int minLeafLevel = 0) =>
+        Tree64<uint>.TryBuild(values, levels, destination, out bytesWritten, options, layout, minLeafLevel);
     /// <summary>Builds keeping only the exposed voxel shell of a dense volume.</summary>
     public void BuildShell(
         ReadOnlySpan<uint> values,

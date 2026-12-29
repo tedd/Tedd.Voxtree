@@ -122,8 +122,52 @@ internal static class Tree64Codec
 {
     internal const byte Magic = 0x56; // 'V'
     internal const byte FormatVersion = 1;
+    internal const byte FormatVersionV2 = 2;
     internal const int HeaderSize = 16;
+    internal const int HeaderSizeV2 = 32;
     internal const int MaxLevels = 10; // up to 1024^3 sparse 64-tree
+
+    [ThreadStatic]
+    private static byte t_targetFormatVersion; // 0 or 1 = V1, 2 = V2
+
+    internal static Tree64FormatVersion CurrentTargetFormatVersion
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => t_targetFormatVersion == FormatVersionV2 ? Tree64FormatVersion.V2 : Tree64FormatVersion.V1;
+    }
+
+    internal readonly struct FormatVersionScope : IDisposable
+    {
+        private readonly byte _previous;
+        private readonly bool _active;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal FormatVersionScope(Tree64FormatVersion target)
+        {
+            byte tv = target == Tree64FormatVersion.V2 ? FormatVersionV2 : FormatVersion;
+            if (tv != t_targetFormatVersion)
+            {
+                _previous = t_targetFormatVersion;
+                t_targetFormatVersion = tv;
+                _active = true;
+            }
+            else
+            {
+                _previous = 0;
+                _active = false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Dispose()
+        {
+            if (_active)
+                t_targetFormatVersion = _previous;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static FormatVersionScope ScopeFormatVersion(Tree64FormatVersion version) => new(version);
 
     // 8 valid child slots (cx, cy, cz in 0..1) inside a 4x4x4 node at an odd-depth root:
     // slots { 0, 1, 4, 5, 16, 17, 20, 21 } = 0x0000_0000_0033_0033UL.
@@ -168,6 +212,213 @@ internal static class Tree64Codec
         BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(4, 4), nodeCount);
         BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(8, 4), valueCount);
         BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(12, 4), valuesByteOffset);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WriteHeaderV2(
+        Span<byte> destination,
+        byte sizeCode,
+        int levels,
+        Tree64StorageKind kind,
+        uint internalNodeCount,
+        uint leafNodeCount,
+        uint leafNodesByteOffset,
+        uint valueCount,
+        uint valuesByteOffset)
+    {
+        uint word0 = Magic
+            | ((uint)(FormatVersionV2 | (sizeCode << 4)) << 8)
+            | ((uint)(byte)levels << 16)
+            | ((uint)kind << 24);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination, word0);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(4, 4), internalNodeCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(8, 4), valueCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(12, 4), valuesByteOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(16, 4), leafNodeCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(20, 4), leafNodesByteOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(24, 4), 0u);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(28, 4), 0u);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryReadHeaderAny(
+        ReadOnlySpan<byte> data,
+        byte expectedSizeCode,
+        out byte formatVersion,
+        out int levels,
+        out Tree64StorageKind kind,
+        out uint internalOrNodeCount,
+        out uint leafNodeCount,
+        out uint leafNodesByteOffset,
+        out uint valueCount,
+        out uint valuesByteOffset)
+    {
+        formatVersion = 0;
+        levels = 0;
+        kind = default;
+        internalOrNodeCount = 0;
+        leafNodeCount = 0;
+        leafNodesByteOffset = 0;
+        valueCount = 0;
+        valuesByteOffset = 0;
+
+        if (data.Length < HeaderSize || (data.Length & 3) != 0)
+            return false;
+
+        uint word0 = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        if ((byte)word0 != Magic)
+            return false;
+
+        byte verAndSize = (byte)(word0 >> 8);
+        byte ver = (byte)(verAndSize & 0x0F);
+        if ((verAndSize >> 4) != expectedSizeCode)
+            return false;
+
+        levels = (int)((word0 >> 16) & 0xFF);
+        if ((uint)levels > MaxLevels)
+            return false;
+
+        byte rawKind = (byte)(word0 >> 24);
+        if (rawKind > (byte)Tree64StorageKind.Dense)
+            return false;
+
+        kind = (Tree64StorageKind)rawKind;
+        formatVersion = ver;
+
+        if (ver == FormatVersion)
+        {
+            internalOrNodeCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4, 4));
+            valueCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
+            valuesByteOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
+            return true;
+        }
+
+        if (ver == FormatVersionV2)
+        {
+            if (data.Length < HeaderSizeV2)
+                return false;
+            internalOrNodeCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4, 4));
+            valueCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
+            valuesByteOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
+            leafNodeCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(16, 4));
+            leafNodesByteOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(20, 4));
+            return true;
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryReadTrustedHeaderAny(
+        ReadOnlySpan<byte> data,
+        byte expectedSizeCode,
+        int valueSize,
+        out byte formatVersion,
+        out int levels,
+        out Tree64StorageKind kind,
+        out uint internalOrNodeCount,
+        out uint leafNodeCount,
+        out uint leafNodesByteOffset,
+        out uint valueCount,
+        out uint valuesByteOffset)
+    {
+        if (!TryReadHeaderAny(data, expectedSizeCode, out formatVersion, out levels, out kind,
+                out internalOrNodeCount, out leafNodeCount, out leafNodesByteOffset, out valueCount, out valuesByteOffset))
+            return false;
+
+        long len = data.Length;
+
+        if (formatVersion == FormatVersion)
+        {
+            int valueAlign = valueSize > 4 ? valueSize : 4;
+            if (kind == Tree64StorageKind.Empty)
+                return len == HeaderSize && internalOrNodeCount == 0u && valueCount == 0u && valuesByteOffset == HeaderSize;
+            if (kind == Tree64StorageKind.Uniform)
+                return internalOrNodeCount == 0u && valueCount == 1u && valuesByteOffset == HeaderSize &&
+                       len >= HeaderSize + AlignUp(valueSize, 4);
+            if (kind == Tree64StorageKind.Dense)
+            {
+                if (levels > Octree.MaxLevels || internalOrNodeCount != 0u) return false;
+                long expectedVoxels = 1L << (levels * 3);
+                return valueCount == (uint)expectedVoxels &&
+                       valuesByteOffset == (uint)AlignUp(HeaderSize, valueAlign) &&
+                       len >= (long)valuesByteOffset + expectedVoxels * valueSize;
+            }
+            if (internalOrNodeCount == 0u) return false;
+            long rawNodeEnd = HeaderSize + (long)internalOrNodeCount * Tree64Node.ByteSize;
+            long expectedValOff = (rawNodeEnd + (valueAlign - 1)) & ~(long)(valueAlign - 1);
+            return valuesByteOffset == (uint)expectedValOff &&
+                   len >= expectedValOff + (long)valueCount * valueSize;
+        }
+
+        // FormatVersionV2
+        if (kind == Tree64StorageKind.Empty)
+            return len == HeaderSizeV2 && internalOrNodeCount == 0u && leafNodeCount == 0u &&
+                   valueCount == 0u && leafNodesByteOffset == HeaderSizeV2 && valuesByteOffset == HeaderSizeV2;
+        if (kind == Tree64StorageKind.Uniform)
+            return internalOrNodeCount == 0u && leafNodeCount == 0u && valueCount == 1u &&
+                   leafNodesByteOffset == HeaderSizeV2 && valuesByteOffset == HeaderSizeV2 &&
+                   len >= HeaderSizeV2 + AlignUp(valueSize, 4);
+        if (kind == Tree64StorageKind.Dense)
+        {
+            if (levels > Octree.MaxLevels || internalOrNodeCount != 0u || leafNodeCount != 0u) return false;
+            long expectedVoxels = 1L << (levels * 3);
+            return valueCount == (uint)expectedVoxels &&
+                   leafNodesByteOffset == HeaderSizeV2 && valuesByteOffset == HeaderSizeV2 &&
+                   len >= HeaderSizeV2 + expectedVoxels * valueSize;
+        }
+
+        // V2 Tree
+        if (levels == 0) return false;
+        if (levels <= 2)
+        {
+            if (internalOrNodeCount != 0u || leafNodeCount != 1u) return false;
+        }
+        else if (internalOrNodeCount == 0u)
+        {
+            return false;
+        }
+
+        long expectedLeafOff = HeaderSizeV2 + (long)internalOrNodeCount * Tree64InternalNodeV2.ByteSize;
+        if (leafNodesByteOffset != (uint)expectedLeafOff) return false;
+        long rawLeafEnd = expectedLeafOff + (long)leafNodeCount * Tree64LeafNodeV2.ByteSize;
+        int v2Align = valueSize > 16 ? valueSize : 16;
+        long expectedV2ValOff = (rawLeafEnd + (v2Align - 1)) & ~(long)(v2Align - 1);
+        return valuesByteOffset == (uint)expectedV2ValOff &&
+               len >= expectedV2ValOff + (long)valueCount * valueSize;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Tree64InternalNodeV2 ReadInternalNodeV2Unchecked(ReadOnlySpan<byte> data, uint index)
+    {
+        int byteOffset = HeaderSizeV2 + (int)(index << 5);
+        if (BitConverter.IsLittleEndian)
+            return Unsafe.ReadUnaligned<Tree64InternalNodeV2>(ref Unsafe.Add(ref MemoryMarshal.GetReference(data), byteOffset));
+
+        var slice = data.Slice(byteOffset, Tree64InternalNodeV2.ByteSize);
+        ulong cm = BinaryPrimitives.ReadUInt32LittleEndian(slice)
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(4, 4)) << 32);
+        ulong lm = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(8, 4))
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(12, 4)) << 32);
+        uint fc = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(16, 4));
+        uint fv = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(20, 4));
+        uint fl = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(24, 4));
+        return new Tree64InternalNodeV2(cm, lm, fc, fv, fl);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Tree64LeafNodeV2 ReadLeafNodeV2Unchecked(ReadOnlySpan<byte> data, uint leafNodesByteOffset, uint index)
+    {
+        int byteOffset = (int)leafNodesByteOffset + (int)(index << 4);
+        if (BitConverter.IsLittleEndian)
+            return Unsafe.ReadUnaligned<Tree64LeafNodeV2>(ref Unsafe.Add(ref MemoryMarshal.GetReference(data), byteOffset));
+
+        var slice = data.Slice(byteOffset, Tree64LeafNodeV2.ByteSize);
+        ulong lm = BinaryPrimitives.ReadUInt32LittleEndian(slice)
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(4, 4)) << 32);
+        uint fv = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(8, 4));
+        uint pc = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(12, 4));
+        return new Tree64LeafNodeV2(lm, fv, pc);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -408,13 +659,19 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         VoxelType<T>.Validate();
         Tree64Codec.ValidateLevels(levels);
+        int hdr = Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2
+            ? Tree64Codec.HeaderSizeV2
+            : Tree64Codec.HeaderSize;
         return IsZero(in value)
-            ? Tree64Codec.HeaderSize
-            : Tree64Codec.HeaderSize + Tree64Codec.AlignUp(ValueSize, 4);
+            ? hdr
+            : hdr + Tree64Codec.AlignUp(ValueSize, 4);
     }
 
     internal static bool TryBuildUniform(T value, int levels, Span<byte> destination, out int bytesWritten)
     {
+        if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
+            return TryBuildUniformV2(value, levels, destination, out bytesWritten);
+
         int required = GetUniformSize(in value, levels);
         bytesWritten = 0;
         if (destination.Length < required)
@@ -436,6 +693,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
     internal static byte[] BuildUniformOwned(T value, int levels)
     {
+        if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
+            return BuildUniformOwnedV2(value, levels);
+
         var encoded = new byte[GetUniformSize(in value, levels)];
         TryBuildUniform(value, levels, encoded, out _);
         return encoded;
@@ -446,7 +706,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         VoxelType<T>.Validate();
         Tree64Codec.ValidateLevels(levels);
         if (levels == 0)
-            return Tree64Codec.HeaderSize + Tree64Codec.AlignUp(ValueSize, 4);
+            return Tree64Codec.HeaderSizeV2 + Tree64Codec.AlignUp(ValueSize, 4);
 
         long totalNodes = 0;
         int s = Tree64Codec.RootShift(levels);
@@ -458,17 +718,21 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             levelNodes *= oddRoot ? 8 : 64;
         }
         long maxValues = 1L << (levels * 3);
-        long nodeEnd = Tree64Codec.HeaderSize + totalNodes * Tree64Node.ByteSize;
-        long valStart = (nodeEnd + (ValueAlignment - 1)) & ~(long)(ValueAlignment - 1);
+        // Add +32 B headroom so buffers sized via GetMaximumSize fit both Format v1 and Format v2 across all levels 0..10.
+        long nodeEnd = Tree64Codec.HeaderSizeV2 + totalNodes * Tree64Node.ByteSize;
+        long valStart = (nodeEnd + Math.Max(16, ValueAlignment) - 1) & ~(long)(Math.Max(16, ValueAlignment) - 1);
         long total = (valStart + maxValues * ValueSize + 3) & ~3L;
         return checked((int)total);
     }
 
     internal static bool IsWellFormed(ReadOnlySpan<byte> data, out int levels, out Tree64StorageKind kind)
     {
-        if (!Tree64Codec.TryReadHeader(data, VoxelType<T>.SizeCode, out levels, out kind,
-                out uint nodeCount, out uint valueCount, out uint valuesOffset))
+        if (!Tree64Codec.TryReadHeaderAny(data, VoxelType<T>.SizeCode, out byte ver, out levels, out kind,
+                out uint nodeCount, out uint leafNodeCount, out uint leafNodesOffset, out uint valueCount, out uint valuesOffset))
             return false;
+
+        if (ver == Tree64Codec.FormatVersionV2)
+            return IsWellFormedV2Body(data, levels, kind, nodeCount, leafNodeCount, leafNodesOffset, valueCount, valuesOffset);
 
         switch (kind)
         {
@@ -965,11 +1229,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     internal static ScratchScope ScopeScratch(Tree64ConverterScratch<T>? scratch) => new(scratch);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void ValidateBuildOptionsV1Only(Tree64BuildOptions options)
-    {
-        if (options.FormatVersion != Tree64FormatVersion.V1)
-            throw new NotSupportedException("Format v2 encoding will be enabled in the Format v2 codec pass.");
-    }
+    internal static Tree64Codec.FormatVersionScope ScopeBuildFormat(Tree64BuildOptions options) =>
+        Tree64Codec.ScopeFormatVersion(options.FormatVersion);
 
     private struct TopDownScratch
     {

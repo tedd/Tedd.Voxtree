@@ -941,4 +941,226 @@ public sealed class Tree64PublicApiTests
         mut.Clear();
         Assert.Equal(Tree64StorageKind.Empty, mut.Flush().AsSpan().StorageKind);
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Phase6B_FormatV2MatchesFormatV1AcrossAllApisAndLevels(int levels)
+    {
+        int side = 1 << levels;
+        int count = 1 << (levels * 3);
+        var dense = CreateRichTerrain(levels);
+
+        var v1 = new Tree64(levels, dense);
+        var v2 = Tree64FullConverter.Convert<uint>(dense, levels, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V1, v1.EncodingVersion);
+        Assert.Equal(Tree64FormatVersion.V2, v2.EncodingVersion);
+
+        byte[] v2Bytes = v2.Data.ToArray();
+        Assert.True(new Tree64Span<uint>(v2Bytes).IsWellFormed());
+        Assert.True(Tree64Span<uint>.TryCreate(v2Bytes, out var v2Span));
+        Assert.Equal(Tree64FormatVersion.V2, v2Span.EncodingVersion);
+
+        var v2Trusted = Tree64.FromTrustedBuffer(v2Bytes);
+        Assert.Equal(Tree64FormatVersion.V2, v2Trusted.EncodingVersion);
+        var v2FromEncoded = Tree64.FromEncoded(v2Bytes);
+        Assert.Equal(Tree64FormatVersion.V2, v2FromEncoded.EncodingVersion);
+
+        // TryBuild FormatV2 matches owned FormatV2 exactly
+        var dstBuf = new byte[Tree64.GetMaximumSize(levels)];
+        Assert.True(Tree64.TryBuild(dense, levels, dstBuf, out int v2Written, Tree64BuildOptions.FormatV2));
+        Assert.Equal(v2Bytes, dstBuf.AsSpan(0, v2Written).ToArray());
+
+        // Format v2 node section is significantly smaller on 64^3 terrain (~31% smaller node table!)
+        if (levels == 6)
+        {
+            Assert.True(v2Span.LeafNodeCount > 0);
+            Assert.True(v2Span.InternalNodeCount > 0);
+            Assert.Equal(v1.AsSpan().NodeCount, v2Span.NodeCount);
+            Assert.Equal(v1.AsSpan().ValueCount, v2Span.ValueCount);
+            int v1NodeBytes = v1.AsSpan().NodeCount * Tree64Node.ByteSize;
+            int v2NodeBytes = v2Span.InternalNodeCount * Tree64InternalNodeV2.ByteSize + v2Span.LeafNodeCount * Tree64LeafNodeV2.ByteSize;
+            Assert.True(v2NodeBytes < v1NodeBytes, $"Expected v2 node bytes ({v2NodeBytes}) < v1 node bytes ({v1NodeBytes})");
+            Assert.True(v2.EncodedLength < v1.EncodedLength, $"Expected v2 packet ({v2.EncodedLength}) < v1 packet ({v1.EncodedLength})");
+        }
+
+        // 1. CopyTo across Linear, Brick4x4x4, Morton, LinearZYX
+        foreach (var layout in new[] { DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Morton, DenseVoxelLayout.LinearZYX })
+        {
+            var out1 = new uint[count];
+            var out2 = new uint[count];
+            v1.CopyTo(out1, layout);
+            v2.CopyTo(out2, layout);
+            Assert.Equal(out1, out2);
+        }
+
+        // 2. Get + GetBatch (coherent & random) + LOD
+        var rng = new Random(6500 + levels);
+        int qCount = Math.Min(count, 256);
+        var xs = new int[qCount]; var ys = new int[qCount]; var zs = new int[qCount];
+        for (int i = 0; i < qCount; i++)
+        {
+            xs[i] = rng.Next(side); ys[i] = rng.Next(side); zs[i] = rng.Next(side);
+            Assert.Equal(v1.Get(xs[i], ys[i], zs[i], out int l1), v2.Get(xs[i], ys[i], zs[i], out int l2));
+            Assert.Equal(l1, l2);
+        }
+        var bVal1 = new uint[qCount]; var bVal2 = new uint[qCount];
+        var bLod1 = new int[qCount]; var bLod2 = new int[qCount];
+        v1.GetBatch(xs, ys, zs, bVal1, bLod1);
+        v2.GetBatch(xs, ys, zs, bVal2, bLod2);
+        Assert.Equal(bVal1, bVal2);
+        Assert.Equal(bLod1, bLod2);
+
+        // Coherent GetBatch
+        var cXs = new int[qCount]; var cYs = new int[qCount]; var cZs = new int[qCount];
+        for (int i = 0; i < qCount; i++) { cXs[i] = (i >> 4) & (side - 1); cYs[i] = (i >> 2) & (side - 1); cZs[i] = i & (side - 1); }
+        v1.GetBatch(cXs, cYs, cZs, bVal1, bLod1);
+        v2.GetBatch(cXs, cYs, cZs, bVal2, bLod2);
+        Assert.Equal(bVal1, bVal2);
+        Assert.Equal(bLod1, bLod2);
+
+        // 3. CopyRegion
+        int rMin = side > 2 ? 1 : 0;
+        int rSize = Math.Max(1, side - rMin - (side > 4 ? 1 : 0));
+        var reg1 = new uint[rSize * rSize * rSize];
+        var reg2 = new uint[rSize * rSize * rSize];
+        v1.CopyRegion(rMin, rMin, rMin, rSize, rSize, rSize, reg1);
+        v2.CopyRegion(rMin, rMin, rMin, rSize, rSize, rSize, reg2);
+        Assert.Equal(reg1, reg2);
+
+        // 4. Raycast (single + AoS batch + SoA batch)
+        const int rayN = 64;
+        var origins = new Vector3[rayN]; var dirs = new Vector3[rayN];
+        var ox = new float[rayN]; var oy = new float[rayN]; var oz = new float[rayN];
+        var dx = new float[rayN]; var dy = new float[rayN]; var dz = new float[rayN];
+        for (int i = 0; i < rayN; i++)
+        {
+            origins[i] = new Vector3(-2f, (float)rng.NextDouble() * side, (float)rng.NextDouble() * side);
+            dirs[i] = Vector3.Normalize(new Vector3(1f, ((float)rng.NextDouble() - 0.5f) * 0.4f, ((float)rng.NextDouble() - 0.5f) * 0.4f));
+            ox[i] = origins[i].X; oy[i] = origins[i].Y; oz[i] = origins[i].Z;
+            dx[i] = dirs[i].X; dy[i] = dirs[i].Y; dz[i] = dirs[i].Z;
+        }
+        var h1 = new Tree64RayHit<uint>[rayN]; var h2 = new Tree64RayHit<uint>[rayN];
+        var m1 = new bool[rayN]; var m2 = new bool[rayN];
+        Assert.Equal(v1.RaycastBatch(origins, dirs, 200f, h1, m1), v2.RaycastBatch(origins, dirs, 200f, h2, m2));
+        Assert.Equal(m1, m2);
+        for (int i = 0; i < rayN; i++)
+        {
+            if (!m1[i]) continue;
+            Assert.Equal(h1[i].X, h2[i].X); Assert.Equal(h1[i].Y, h2[i].Y); Assert.Equal(h1[i].Z, h2[i].Z);
+            Assert.Equal(h1[i].Value, h2[i].Value); Assert.Equal(h1[i].LodLevel, h2[i].LodLevel);
+            Assert.Equal(h1[i].NormalX, h2[i].NormalX); Assert.Equal(h1[i].NormalY, h2[i].NormalY); Assert.Equal(h1[i].NormalZ, h2[i].NormalZ);
+        }
+        Assert.Equal(v1.RaycastBatch(ox, oy, oz, dx, dy, dz, 200f, h1, m1), v2.RaycastBatch(ox, oy, oz, dx, dy, dz, 200f, h2, m2));
+        Assert.Equal(m1, m2);
+
+        // 5. ToOctree & TryToOctree
+        var oct1 = v1.ToOctree();
+        var oct2 = v2.ToOctree();
+        Assert.Equal(oct1.Data.ToArray(), oct2.Data.ToArray());
+        var octBuf = new byte[oct1.EncodedLength + count * 4 + 16];
+        Assert.True(v2.TryToOctree(octBuf, out int octWritten));
+        Assert.Equal(oct1.Data.ToArray(), octBuf.AsSpan(0, octWritten).ToArray());
+
+        // 6. Shell + Octree Convert + Batch Convert + MutableTree64 Flush in Format v2
+        var shellV1 = Tree64ShellConverter.Convert<uint>(dense, levels);
+        var shellV2 = Tree64ShellConverter.Convert(oct1, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V2, shellV2.EncodingVersion);
+        var shOut1 = new uint[count]; var shOut2 = new uint[count];
+        shellV1.CopyTo(shOut1); shellV2.CopyTo(shOut2);
+        Assert.Equal(shOut1, shOut2);
+
+        var batchV2 = Tree64FullConverter.ConvertBatch<uint>(new[] { oct1, oct2 }, Tree64BuildOptions.FormatV2);
+        Assert.All(batchV2, t => Assert.Equal(Tree64FormatVersion.V2, t.EncodingVersion));
+
+        using var mut = new MutableTree64<uint>(v2);
+        mut.Set(0, 0, 0, 999u);
+        var mutV2 = mut.Flush(Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V2, mutV2.EncodingVersion);
+        Assert.Equal(999u, mutV2.Get(0, 0, 0));
+        Assert.True(mutV2.AsSpan().IsWellFormed());
+
+        // 7. WithVoxel & WithBrick4x4x4 preserve Format v2!
+        var patchedV2 = v2.WithVoxel(0, 0, 0, 777u);
+        Assert.Equal(Tree64FormatVersion.V2, patchedV2.EncodingVersion);
+        Assert.True(new Tree64Span(patchedV2.Data.Span).IsWellFormed());
+        Assert.Equal(777u, patchedV2.Get(0, 0, 0));
+        if (levels >= 2)
+        {
+            var brk = new uint[64]; Array.Fill(brk, 44u); brk[7] = 55u;
+            var bPatched = v2.WithBrick4x4x4(0, 0, 0, brk);
+            Assert.Equal(Tree64FormatVersion.V2, bPatched.EncodingVersion);
+            Assert.True(new Tree64Span(bPatched.Data.Span).IsWellFormed());
+            Assert.Equal(55u, bPatched.Get(0, 1, 3));
+        }
+
+        // 8. Empty & Uniform V2
+        var emptyV2 = Tree64FullConverter.Convert<uint>(new uint[count], levels, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V2, emptyV2.EncodingVersion);
+        Assert.Equal(Tree64StorageKind.Empty, emptyV2.AsSpan().StorageKind);
+        Assert.True(new Tree64Span(emptyV2.Data.Span).IsWellFormed());
+
+        var unifArr = new uint[count]; Array.Fill(unifArr, 12u);
+        var unifV2 = Tree64FullConverter.Convert<uint>(unifArr, levels, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V2, unifV2.EncodingVersion);
+        Assert.Equal(Tree64StorageKind.Uniform, unifV2.AsSpan().StorageKind);
+        Assert.Equal(12u, unifV2.Get(side - 1, 0, side - 1));
+    }
+
+    [Fact]
+    public void Phase6B_FormatV2AllValueWidthsAndCorruptionRejection()
+    {
+        const int levels = 4;
+        const int count = 16 * 16 * 16;
+        var baseU32 = CreateRichTerrain(levels);
+
+        // 1B, 2B, 4B, 8B, 16B (Guid)
+        var bArr = Array.ConvertAll(baseU32, v => (byte)(v & 0xFF));
+        var sArr = Array.ConvertAll(baseU32, v => (ushort)(v & 0xFFFF));
+        var lArr = Array.ConvertAll(baseU32, v => v == 0 ? 0UL : ((ulong)v << 32) | v);
+        var gArr = Array.ConvertAll(baseU32, v => v == 0 ? Guid.Empty : new Guid((int)v, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+
+        var tb = Tree64FullConverter.Convert<byte>(bArr, levels, Tree64BuildOptions.FormatV2);
+        var ts = Tree64FullConverter.Convert<ushort>(sArr, levels, Tree64BuildOptions.FormatV2);
+        var tl = Tree64FullConverter.Convert<ulong>(lArr, levels, Tree64BuildOptions.FormatV2);
+        var tg = Tree64FullConverter.Convert<Guid>(gArr, levels, Tree64BuildOptions.FormatV2);
+
+        Assert.True(new Tree64Span<byte>(tb.Data.Span).IsWellFormed());
+        Assert.True(new Tree64Span<ushort>(ts.Data.Span).IsWellFormed());
+        Assert.True(new Tree64Span<ulong>(tl.Data.Span).IsWellFormed());
+        Assert.True(new Tree64Span<Guid>(tg.Data.Span).IsWellFormed());
+
+        var bOut = new byte[count]; tb.CopyTo(bOut); Assert.Equal(bArr, bOut);
+        var sOut = new ushort[count]; ts.CopyTo(sOut); Assert.Equal(sArr, sOut);
+        var lOut = new ulong[count]; tl.CopyTo(lOut); Assert.Equal(lArr, lOut);
+        var gOut = new Guid[count]; tg.CopyTo(gOut); Assert.Equal(gArr, gOut);
+
+        // Corruption rejection on Format v2
+        var raw = Tree64FullConverter.Convert<uint>(baseU32, levels, Tree64BuildOptions.FormatV2).Data.ToArray();
+        Assert.True(new Tree64Span(raw).IsWellFormed());
+
+        // 1) Non-zero reserved header byte
+        var badRes = (byte[])raw.Clone();
+        badRes[24] = 1;
+        Assert.False(new Tree64Span(badRes).IsWellFormed());
+
+        // 2) Truncated buffer
+        Assert.False(Tree64Span.TryCreateTrusted(raw.AsSpan(0, raw.Length - 4), out _));
+
+        // 3) Bad leaf ValuePopCount
+        int leafOff = BitConverter.ToInt32(raw, 20);
+        var badPop = (byte[])raw.Clone();
+        badPop[leafOff + 12] ^= 1;
+        Assert.False(new Tree64Span(badPop).IsWellFormed());
+
+        // 4) Bad internal Reserved word
+        var badIntRes = (byte[])raw.Clone();
+        badIntRes[32 + 28] = 1;
+        Assert.False(new Tree64Span(badIntRes).IsWellFormed());
+    }
 }

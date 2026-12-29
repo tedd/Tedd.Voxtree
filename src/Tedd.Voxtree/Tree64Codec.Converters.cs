@@ -182,6 +182,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return BuildUniformOwned(root.UniformValue, levels);
 
         scratch.Nodes[0] = root.Node;
+        if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
+        {
+            TrySerializeNodesAndValuesV2(
+                scratch.Nodes.AsSpan(0, scratch.NodeCount),
+                scratch.Values.AsSpan(0, scratch.ValueCount),
+                levels, Span<byte>.Empty, out _, out byte[]? ownedV2, allocateOwned: true);
+            return ownedV2!;
+        }
+
         int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
 #if NET10_0_OR_GREATER
         var encoded = GC.AllocateUninitializedArray<byte>(totalBytes);
@@ -205,6 +214,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return TryBuildUniform(root.UniformValue, levels, destination, out bytesWritten);
 
         scratch.Nodes[0] = root.Node;
+        if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
+        {
+            return TrySerializeNodesAndValuesV2(
+                scratch.Nodes.AsSpan(0, scratch.NodeCount),
+                scratch.Values.AsSpan(0, scratch.ValueCount),
+                levels, destination, out bytesWritten, out _, allocateOwned: false);
+        }
+
         int totalBytes = ComputeTreeByteLength(scratch.NodeCount, scratch.ValueCount, out int valuesOffset);
         if (destination.Length < totalBytes)
         {

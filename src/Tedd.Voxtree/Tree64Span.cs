@@ -6,30 +6,31 @@ using System.Runtime.InteropServices;
 namespace Tedd.Voxtree;
 
 /// <summary>
-/// A stack-only, allocation-free view over a serialized word-aligned 64-tree (<see cref="Tree64{T}"/>).
+/// A stack-only, allocation-free view over a serialized word-aligned 64-tree (<see cref="Tree64{T}"/>),
+/// transparently supporting both Binary Format v1 (24-byte uniform nodes) and Binary Format v2
+/// (32-byte cache-line-aligned internal nodes + 16-byte cache-line-aligned leaf nodes).
 /// </summary>
-/// <remarks>
-/// The underlying byte buffer is always 32-bit word-aligned and shares the exact binary layout consumed
-/// by GPU compute and raytracing shaders (<see cref="AsWords"/>).
-/// </remarks>
 /// <typeparam name="T">Unmanaged voxel value type occupying 1, 2, 4, 8, or 16 bytes.</typeparam>
 public readonly ref struct Tree64Span<T> where T : unmanaged
 {
     private readonly ReadOnlySpan<byte> _data;
     private readonly int _levels;
+    private readonly byte _formatVersion;
     private readonly Tree64StorageKind _kind;
-    private readonly uint _nodeCount;
+    private readonly uint _nodeCount;           // V1: total NodeCount; V2: InternalNodeCount
+    private readonly uint _leafNodeCount;       // V1: 0; V2: LeafNodeCount
+    private readonly uint _leafNodesByteOffset; // V1: 0; V2: LeafNodesByteOffset
     private readonly uint _valueCount;
     private readonly uint _valuesByteOffset;
     private readonly bool _trusted;
 
-    /// <summary>Creates a view over an exact serialized 64-tree slice, validating its 16-byte header.</summary>
+    /// <summary>Creates a view over an exact serialized 64-tree slice (Format v1 or v2), validating its header.</summary>
     /// <exception cref="FormatException">The header is malformed or uses a different value width.</exception>
     public Tree64Span(ReadOnlySpan<byte> data)
     {
         VoxelType<T>.Validate();
-        if (!Tree64Codec.TryReadHeader(data, VoxelType<T>.SizeCode, out _levels, out _kind,
-                out _nodeCount, out _valueCount, out _valuesByteOffset))
+        if (!Tree64Codec.TryReadHeaderAny(data, VoxelType<T>.SizeCode, out _formatVersion, out _levels, out _kind,
+                out _nodeCount, out _leafNodeCount, out _leafNodesByteOffset, out _valueCount, out _valuesByteOffset))
             throw new FormatException("The Tree64 header is malformed or incompatible with the requested type.");
 
         _data = data;
@@ -42,31 +43,37 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
 
     internal Tree64Span(
         ReadOnlySpan<byte> data,
+        byte formatVersion,
         int levels,
         Tree64StorageKind kind,
         uint nodeCount,
+        uint leafNodeCount,
+        uint leafNodesByteOffset,
         uint valueCount,
         uint valuesByteOffset,
         bool trusted)
     {
         _data = data;
+        _formatVersion = formatVersion;
         _levels = levels;
         _kind = kind;
         _nodeCount = nodeCount;
+        _leafNodeCount = leafNodeCount;
+        _leafNodesByteOffset = leafNodesByteOffset;
         _valueCount = valueCount;
         _valuesByteOffset = valuesByteOffset;
         _trusted = trusted;
     }
 
-    /// <summary>Attempts to create a view without throwing on malformed input.</summary>
+    /// <summary>Attempts to create a fully validated view without throwing on malformed input.</summary>
     public static bool TryCreate(ReadOnlySpan<byte> data, out Tree64Span<T> view)
     {
         VoxelType<T>.Validate();
         if (Tree64Codec<T>.IsWellFormed(data, out int levels, out var kind))
         {
-            Tree64Codec.TryReadHeader(data, VoxelType<T>.SizeCode, out _, out _,
-                out uint nodeCount, out uint valueCount, out uint valuesOffset);
-            view = new Tree64Span<T>(data, levels, kind, nodeCount, valueCount, valuesOffset, trusted: true);
+            Tree64Codec.TryReadHeaderAny(data, VoxelType<T>.SizeCode, out byte ver, out _, out _,
+                out uint nodeCount, out uint leafCount, out uint leafOffset, out uint valueCount, out uint valuesOffset);
+            view = new Tree64Span<T>(data, ver, levels, kind, nodeCount, leafCount, leafOffset, valueCount, valuesOffset, trusted: true);
             return true;
         }
         view = default;
@@ -74,18 +81,19 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     }
 
     /// <summary>
-    /// Creates a trusted view over an already-verified byte buffer using O(1) header and length validation only,
+    /// Creates a trusted view over an already-verified byte buffer (Format v1 or v2) using O(1) header and length checks,
     /// bypassing the O(nodes + values) full topology walk on construction and subsequent queries.
     /// </summary>
-    /// <exception cref="FormatException">The 16-byte header or top-level byte bounds are invalid.</exception>
+    /// <exception cref="FormatException">The header or top-level byte bounds are invalid.</exception>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Tree64Span<T> CreateTrusted(ReadOnlySpan<byte> data)
     {
         VoxelType<T>.Validate();
-        if (!Tree64Codec.TryReadTrustedHeader(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
-                out int levels, out var kind, out uint nodeCount, out uint valueCount, out uint valuesOffset))
+        if (!Tree64Codec.TryReadTrustedHeaderAny(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out byte ver, out int levels, out var kind,
+                out uint nodeCount, out uint leafCount, out uint leafOffset, out uint valueCount, out uint valuesOffset))
             Tree64ThrowHelper.ThrowMalformed();
-        return new Tree64Span<T>(data, levels, kind, nodeCount, valueCount, valuesOffset, trusted: true);
+        return new Tree64Span<T>(data, ver, levels, kind, nodeCount, leafCount, leafOffset, valueCount, valuesOffset, trusted: true);
     }
 
     /// <summary>Creates a trusted view over an already-verified 32-bit word buffer (e.g. a mapped GPU SSBO) using O(1) header checks.</summary>
@@ -98,10 +106,11 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     public static bool TryCreateTrusted(ReadOnlySpan<byte> data, out Tree64Span<T> view)
     {
         VoxelType<T>.Validate();
-        if (Tree64Codec.TryReadTrustedHeader(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
-                out int levels, out var kind, out uint nodeCount, out uint valueCount, out uint valuesOffset))
+        if (Tree64Codec.TryReadTrustedHeaderAny(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out byte ver, out int levels, out var kind,
+                out uint nodeCount, out uint leafCount, out uint leafOffset, out uint valueCount, out uint valuesOffset))
         {
-            view = new Tree64Span<T>(data, levels, kind, nodeCount, valueCount, valuesOffset, trusted: true);
+            view = new Tree64Span<T>(data, ver, levels, kind, nodeCount, leafCount, leafOffset, valueCount, valuesOffset, trusted: true);
             return true;
         }
         view = default;
@@ -116,6 +125,9 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     /// <summary>Gets whether this view wraps a valid header.</summary>
     public bool IsValid => !_data.IsEmpty;
 
+    /// <summary>Gets the binary wire format version of the underlying packet (<see cref="Tree64FormatVersion.V1"/> or <see cref="Tree64FormatVersion.V2"/>).</summary>
+    public Tree64FormatVersion EncodingVersion => _formatVersion == Tree64Codec.FormatVersionV2 ? Tree64FormatVersion.V2 : Tree64FormatVersion.V1;
+
     /// <summary>Gets the log2 side length (<c>0..10</c>, where <c>SideLength == 1 &lt;&lt; Levels</c>).</summary>
     public int Levels => _levels;
 
@@ -128,8 +140,16 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
     /// <summary>Gets the top-level storage kind.</summary>
     public Tree64StorageKind StorageKind => _kind;
 
-    /// <summary>Gets the number of 24-byte <see cref="Tree64Node"/> entries in the tree.</summary>
-    public int NodeCount => (int)_nodeCount;
+    /// <summary>Gets the total number of tree nodes (for v2: <see cref="InternalNodeCount"/> + <see cref="LeafNodeCount"/>).</summary>
+    public int NodeCount => (int)(_nodeCount + _leafNodeCount);
+
+    /// <summary>Gets the number of 32-byte internal nodes in Format v2 (or total nodes in Format v1).</summary>
+    public int InternalNodeCount => (int)_nodeCount;
+
+    /// <summary>Gets the number of 16-byte leaf nodes in Format v2 (or 0 in Format v1).</summary>
+    public int LeafNodeCount => (int)_leafNodeCount;
+
+    internal uint LeafNodesByteOffsetInternal => _leafNodesByteOffset;
 
     /// <summary>Gets the number of stored <typeparamref name="T"/> values in the value table.</summary>
     public int ValueCount => (int)_valueCount;
@@ -171,7 +191,9 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
 
-        return Tree64Codec<T>.GetTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
+        return _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.GetTrustedV2(ref MemoryMarshal.GetReference(_data), _levels, _kind, _leafNodesByteOffset, _valuesByteOffset, x, y, z, out lodLevel)
+            : Tree64Codec<T>.GetTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
     }
 
     /// <summary>Gets the stored leaf LOD level at <c>(x, y, z)</c> and outputs its value.</summary>
@@ -191,18 +213,23 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             return false;
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             return false;
-        value = Tree64Codec<T>.GetTrusted(_data, _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
+        value = _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.GetTrustedV2(ref MemoryMarshal.GetReference(_data), _levels, _kind, _leafNodesByteOffset, _valuesByteOffset, x, y, z, out lodLevel)
+            : Tree64Codec<T>.GetTrusted(_data, _levels, _kind, _valuesByteOffset, x, y, z, out lodLevel);
         return true;
     }
 
-    /// <summary>Expands the tree into a dense buffer in the requested axis or Morton layout (requires <c>Levels &lt;= 9</c>).</summary>
+    /// <summary>Expands the tree into a dense buffer in the requested axis, Brick4x4x4, or Morton layout (requires <c>Levels &lt;= 9</c>).</summary>
     public void CopyTo(Span<T> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear)
     {
         if (_data.IsEmpty)
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        Tree64Codec<T>.CopyTo(_data, _levels, _kind, _valuesByteOffset, destination, layout);
+        if (_formatVersion == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.CopyToFastV2(_data, _levels, _kind, _leafNodesByteOffset, _valuesByteOffset, destination, layout);
+        else
+            Tree64Codec<T>.CopyTo(_data, _levels, _kind, _valuesByteOffset, destination, layout);
     }
 
     /// <summary>Expands the tree into a dense buffer with explicit execution options.</summary>
@@ -220,7 +247,9 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
         using var dopScope = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        return Tree64Codec<T>.TryToOctreeV2(_data, _levels, _kind, _valuesByteOffset, destination, out bytesWritten);
+        return _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.TryToOctreeV2FromPacketV2(_data, _levels, _kind, _leafNodesByteOffset, _valuesByteOffset, destination, out bytesWritten)
+            : Tree64Codec<T>.TryToOctreeV2(_data, _levels, _kind, _valuesByteOffset, destination, out bytesWritten);
     }
 
     /// <summary>Reads a batch of voxel coordinates with a single validation pass, brick caching, and 4-way interleaved traversal.</summary>
@@ -230,8 +259,12 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
-            xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
+        if (_formatVersion == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.GetBatchTrustedV2(ref MemoryMarshal.GetReference(_data), _levels, _kind, _leafNodesByteOffset, _valuesByteOffset,
+                xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
+        else
+            Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
+                xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
     }
 
     /// <summary>Reads a batch of voxel coordinates and their stored leaf LOD levels.</summary>
@@ -241,8 +274,12 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
-            xs, ys, zs, destination, lodLevels, writeLod: true);
+        if (_formatVersion == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.GetBatchTrustedV2(ref MemoryMarshal.GetReference(_data), _levels, _kind, _leafNodesByteOffset, _valuesByteOffset,
+                xs, ys, zs, destination, lodLevels, writeLod: true);
+        else
+            Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
+                xs, ys, zs, destination, lodLevels, writeLod: true);
     }
 
     /// <summary>Extracts an axis-aligned sub-box in linear XYZ order directly from sparse nodes.</summary>
@@ -252,8 +289,12 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        Tree64Codec<T>.CopyRegionTrusted(_data, _levels, _kind, _valuesByteOffset,
-            minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
+        if (_formatVersion == Tree64Codec.FormatVersionV2)
+            Tree64Codec<T>.CopyRegionTrustedV2(_data, _levels, _kind, _leafNodesByteOffset, _valuesByteOffset,
+                minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
+        else
+            Tree64Codec<T>.CopyRegionTrusted(_data, _levels, _kind, _valuesByteOffset,
+                minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
     }
 
     /// <summary>
@@ -267,7 +308,9 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        return Tree64Codec<T>.Raycast(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
+        return _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastV2(ref MemoryMarshal.GetReference(_data), _levels, _kind, _leafNodesByteOffset, _valuesByteOffset, origin, direction, maxDistance, out hit)
+            : Tree64Codec<T>.Raycast(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
     }
 
     /// <summary>Casts a batch of rays through this 64-tree, returning the number of hits.</summary>
@@ -282,8 +325,11 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        return Tree64Codec<T>.RaycastBatchAosTrusted(_data, _levels, _kind, _valuesByteOffset,
-            origins, directions, maxDistance, hits, hitMask);
+        return _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastBatchAosTrustedV2(_data, _levels, _kind, _leafNodesByteOffset, _valuesByteOffset,
+                origins, directions, maxDistance, hits, hitMask)
+            : Tree64Codec<T>.RaycastBatchAosTrusted(_data, _levels, _kind, _valuesByteOffset,
+                origins, directions, maxDistance, hits, hitMask);
     }
 
     /// <summary>Casts an SoA batch of rays with AVX2 8-wide AABB pre-culling and multi-core partitioning, returning the number of hits.</summary>
@@ -298,8 +344,11 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        return Tree64Codec<T>.RaycastBatchSoaTrusted(_data, _levels, _kind, _valuesByteOffset,
-            originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
+        return _formatVersion == Tree64Codec.FormatVersionV2
+            ? Tree64Codec<T>.RaycastBatchSoaTrustedV2(_data, _levels, _kind, _leafNodesByteOffset, _valuesByteOffset,
+                originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask)
+            : Tree64Codec<T>.RaycastBatchSoaTrusted(_data, _levels, _kind, _valuesByteOffset,
+                originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
     }
 }
 
@@ -346,6 +395,8 @@ public readonly ref struct Tree64Span
 
     /// <summary>Gets whether this view is initialized.</summary>
     public bool IsValid => _inner.IsValid;
+    /// <summary>Gets the binary wire format version (<see cref="Tree64FormatVersion.V1"/> or <see cref="Tree64FormatVersion.V2"/>).</summary>
+    public Tree64FormatVersion EncodingVersion => _inner.EncodingVersion;
     /// <summary>Gets the log2 side length.</summary>
     public int Levels => _inner.Levels;
     /// <summary>Gets the voxel count per axis.</summary>
@@ -354,8 +405,12 @@ public readonly ref struct Tree64Span
     public long LongCount => _inner.LongCount;
     /// <summary>Gets the storage kind.</summary>
     public Tree64StorageKind StorageKind => _inner.StorageKind;
-    /// <summary>Gets the internal node count.</summary>
+    /// <summary>Gets the total node count.</summary>
     public int NodeCount => _inner.NodeCount;
+    /// <summary>Gets the Format v2 internal node count (or total nodes in v1).</summary>
+    public int InternalNodeCount => _inner.InternalNodeCount;
+    /// <summary>Gets the Format v2 leaf node count (or 0 in v1).</summary>
+    public int LeafNodeCount => _inner.LeafNodeCount;
     /// <summary>Gets the stored value count.</summary>
     public int ValueCount => _inner.ValueCount;
     /// <summary>Gets the exact encoded byte length.</summary>

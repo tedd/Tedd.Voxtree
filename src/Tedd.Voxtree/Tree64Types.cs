@@ -326,3 +326,139 @@ public interface ITree64FastSampler<T> where T : unmanaged
         out ulong leafMask,
         Span<T> compactedLeafValues);
 }
+
+/// <summary>
+/// A 32-byte (eight <see cref="uint"/> words), cache-line-aligned Binary Format v2 internal 64-tree node.
+/// Exactly two internal nodes fit in one 64-byte CPU cache line (zero cache-line splits, power-of-two shift <c>idx &lt;&lt; 5</c>).
+/// </summary>
+[StructLayout(LayoutKind.Sequential, Size = 32)]
+public readonly struct Tree64InternalNodeV2 : IEquatable<Tree64InternalNodeV2>
+{
+    /// <summary>Size of one internal v2 node in bytes.</summary>
+    public const int ByteSize = 32;
+
+    /// <summary>Size of one internal v2 node in 32-bit words.</summary>
+    public const int WordCount = 8;
+
+    /// <summary>Low 32 bits of the 64-bit subdivided-child bitmask.</summary>
+    public readonly uint ChildMaskLo;
+    /// <summary>High 32 bits of the 64-bit subdivided-child bitmask.</summary>
+    public readonly uint ChildMaskHi;
+    /// <summary>Low 32 bits of the 64-bit uniform non-zero coarse-leaf bitmask.</summary>
+    public readonly uint LeafMaskLo;
+    /// <summary>High 32 bits of the 64-bit uniform non-zero coarse-leaf bitmask.</summary>
+    public readonly uint LeafMaskHi;
+    /// <summary>Index of the first subdivided child (into internal nodes when <c>shift &gt;= 4</c>, or into leaf nodes when <c>shift == 2</c>).</summary>
+    public readonly uint FirstChildIndex;
+    /// <summary>Index into the value table of the first uniform coarse-leaf value.</summary>
+    public readonly uint FirstValueIndex;
+    /// <summary>Reserved flags word (0 in v2).</summary>
+    public readonly uint Flags;
+    /// <summary>Reserved alignment padding word (0 in v2).</summary>
+    public readonly uint Reserved;
+
+    /// <summary>Creates a 32-byte Format v2 internal node.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Tree64InternalNodeV2(ulong childMask, ulong leafMask, uint firstChildIndex, uint firstValueIndex, uint flags = 0u)
+    {
+        ChildMaskLo = (uint)childMask;
+        ChildMaskHi = (uint)(childMask >> 32);
+        LeafMaskLo = (uint)leafMask;
+        LeafMaskHi = (uint)(leafMask >> 32);
+        FirstChildIndex = firstChildIndex;
+        FirstValueIndex = firstValueIndex;
+        Flags = flags;
+        Reserved = 0u;
+    }
+
+    /// <summary>Gets the 64-bit subdivided-child bitmask.</summary>
+    public ulong ChildMask
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ChildMaskLo | ((ulong)ChildMaskHi << 32);
+    }
+
+    /// <summary>Gets the 64-bit uniform non-zero coarse-leaf bitmask.</summary>
+    public ulong LeafMask
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => LeafMaskLo | ((ulong)LeafMaskHi << 32);
+    }
+
+    /// <inheritdoc />
+    public bool Equals(Tree64InternalNodeV2 other) =>
+        ChildMaskLo == other.ChildMaskLo && ChildMaskHi == other.ChildMaskHi &&
+        LeafMaskLo == other.LeafMaskLo && LeafMaskHi == other.LeafMaskHi &&
+        FirstChildIndex == other.FirstChildIndex && FirstValueIndex == other.FirstValueIndex &&
+        Flags == other.Flags && Reserved == other.Reserved;
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is Tree64InternalNodeV2 other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(ChildMaskLo, ChildMaskHi, LeafMaskLo, LeafMaskHi, FirstChildIndex, FirstValueIndex, Flags);
+
+    /// <summary>Equality operator.</summary>
+    public static bool operator ==(Tree64InternalNodeV2 left, Tree64InternalNodeV2 right) => left.Equals(right);
+    /// <summary>Inequality operator.</summary>
+    public static bool operator !=(Tree64InternalNodeV2 left, Tree64InternalNodeV2 right) => !left.Equals(right);
+}
+
+/// <summary>
+/// A 16-byte (four <see cref="uint"/> words), cache-line-aligned Binary Format v2 4x4x4 leaf node.
+/// Exactly four leaf nodes fit in one 64-byte CPU cache line (zero cache-line splits, power-of-two shift <c>idx &lt;&lt; 4</c>,
+/// 33% smaller than Format v1's 24-byte uniform node by omitting the always-zero <c>ChildMask</c>).
+/// </summary>
+[StructLayout(LayoutKind.Sequential, Size = 16)]
+public readonly struct Tree64LeafNodeV2 : IEquatable<Tree64LeafNodeV2>
+{
+    /// <summary>Size of one leaf v2 node in bytes.</summary>
+    public const int ByteSize = 16;
+
+    /// <summary>Size of one leaf v2 node in 32-bit words.</summary>
+    public const int WordCount = 4;
+
+    /// <summary>Low 32 bits of the 64-bit non-zero voxel occupancy bitmask.</summary>
+    public readonly uint LeafMaskLo;
+    /// <summary>High 32 bits of the 64-bit non-zero voxel occupancy bitmask.</summary>
+    public readonly uint LeafMaskHi;
+    /// <summary>Index into the value table of the first voxel value in this 4x4x4 leaf.</summary>
+    public readonly uint FirstValueIndex;
+    /// <summary>Precomputed population count (<c>PopCount(LeafMask)</c>) of stored values in this leaf.</summary>
+    public readonly uint ValuePopCount;
+
+    /// <summary>Creates a 16-byte Format v2 leaf node.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Tree64LeafNodeV2(ulong leafMask, uint firstValueIndex, uint valuePopCount)
+    {
+        LeafMaskLo = (uint)leafMask;
+        LeafMaskHi = (uint)(leafMask >> 32);
+        FirstValueIndex = firstValueIndex;
+        ValuePopCount = valuePopCount;
+    }
+
+    /// <summary>Gets the 64-bit voxel occupancy bitmask.</summary>
+    public ulong LeafMask
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => LeafMaskLo | ((ulong)LeafMaskHi << 32);
+    }
+
+    /// <inheritdoc />
+    public bool Equals(Tree64LeafNodeV2 other) =>
+        LeafMaskLo == other.LeafMaskLo && LeafMaskHi == other.LeafMaskHi &&
+        FirstValueIndex == other.FirstValueIndex && ValuePopCount == other.ValuePopCount;
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is Tree64LeafNodeV2 other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(LeafMaskLo, LeafMaskHi, FirstValueIndex, ValuePopCount);
+
+    /// <summary>Equality operator.</summary>
+    public static bool operator ==(Tree64LeafNodeV2 left, Tree64LeafNodeV2 right) => left.Equals(right);
+    /// <summary>Inequality operator.</summary>
+    public static bool operator !=(Tree64LeafNodeV2 left, Tree64LeafNodeV2 right) => !left.Equals(right);
+}

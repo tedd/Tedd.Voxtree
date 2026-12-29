@@ -427,6 +427,53 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
 
+        if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
+        {
+            // Stitch only the compact node array (~24 B/node) and split directly into V2 32B internals + 16B leaves
+            // while copying value slabs straight into destination (zero double-copy of values!).
+            Tree64Node[] stitched = ArrayPool<Tree64Node>.Shared.Rent(runningNodes);
+            try
+            {
+                stitched[0] = new Tree64Node(rootSubMask, rootLeafMask, rootChildCount > 0 ? 1u : 0u, 0u);
+                if (rootChildCount > 0)
+                    rootChildren.Slice(0, rootChildCount).CopyTo(stitched.AsSpan(1, rootChildCount));
+
+                var nSlab = container.NodeSlab;
+                var oNodes = container.OverflowNodes;
+                for (int a = 0; a < activeCount; a++)
+                {
+                    int task = activeTasks[a];
+                    ref readonly var tm = ref meta[task];
+                    int nc = tm.NodeCount;
+                    if (nc <= 0) continue;
+                    uint nb = taskNodeBase[task];
+                    uint vb = taskValBase[task];
+                    ReadOnlySpan<Tree64Node> srcNodes = tm.HasOverflowNodes != 0
+                        ? oNodes[task]!.AsSpan(0, nc)
+                        : nSlab.AsSpan(task * slotNodeCap, nc);
+                    for (int i = 0; i < nc; i++)
+                    {
+                        Tree64Node n = srcNodes[i];
+                        stitched[(int)nb + i] = new Tree64Node(
+                            n.ChildMask, n.LeafMask,
+                            n.ChildMask != 0UL ? n.FirstChildIndex + nb : 0u,
+                            n.LeafMask != 0UL ? n.FirstValueIndex + vb : 0u);
+                    }
+                }
+
+                return TrySerializeParallelV2(
+                    stitched.AsSpan(0, runningNodes), levels,
+                    rootLeafValues.Slice(0, rootLeafCount), runningValues,
+                    new ReadOnlySpan<byte>(activeTasks, activeCount), activeCount,
+                    meta, taskValBase, container, slotValCap,
+                    destination, out bytesWritten, out ownedResult, allocateOwned);
+            }
+            finally
+            {
+                ArrayPool<Tree64Node>.Shared.Return(stitched);
+            }
+        }
+
         int totalBytes = ComputeTreeByteLength(runningNodes, runningValues, out int valuesOffset);
         Span<byte> encoded;
         if (allocateOwned)

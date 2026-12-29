@@ -112,7 +112,7 @@ public static class Tree64FullConverter
     /// <summary>Converts an <see cref="Octree"/> into an owned <see cref="Tree64"/> with explicit execution options.</summary>
     public static Tree64 Convert(Octree source, Tree64BuildOptions options)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Tree64.FromOctree(source);
     }
@@ -120,7 +120,7 @@ public static class Tree64FullConverter
     /// <summary>Converts a generic <see cref="Octree{T}"/> into an owned <see cref="Tree64{T}"/> with explicit execution options.</summary>
     public static Tree64<T> Convert<T>(Octree<T> source, Tree64BuildOptions options) where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Tree64<T>.FromOctree(source);
     }
@@ -134,7 +134,7 @@ public static class Tree64FullConverter
         int minLeafLevel = 0)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return new(levels, values, layout, minLeafLevel);
     }
@@ -150,7 +150,7 @@ public static class Tree64FullConverter
         Tree64ConverterScratch<uint>? scratch,
         Tree64BuildOptions options = default)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<uint>.ScopeScratch(scratch);
         return Tree64.TryFromOctree(source, destination, out bytesWritten);
@@ -168,7 +168,7 @@ public static class Tree64FullConverter
         Tree64BuildOptions options = default)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<T>.ScopeScratch(scratch);
         return Tree64<T>.TryFromOctree(source, destination, out bytesWritten);
@@ -189,7 +189,7 @@ public static class Tree64FullConverter
         int minLeafLevel = 0)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<T>.ScopeScratch(scratch);
         return Tree64<T>.TryBuild(values, levels, destination, out bytesWritten, layout, minLeafLevel);
@@ -209,7 +209,6 @@ public static class Tree64FullConverter
     /// <summary>Converts a batch of <see cref="Octree"/> chunks into <paramref name="destination"/> in a single outer-parallel pass.</summary>
     public static void ConvertBatch(ReadOnlySpan<Octree> sources, Span<Tree64> destination, Tree64BuildOptions options = default)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
         int n = sources.Length;
         if (destination.Length < n)
             throw new ArgumentException("Destination span is smaller than source count.", nameof(destination));
@@ -218,8 +217,10 @@ public static class Tree64FullConverter
         for (int i = 0; i < n; i++)
             if (sources[i] is null) throw new ArgumentNullException(nameof(sources), $"Source chunk at index {i} is null.");
 
+        var fmt = options.FormatVersion;
         if (n == 1 || options.MaxDegreeOfParallelism == 1)
         {
+            using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
             using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
             for (int i = 0; i < n; i++)
                 destination[i] = Tree64.FromOctree(sources[i]);
@@ -235,6 +236,7 @@ public static class Tree64FullConverter
             {
                 VoxelWorkScheduler.Execute(n, VoxelWorkProfile.ComputeHeavy, i =>
                 {
+                    using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
                     using var _inner = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(1);
                     using var _scr = Tree64Codec<uint>.ScopeScratch(BatchWorkerScratch<uint>.Get());
                     dstArr[i] = Tree64.FromOctree(srcArr[i]);
@@ -267,7 +269,6 @@ public static class Tree64FullConverter
     public static void ConvertBatch<T>(ReadOnlySpan<Octree<T>> sources, Span<Tree64<T>> destination, Tree64BuildOptions options = default)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
         int n = sources.Length;
         if (destination.Length < n)
             throw new ArgumentException("Destination span is smaller than source count.", nameof(destination));
@@ -276,8 +277,10 @@ public static class Tree64FullConverter
         for (int i = 0; i < n; i++)
             if (sources[i] is null) throw new ArgumentNullException(nameof(sources), $"Source chunk at index {i} is null.");
 
+        var fmt = options.FormatVersion;
         if (n == 1 || options.MaxDegreeOfParallelism == 1)
         {
+            using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
             using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
             for (int i = 0; i < n; i++)
                 destination[i] = Tree64<T>.FromOctree(sources[i]);
@@ -293,6 +296,7 @@ public static class Tree64FullConverter
             {
                 VoxelWorkScheduler.Execute(n, VoxelWorkProfile.ComputeHeavy, i =>
                 {
+                    using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
                     using var _inner = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(1);
                     using var _scr = Tree64Codec<T>.ScopeScratch(BatchWorkerScratch<T>.Get());
                     dstArr[i] = Tree64<T>.FromOctree(srcArr[i]);
@@ -468,7 +472,7 @@ public static class Tree64ShellConverter
         Tree64BuildOptions options,
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Tree64.FromOctreeShell(source, connectivity);
     }
@@ -480,7 +484,7 @@ public static class Tree64ShellConverter
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Tree64<T>.FromOctreeShell(source, connectivity);
     }
@@ -494,7 +498,7 @@ public static class Tree64ShellConverter
         Tree64BuildOptions options = default,
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<uint>.ScopeScratch(scratch);
         return Tree64.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
@@ -510,7 +514,7 @@ public static class Tree64ShellConverter
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<T>.ScopeScratch(scratch);
         return Tree64<T>.TryFromOctreeShell(source, destination, out bytesWritten, connectivity);
@@ -528,7 +532,7 @@ public static class Tree64ShellConverter
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
+        using var _fmt = Tree64Codec.ScopeFormatVersion(options.FormatVersion);
         using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         using var _scr = Tree64Codec<T>.ScopeScratch(scratch);
         return Tree64<T>.TryBuildShell(values, levels, destination, out bytesWritten, layout, connectivity);
@@ -552,7 +556,6 @@ public static class Tree64ShellConverter
         Tree64ShellConnectivity connectivity = Tree64ShellConnectivity.SixConnected,
         Tree64BuildOptions options = default)
     {
-        Tree64Codec<uint>.ValidateBuildOptionsV1Only(options);
         int n = sources.Length;
         if (destination.Length < n)
             throw new ArgumentException("Destination span is smaller than source count.", nameof(destination));
@@ -561,8 +564,10 @@ public static class Tree64ShellConverter
         for (int i = 0; i < n; i++)
             if (sources[i] is null) throw new ArgumentNullException(nameof(sources), $"Source chunk at index {i} is null.");
 
+        var fmt = options.FormatVersion;
         if (n == 1 || options.MaxDegreeOfParallelism == 1)
         {
+            using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
             using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
             for (int i = 0; i < n; i++)
                 destination[i] = Tree64.FromOctreeShell(sources[i], connectivity);
@@ -578,6 +583,7 @@ public static class Tree64ShellConverter
             {
                 VoxelWorkScheduler.Execute(n, VoxelWorkProfile.ComputeHeavy, i =>
                 {
+                    using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
                     using var _inner = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(1);
                     using var _scr = Tree64Codec<uint>.ScopeScratch(BatchWorkerScratch<uint>.Get());
                     dstArr[i] = Tree64.FromOctreeShell(srcArr[i], connectivity);
@@ -614,7 +620,6 @@ public static class Tree64ShellConverter
         Tree64BuildOptions options = default)
         where T : unmanaged
     {
-        Tree64Codec<T>.ValidateBuildOptionsV1Only(options);
         int n = sources.Length;
         if (destination.Length < n)
             throw new ArgumentException("Destination span is smaller than source count.", nameof(destination));
@@ -623,8 +628,10 @@ public static class Tree64ShellConverter
         for (int i = 0; i < n; i++)
             if (sources[i] is null) throw new ArgumentNullException(nameof(sources), $"Source chunk at index {i} is null.");
 
+        var fmt = options.FormatVersion;
         if (n == 1 || options.MaxDegreeOfParallelism == 1)
         {
+            using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
             using var _dop = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
             for (int i = 0; i < n; i++)
                 destination[i] = Tree64<T>.FromOctreeShell(sources[i], connectivity);
@@ -640,6 +647,7 @@ public static class Tree64ShellConverter
             {
                 VoxelWorkScheduler.Execute(n, VoxelWorkProfile.ComputeHeavy, i =>
                 {
+                    using var _fmt = Tree64Codec.ScopeFormatVersion(fmt);
                     using var _inner = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(1);
                     using var _scr = Tree64Codec<T>.ScopeScratch(BatchWorkerScratch<T>.Get());
                     dstArr[i] = Tree64<T>.FromOctreeShell(srcArr[i], connectivity);
