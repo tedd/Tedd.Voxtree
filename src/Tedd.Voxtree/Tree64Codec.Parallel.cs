@@ -105,9 +105,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     private static int GetParallelTaskCount(int levels) => (levels & 1) == 0 ? 32 : 8;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static VoxelWorkProfile GetParallelProfile(int levels) =>
+        levels == 6 ? VoxelWorkProfile.LastL3 : VoxelWorkProfile.ComputeHeavy;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool ShouldUseParallel(int levels) =>
         levels >= 6 &&
-        VoxelWorkScheduler.ComputeTargetConcurrency(GetParallelTaskCount(levels), VoxelWorkProfile.ComputeHeavy) > 1;
+        VoxelWorkScheduler.ComputeTargetConcurrency(GetParallelTaskCount(levels), GetParallelProfile(levels)) > 1;
 
     // Keeps total pooled slab size identical to 16-column/4-column layout while giving 2x finer load balance.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -524,8 +528,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int taskBytes = (runningNodes - 1 - rootChildCount) * Tree64Node.ByteSize
                 + (runningValues - rootLeafCount) * ValueSize;
 
+            var p3Profile = GetParallelProfile(levels);
             if (activeCount >= 2 && taskBytes >= 24576 &&
-                VoxelWorkScheduler.ComputeTargetConcurrency(activeCount, VoxelWorkProfile.ComputeHeavy) > 1)
+                VoxelWorkScheduler.ComputeTargetConcurrency(activeCount, p3Profile) > 1)
             {
                 fixed (byte* encPtr = encoded)
                 {
@@ -541,10 +546,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         ActiveTasks = activeTasks
                     };
 #if NET10_0_OR_GREATER
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.ComputeHeavy, &FinalizePass3Worker, container, (nint)(&p3State));
+                    VoxelWorkScheduler.Execute(activeCount, p3Profile, &FinalizePass3Worker, container, (nint)(&p3State));
 #else
                     nint p3Addr = (nint)(&p3State);
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.ComputeHeavy, i => FinalizePass3Worker(container, p3Addr, i));
+                    VoxelWorkScheduler.Execute(activeCount, p3Profile, i => FinalizePass3Worker(container, p3Addr, i));
 #endif
                 }
             }
@@ -821,11 +826,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     Meta = meta,
                     UniformBuf = uniformBuf
                 };
+                var profile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &DenseFullTaskWorker, container, (nint)(&state));
+                VoxelWorkScheduler.Execute(taskCount, profile, &DenseFullTaskWorker, container, (nint)(&state));
 #else
                 nint addr = (nint)(&state);
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, t => DenseFullTaskWorker(container, addr, t));
+                VoxelWorkScheduler.Execute(taskCount, profile, t => DenseFullTaskWorker(container, addr, t));
 #endif
             }
 
@@ -1018,11 +1024,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     : default,
                 Flags = flags
             };
+            var occProfile = side == 64 ? VoxelWorkProfile.LastL3 : VoxelWorkProfile.ComputeHeavy;
 #if NET10_0_OR_GREATER
-            VoxelWorkScheduler.Execute(slabCount, VoxelWorkProfile.ComputeHeavy, &DenseOccSlabWorker, null, (nint)(&state));
+            VoxelWorkScheduler.Execute(slabCount, occProfile, &DenseOccSlabWorker, null, (nint)(&state));
 #else
             nint addr = (nint)(&state);
-            VoxelWorkScheduler.Execute(slabCount, VoxelWorkProfile.ComputeHeavy, sIdx => DenseOccSlabWorker(null, addr, sIdx));
+            VoxelWorkScheduler.Execute(slabCount, occProfile, sIdx => DenseOccSlabWorker(null, addr, sIdx));
 #endif
         }
 
@@ -1354,11 +1361,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         Meta = meta,
                         UniformBuf = uniformBuf
                     };
+                    var shProfile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &DenseShellTaskWorker, container, (nint)(&state));
+                    VoxelWorkScheduler.Execute(taskCount, shProfile, &DenseShellTaskWorker, container, (nint)(&state));
 #else
                     nint addr = (nint)(&state);
-                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, t => DenseShellTaskWorker(container, addr, t));
+                    VoxelWorkScheduler.Execute(taskCount, shProfile, t => DenseShellTaskWorker(container, addr, t));
 #endif
                 }
 
@@ -1609,11 +1617,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     Meta = meta,
                     UniformBuf = uniformBuf
                 };
+                var octProfile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &OctreeFullTaskWorker, container, (nint)(&state));
+                VoxelWorkScheduler.Execute(taskCount, octProfile, &OctreeFullTaskWorker, container, (nint)(&state));
 #else
                 nint addr = (nint)(&state);
-                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, t => OctreeFullTaskWorker(container, addr, t));
+                VoxelWorkScheduler.Execute(taskCount, octProfile, t => OctreeFullTaskWorker(container, addr, t));
 #endif
             }
 
@@ -1873,11 +1882,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     SlotOffset = slotOffset,
                     Flags = flags
                 };
+                var occProfile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.Execute(occColCount, VoxelWorkProfile.ComputeHeavy, &OctreeOccColumnWorker, null, (nint)(&occState));
+                VoxelWorkScheduler.Execute(occColCount, occProfile, &OctreeOccColumnWorker, null, (nint)(&occState));
 #else
                 nint occAddr = (nint)(&occState);
-                VoxelWorkScheduler.Execute(occColCount, VoxelWorkProfile.ComputeHeavy, col => OctreeOccColumnWorker(null, occAddr, col));
+                VoxelWorkScheduler.Execute(occColCount, occProfile, col => OctreeOccColumnWorker(null, occAddr, col));
 #endif
             }
 
@@ -1928,11 +1938,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         Meta = meta,
                         UniformBuf = uniformBuf
                     };
+                    var shProfile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &OctreeShellTaskWorker, container, (nint)(&shState));
+                    VoxelWorkScheduler.Execute(taskCount, shProfile, &OctreeShellTaskWorker, container, (nint)(&shState));
 #else
                     nint shAddr = (nint)(&shState);
-                    VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, t => OctreeShellTaskWorker(container, shAddr, t));
+                    VoxelWorkScheduler.Execute(taskCount, shProfile, t => OctreeShellTaskWorker(container, shAddr, t));
 #endif
                 }
 

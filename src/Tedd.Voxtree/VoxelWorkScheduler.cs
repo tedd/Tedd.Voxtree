@@ -15,7 +15,9 @@ internal enum VoxelWorkProfile
     /// <summary>Heavy compute-bound work (encoding, decoding, compression): scale across all physical cores / L3 domains.</summary>
     ComputeHeavy = 1,
     /// <summary>Memory-bandwidth-bound sweeps (dense conversion, bulk copies): scale up to physical core / bandwidth sweet spot.</summary>
-    BandwidthBound = 2
+    BandwidthBound = 2,
+    /// <summary>L3-resident working set (&lt;= a few MiB): strictly confine to last L3 physical cores while quiet to avoid cross-CCD coherence bouncing and Core 0 DPCs; widen only under load.</summary>
+    LastL3 = 3
 }
 
 /// <summary>Global runtime configuration for Voxtree's L3-aware adaptive multi-threaded scheduler.</summary>
@@ -191,6 +193,10 @@ internal static unsafe class VoxelWorkScheduler
 
         int maxByProfile = profile switch
         {
+            // Strict last-L3 physical confinement for L3-resident chunks (PAR-05b): avoids cross-CCD Infinity Fabric bouncing.
+            VoxelWorkProfile.LastL3 => s_widenedForLoad == 0
+                ? Math.Min(itemCount, s_lastL3Physical)
+                : Math.Min(itemCount, s_physicalCores),
             // Coherence-sensitive work prefers staying inside the last L3 domain while shard count fits.
             VoxelWorkProfile.CoherenceSensitive => itemCount <= s_lastL3Logical
                 ? Math.Min(itemCount, s_lastL3Physical)
