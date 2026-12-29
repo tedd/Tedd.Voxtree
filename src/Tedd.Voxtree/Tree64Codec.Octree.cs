@@ -1473,6 +1473,412 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
     }
 
+    // Pruned 16x16x16 (octLevel == 4) Octree Shell builder using coarse 4x4x4 brickSummary mask (ALG-04):
+    // skips decoding hollow interior level-3 octree nodes and visits only non-empty 4x4x4 bricks via TZCNT!
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildOctreeShellBlock16(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ulong brickMask,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if (brickMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<int> childOffsets = stackalloc int[64];
+        Span<T> uniformChildVals = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        Span<uint> gDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        byte pUniform = DecodeOctreeNode(body, nodeOffset, pVals, pDists);
+
+        ulong branchMask = 0UL;
+        ulong uniformSolidMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            ulong octBricks = brickMask & octMasks[o];
+            if (octBricks == 0UL)
+                continue;
+
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                if (!IsZero(in v))
+                {
+                    uniformSolidMask |= octBricks;
+                    ulong fillRem = octBricks;
+                    while (fillRem != 0UL)
+                    {
+                        int fb = Tree64BitOps.TrailingZeroCount(fillRem);
+                        uniformChildVals[fb] = v;
+                        fillRem &= fillRem - 1UL;
+                    }
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    ulong bit = 1UL << b;
+                    if ((octBricks & bit) == 0UL)
+                        continue;
+
+                    if ((gUniform & (1 << g)) != 0)
+                    {
+                        if (!IsZero(in gVals[g]))
+                        {
+                            uniformSolidMask |= bit;
+                            uniformChildVals[b] = gVals[g];
+                        }
+                    }
+                    else
+                    {
+                        branchMask |= bit;
+                        childOffsets[b] = cOff - (int)gDists[g];
+                    }
+                }
+            }
+        }
+
+        ulong active = branchMask | uniformSolidMask;
+        if (active == 0UL)
+            return SubtreeOutcome.Empty;
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+
+        ulong rem = active;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            ulong bit = 1UL << b;
+            rem &= rem - 1UL;
+
+            int nx = bx + ((b >> 4) & 3) * 4;
+            int ny = by + ((b >> 2) & 3) * 4;
+            int nz = bz + (b & 3) * 4;
+
+            SubtreeOutcome outcome;
+            if ((branchMask & bit) != 0UL)
+            {
+                outcome = BuildOctreeShellLeaf4(body, childOffsets[b], nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch);
+            }
+            else
+            {
+                outcome = BuildUniformMaskedLeaf4(in uniformChildVals[b], nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch);
+            }
+
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= bit;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= bit;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe SubtreeOutcome BuildOctreeShellPairNodePruned(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int octLevel,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ulong* brickSummary,
+        int bSide,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if (octLevel == 4)
+        {
+            int bIdx = ((bx >> 4) * bSide + (by >> 4)) * bSide + (bz >> 4);
+            return BuildOctreeShellBlock16(body, nodeOffset, bx, by, bz, side, wordsPerRow, brickSummary[bIdx], ref shRef, ref scratch);
+        }
+        if (octLevel == 2)
+            return BuildOctreeShellLeaf4(body, nodeOffset, bx, by, bz, side, wordsPerRow, ref shRef, ref scratch);
+
+        // For octLevel == 6 (64x64x64 subtree), compute 64-bit mask of non-empty 16^3 child blocks upfront (64 L1D loads)!
+        ulong childBlockMask = ulong.MaxValue;
+        if (octLevel == 6)
+        {
+            int bx16Base = bx >> 4;
+            int by16Base = by >> 4;
+            int bz16Base = bz >> 4;
+            int bPlane = bSide * bSide;
+            ulong m = 0UL;
+            int slot = 0;
+            for (int dx = 0; dx < 4; dx++)
+            {
+                int xOff = (bx16Base + dx) * bPlane;
+                for (int dy = 0; dy < 4; dy++)
+                {
+                    int xyOff = xOff + (by16Base + dy) * bSide + bz16Base;
+                    if (brickSummary[xyOff] != 0UL) m |= 1UL << slot;
+                    if (brickSummary[xyOff + 1] != 0UL) m |= 1UL << (slot + 1);
+                    if (brickSummary[xyOff + 2] != 0UL) m |= 1UL << (slot + 2);
+                    if (brickSummary[xyOff + 3] != 0UL) m |= 1UL << (slot + 3);
+                    slot += 4;
+                }
+            }
+            if (m == 0UL)
+                return SubtreeOutcome.Empty;
+            childBlockMask = m;
+        }
+
+        Span<T> pVals = stackalloc T[8];
+        Span<uint> pDists = stackalloc uint[8];
+        Span<int> childOffsets = stackalloc int[64];
+        Span<T> uniformChildVals = stackalloc T[64];
+        Span<T> gVals = stackalloc T[8];
+        Span<uint> gDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        byte pUniform = DecodeOctreeNode(body, nodeOffset, pVals, pDists);
+
+        ulong branchMask = 0UL;
+        ulong uniformSolidMask = 0UL;
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            ulong octBlocks = childBlockMask & octMasks[o];
+            if (octBlocks == 0UL)
+                continue;
+
+            int bBase = baseSlots[o];
+            if ((pUniform & (1 << o)) != 0)
+            {
+                T v = pVals[o];
+                if (!IsZero(in v))
+                {
+                    uniformSolidMask |= octBlocks;
+                    ulong fillRem = octBlocks;
+                    while (fillRem != 0UL)
+                    {
+                        int fb = Tree64BitOps.TrailingZeroCount(fillRem);
+                        uniformChildVals[fb] = v;
+                        fillRem &= fillRem - 1UL;
+                    }
+                }
+            }
+            else
+            {
+                int cOff = nodeOffset - (int)pDists[o];
+                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    ulong bit = 1UL << b;
+                    if ((octBlocks & bit) == 0UL)
+                        continue;
+
+                    if ((gUniform & (1 << g)) != 0)
+                    {
+                        if (!IsZero(in gVals[g]))
+                        {
+                            uniformSolidMask |= bit;
+                            uniformChildVals[b] = gVals[g];
+                        }
+                    }
+                    else
+                    {
+                        branchMask |= bit;
+                        childOffsets[b] = cOff - (int)gDists[g];
+                    }
+                }
+            }
+        }
+
+        ulong active = branchMask | uniformSolidMask;
+        if (active == 0UL)
+            return SubtreeOutcome.Empty;
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        int nextOctLevel = octLevel - 2;
+        int childSide = 1 << nextOctLevel;
+
+        ulong rem = active;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            ulong bit = 1UL << b;
+            rem &= rem - 1UL;
+
+            int nx = bx + ((b >> 4) & 3) * childSide;
+            int ny = by + ((b >> 2) & 3) * childSide;
+            int nz = bz + (b & 3) * childSide;
+
+            SubtreeOutcome outcome;
+            if ((branchMask & bit) != 0UL)
+            {
+                outcome = nextOctLevel == 4
+                    ? BuildOctreeShellBlock16(body, childOffsets[b], nx, ny, nz, side, wordsPerRow,
+                        brickSummary[((nx >> 4) * bSide + (ny >> 4)) * bSide + (nz >> 4)], ref shRef, ref scratch)
+                    : BuildOctreeShellPairNodePruned(body, childOffsets[b], nextOctLevel, nx, ny, nz, side, wordsPerRow, brickSummary, bSide, ref shRef, ref scratch);
+            }
+            else
+            {
+                outcome = nextOctLevel == 4
+                    ? BuildUniformMaskedBlock16(in uniformChildVals[b], nx, ny, nz, side, wordsPerRow,
+                        brickSummary[((nx >> 4) * bSide + (ny >> 4)) * bSide + (nz >> 4)], ref shRef, ref scratch)
+                    : BuildUniformMaskedSubtreePruned(in uniformChildVals[b], nx, ny, nz, nextOctLevel - 2, side, wordsPerRow, brickSummary, bSide, ref shRef, ref scratch);
+            }
+
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= bit;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= bit;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static SubtreeOutcome BuildUniformMaskedLeaf4(
+        in T val, int bx, int by, int bz, int side, int wordsPerRow, ref ulong shRef, ref TopDownScratch scratch)
+    {
+        ulong shellMask = ReadBrickMask4x4x4(ref shRef, bx, by, bz, side, wordsPerRow);
+        if (shellMask == 0UL) return SubtreeOutcome.Empty;
+        if (shellMask == ulong.MaxValue) return SubtreeOutcome.Uniform(val);
+
+        int count = Tree64BitOps.PopCount(shellMask);
+        ref T dst = ref scratch.ReserveValues(count, out uint fvIdx);
+        MemoryMarshal.CreateSpan(ref dst, count).Fill(val);
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, shellMask, 0u, fvIdx));
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildUniformMaskedBlock16(
+        in T val, int bx, int by, int bz, int side, int wordsPerRow, ulong brickMask, ref ulong shRef, ref TopDownScratch scratch)
+    {
+        if (brickMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+
+        ulong rem = brickMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            rem &= rem - 1UL;
+            int nx = bx + ((b >> 4) & 3) * 4;
+            int ny = by + ((b >> 2) & 3) * 4;
+            int nz = bz + (b & 3) * 4;
+            var outcome = BuildUniformMaskedLeaf4(in val, nx, ny, nz, side, wordsPerRow, ref shRef, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe SubtreeOutcome BuildUniformMaskedSubtreePruned(
+        in T val, int bx, int by, int bz, int childShift, int side, int wordsPerRow,
+        ulong* brickSummary, int bSide, ref ulong shRef, ref TopDownScratch scratch)
+    {
+        if (childShift == 2)
+        {
+            int bIdx = ((bx >> 4) * bSide + (by >> 4)) * bSide + (bz >> 4);
+            return BuildUniformMaskedBlock16(in val, bx, by, bz, side, wordsPerRow, brickSummary[bIdx], ref shRef, ref scratch);
+        }
+        if (childShift == 0)
+            return BuildUniformMaskedLeaf4(in val, bx, by, bz, side, wordsPerRow, ref shRef, ref scratch);
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        int step = 1 << childShift;
+        int nextShift = childShift - 2;
+        int b = 0;
+
+        for (int cx = 0; cx < 4; cx++)
+        {
+            int nx = bx + cx * step;
+            for (int cy = 0; cy < 4; cy++)
+            {
+                int ny = by + cy * step;
+                for (int cz = 0; cz < 4; cz++, b++)
+                {
+                    int nz = bz + cz * step;
+                    var outcome = nextShift == 2
+                        ? BuildUniformMaskedBlock16(in val, nx, ny, nz, side, wordsPerRow,
+                            brickSummary[((nx >> 4) * bSide + (ny >> 4)) * bSide + (nz >> 4)], ref shRef, ref scratch)
+                        : BuildUniformMaskedSubtreePruned(in val, nx, ny, nz, nextShift, side, wordsPerRow, brickSummary, bSide, ref shRef, ref scratch);
+                    if (outcome.Kind == SubtreeKind.Node)
+                    {
+                        subMask |= 1UL << b;
+                        readyChildren[readyChildCount++] = outcome.Node;
+                    }
+                    else if (outcome.Kind == SubtreeKind.Uniform)
+                    {
+                        leafMask |= 1UL << b;
+                        leafValues[b] = outcome.UniformValue;
+                    }
+                }
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
     // Bottom 4x4x4 Octree Shell leaf: checks shellMask FIRST — skips ~90% of octree leaves without decoding a single byte!
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]

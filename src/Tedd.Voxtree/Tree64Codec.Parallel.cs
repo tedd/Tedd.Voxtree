@@ -959,10 +959,93 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return false;
     }
 
+    private unsafe struct ErodeShellParallelState
+    {
+        public ulong* OccPtr;
+        public ulong* ShellPtr;
+        public ulong* SummaryPtr;
+        public int Side;
+        public int WordsPerRow;
+        public int SlabCount;
+        public byte DoErode;
+    }
+
+    private static unsafe void ErodeShellSlabWorker(object? _, nint stateAddr, int slab)
+    {
+        ref readonly var s = ref *(ErodeShellParallelState*)stateAddr;
+        int xPerSlab = s.Side / s.SlabCount;
+        int xStart = slab * xPerSlab;
+        int xEnd = slab == s.SlabCount - 1 ? s.Side : xStart + xPerSlab;
+        ref ulong occRef = ref Unsafe.AsRef<ulong>(s.OccPtr);
+        ref ulong shRef = ref Unsafe.AsRef<ulong>(s.ShellPtr);
+        if (s.DoErode != 0)
+            ErodeSixConnectedMultiWordRange(ref occRef, ref shRef, s.Side, s.WordsPerRow, xStart, xEnd);
+        if (s.SummaryPtr != null)
+            BuildBrickSummaryRange(ref shRef, ref Unsafe.AsRef<ulong>(s.SummaryPtr), s.Side, s.WordsPerRow, xStart, xEnd);
+    }
+
+    private static unsafe void ErodeOccupancyAndSummarize(
+        ReadOnlySpan<ulong> occ,
+        Span<ulong> shell,
+        ulong* brickSummary,
+        int side,
+        int wordsPerRow,
+        Tree64ShellConnectivity connectivity)
+    {
+        if (wordsPerRow == 1)
+        {
+            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+            if (brickSummary != null)
+            {
+                BuildBrickSummaryRange(ref MemoryMarshal.GetReference(shell), ref Unsafe.AsRef<ulong>(brickSummary),
+                    side, wordsPerRow, 0, side);
+            }
+            return;
+        }
+
+        // side >= 128 (wordsPerRow >= 2): parallelize AVX2 6-connected erosion + brickSummary in 1 fused L1D-hot dispatch!
+        int slabCount = Math.Min(8, side >> 4); // >= 16 X-planes per slab (32 KiB+ per slab, aligned to 16^3 blocks!)
+        bool fusedErode = connectivity == Tree64ShellConnectivity.SixConnected;
+        if (!fusedErode)
+            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+
+        if (slabCount > 1 && VoxelWorkScheduler.ComputeTargetConcurrency(slabCount, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            fixed (ulong* occPtr = occ)
+            fixed (ulong* shPtr = shell)
+            {
+                var state = new ErodeShellParallelState
+                {
+                    OccPtr = occPtr,
+                    ShellPtr = shPtr,
+                    SummaryPtr = brickSummary,
+                    Side = side,
+                    WordsPerRow = wordsPerRow,
+                    SlabCount = slabCount,
+                    DoErode = fusedErode ? (byte)1 : (byte)0
+                };
+#if NET10_0_OR_GREATER
+                VoxelWorkScheduler.Execute(slabCount, VoxelWorkProfile.ComputeHeavy, &ErodeShellSlabWorker, null, (nint)(&state));
+#else
+                nint addr = (nint)(&state);
+                VoxelWorkScheduler.Execute(slabCount, VoxelWorkProfile.ComputeHeavy, sIdx => ErodeShellSlabWorker(null, addr, sIdx));
+#endif
+            }
+            return;
+        }
+
+        if (fusedErode)
+            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+        if (brickSummary != null)
+            BuildBrickSummaryRange(ref MemoryMarshal.GetReference(shell), ref Unsafe.AsRef<ulong>(brickSummary),
+                side, wordsPerRow, 0, side);
+    }
+
     private unsafe struct DenseShellParallelState
     {
         public T* SrcPtr;
         public ulong* ShellPtr;
+        public ulong* BrickSummary;
         public int Levels;
         public int Side;
         public int PlaneStride;
@@ -981,6 +1064,29 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         ref readonly var s = ref *(DenseShellParallelState*)stateAddr;
         var c = (ParallelSlabContainer)containerObj!;
+        bool isEven = (s.Levels & 1) == 0;
+        int zPerTask = isEven ? 2 : 1;
+        ref var tm = ref s.Meta[task];
+        byte* uTask = s.UniformBuf + task * UniformTaskStrideBytes;
+
+        // O(1) skip for levels == 6 when both 16^3 blocks in this task have empty shell (brickSummary == 0)!
+        int s0 = task * zPerTask;
+        if (s.Levels == 6 && s.BrickSummary != null)
+        {
+            ulong bm0 = s.BrickSummary[s0];
+            ulong bm1 = s.BrickSummary[s0 + 1];
+            if ((bm0 | bm1) == 0UL)
+            {
+                tm.Kind0 = 0;
+                tm.Kind1 = 0;
+                tm.NodeCount = 0;
+                tm.ValueCount = 0;
+                tm.HasOverflowNodes = 0;
+                tm.HasOverflowValues = 0;
+                return;
+            }
+        }
+
         var scratch = new TopDownScratch(c.NodeSlab, task * s.SlotNodeCap, s.SlotNodeCap,
             c.ValueSlab, task * s.SlotValCap, s.SlotValCap);
         bool handedOff = false;
@@ -988,10 +1094,6 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             ref T srcRef = ref Unsafe.AsRef<T>(s.SrcPtr);
             ref ulong shRef = ref Unsafe.AsRef<ulong>(s.ShellPtr);
-            bool isEven = (s.Levels & 1) == 0;
-            int zPerTask = isEven ? 2 : 1;
-            ref var tm = ref s.Meta[task];
-            byte* uTask = s.UniformBuf + task * UniformTaskStrideBytes;
 
             int cx = isEven ? (task >> 3) : (task >> 2);
             int cy = isEven ? ((task >> 1) & 3) : ((task >> 1) & 1);
@@ -1000,7 +1102,49 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int nx = cx * step;
             int ny = cy * step;
 
-            if (s.Layout == DenseVoxelLayout.Linear)
+            if (s.Levels == 6 && s.BrickSummary != null)
+            {
+                if (s.Layout == DenseVoxelLayout.Linear)
+                {
+                    for (int sub = 0; sub < 2; sub++)
+                    {
+                        ulong bm = s.BrickSummary[s0 + sub];
+                        var outcome = bm == 0UL
+                            ? SubtreeOutcome.Empty
+                            : BuildShellLinearXyzBlock16(ref srcRef, ref shRef, nx, ny, (czBase + sub) * step,
+                                s.Side, s.PlaneStride, s.WordsPerRow, bm, ref scratch);
+                        StoreTaskChild(ref tm, uTask, sub, in outcome);
+                    }
+                }
+                else if (s.Layout == DenseVoxelLayout.Morton)
+                {
+                    int subVoxelShift = s.RootShift * 3;
+                    var t2m = Tree64LookupTables.Tree64ToMorton64;
+                    for (int sub = 0; sub < 2; sub++)
+                    {
+                        int slotIdx = s0 + sub;
+                        ulong bm = s.BrickSummary[slotIdx];
+                        var outcome = bm == 0UL
+                            ? SubtreeOutcome.Empty
+                            : BuildShellMortonBlock16(ref srcRef, ref shRef, (int)t2m[slotIdx] << subVoxelShift,
+                                nx, ny, (czBase + sub) * step, s.Side, s.WordsPerRow, bm, ref scratch);
+                        StoreTaskChild(ref tm, uTask, sub, in outcome);
+                    }
+                }
+                else
+                {
+                    for (int sub = 0; sub < 2; sub++)
+                    {
+                        ulong bm = s.BrickSummary[s0 + sub];
+                        var outcome = bm == 0UL
+                            ? SubtreeOutcome.Empty
+                            : BuildShellStridedBlock16(ref srcRef, ref shRef, nx, ny, (czBase + sub) * step,
+                                s.Side, in s.Strides, s.WordsPerRow, bm, ref scratch);
+                        StoreTaskChild(ref tm, uTask, sub, in outcome);
+                    }
+                }
+            }
+            else if (s.Layout == DenseVoxelLayout.Linear)
             {
                 for (int sub = 0; sub < zPerTask; sub++)
                 {
@@ -1079,7 +1223,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
 
             Span<ulong> shell = rentedShell.AsSpan(0, totalWords);
-            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+            ulong* summaryBuf = stackalloc ulong[levels == 6 ? 64 : 1];
+            ulong* brickSummary = levels == 6 ? summaryBuf : null;
+            ErodeOccupancyAndSummarize(occ, shell, brickSummary, side, wordsPerRow, connectivity);
 
             int taskCount = GetParallelTaskCount(levels);
             int slotNodeCap = ParallelSlotNodeCap(levels);
@@ -1099,6 +1245,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     {
                         SrcPtr = srcPtr,
                         ShellPtr = shPtr,
+                        BrickSummary = brickSummary,
                         Levels = levels,
                         Side = side,
                         PlaneStride = side * side,
@@ -1452,8 +1599,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public byte* BodyPtr;
         public int BodyLength;
         public ulong* ShellPtr;
+        public ulong* BrickSummary;
         public int Levels;
         public int Side;
+        public int BSide;
         public int WordsPerRow;
         public int ChildOctLevel;
         public int ChildSide;
@@ -1487,6 +1636,22 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
+        if (s.Levels == 6 && s.BrickSummary != null)
+        {
+            ulong bm0 = s.SlotKind[s0] == 0 ? 0UL : s.BrickSummary[s0];
+            ulong bm1 = s.SlotKind[s0 + 1] == 0 ? 0UL : s.BrickSummary[s0 + 1];
+            if ((bm0 | bm1) == 0UL)
+            {
+                tm.Kind0 = 0;
+                tm.Kind1 = 0;
+                tm.NodeCount = 0;
+                tm.ValueCount = 0;
+                tm.HasOverflowNodes = 0;
+                tm.HasOverflowValues = 0;
+                return;
+            }
+        }
+
         var scratch = new TopDownScratch(c.NodeSlab, task * s.SlotNodeCap, s.SlotNodeCap,
             c.ValueSlab, task * s.SlotValCap, s.SlotValCap);
         bool handedOff = false;
@@ -1509,6 +1674,27 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 if (sk == 0)
                 {
                     outcome = SubtreeOutcome.Empty;
+                }
+                else if (s.Levels == 6 && s.BrickSummary != null)
+                {
+                    ulong bm = s.BrickSummary[slotIdx];
+                    if (bm == 0UL)
+                        outcome = SubtreeOutcome.Empty;
+                    else if (sk == 1)
+                        outcome = BuildUniformMaskedBlock16(in s.SlotUniform[slotIdx], bx, by, (czBase + sub) * childSide,
+                            s.Side, s.WordsPerRow, bm, ref shRef, ref scratch);
+                    else
+                        outcome = BuildOctreeShellBlock16(body, s.SlotOffset[slotIdx], bx, by, (czBase + sub) * childSide,
+                            s.Side, s.WordsPerRow, bm, ref shRef, ref scratch);
+                }
+                else if (s.BrickSummary != null)
+                {
+                    if (sk == 1)
+                        outcome = BuildUniformMaskedSubtreePruned(in s.SlotUniform[slotIdx], bx, by, (czBase + sub) * childSide,
+                            s.ChildOctLevel - 2, s.Side, s.WordsPerRow, s.BrickSummary, s.BSide, ref shRef, ref scratch);
+                    else
+                        outcome = BuildOctreeShellPairNodePruned(body, s.SlotOffset[slotIdx], s.ChildOctLevel,
+                            bx, by, (czBase + sub) * childSide, s.Side, s.WordsPerRow, s.BrickSummary, s.BSide, ref shRef, ref scratch);
                 }
                 else if (sk == 1)
                 {
@@ -1613,7 +1799,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
 
             Span<ulong> shell = rentedShell.AsSpan(0, totalWords);
-            ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
+            ulong* summaryBuf = stackalloc ulong[levels == 6 ? 64 : (levels == 7 ? 512 : 1)];
+            ulong* brickSummary = (levels == 6 || levels == 7) ? summaryBuf : null;
+            ErodeOccupancyAndSummarize(occ, shell, brickSummary, side, wordsPerRow, connectivity);
 
             int slotNodeCap = ParallelSlotNodeCap(levels);
             int slotValCap = ParallelSlotValueCap(levels, isShell: true);
@@ -1632,8 +1820,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         BodyPtr = bodyPtr,
                         BodyLength = body.Length,
                         ShellPtr = shPtr,
+                        BrickSummary = brickSummary,
                         Levels = levels,
                         Side = side,
+                        BSide = side >> 4,
                         WordsPerRow = wordsPerRow,
                         ChildOctLevel = childOctLevel,
                         ChildSide = childSide,

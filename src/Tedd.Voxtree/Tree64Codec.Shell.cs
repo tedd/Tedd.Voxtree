@@ -535,127 +535,203 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
-    private static void ErodeTwentySixConnectedSingleWord(ReadOnlySpan<ulong> occ, Span<ulong> shell, int side)
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe void ErodeTwentySixConnectedSingleWord(ReadOnlySpan<ulong> occ, Span<ulong> shell, int side)
     {
-        int total = occ.Length;
-        ulong[]? rentedYz = null;
-        try
-        {
-            Span<ulong> yz = total <= 256
-                ? stackalloc ulong[256].Slice(0, total)
-                : (rentedYz = ArrayPool<ulong>.Shared.Rent(total)).AsSpan(0, total);
-
-            ref ulong occRef = ref MemoryMarshal.GetReference(occ);
-            ref ulong zRef = ref MemoryMarshal.GetReference(shell); // Reuse shell as temporary zSolid!
-            ref ulong yzRef = ref MemoryMarshal.GetReference(yz);
-            nuint uTotal = (nuint)(uint)total;
-            nuint uSide = (nuint)(uint)side;
-
-            // Pass 2a: Z-erosion across all rows (unit-stride 1D vector sweep).
-            nuint i = 0;
-#if NET10_0_OR_GREATER
-            if (Vector256.IsHardwareAccelerated)
-            {
-                for (; i + 4 <= uTotal; i += 4)
-                {
-                    Vector256<ulong> c = Vector256.LoadUnsafe(ref occRef, i);
-                    (c & Vector256.ShiftLeft(c, 1) & Vector256.ShiftRightLogical(c, 1)).StoreUnsafe(ref zRef, i);
-                }
-            }
-#endif
-            for (; i < uTotal; i++)
-            {
-                ulong c = Unsafe.Add(ref occRef, i);
-                Unsafe.Add(ref zRef, i) = c & (c << 1) & (c >> 1);
-            }
-
-            // Pass 2b: Y-erosion per X-plane (y=0 and y=side-1 set to 0 so boundary voxels remain exposed).
-            for (int x = 0; x < side; x++)
-            {
-                nuint rowBase = (nuint)(uint)x * uSide;
-                Unsafe.Add(ref yzRef, rowBase) = 0UL;
-                Unsafe.Add(ref yzRef, rowBase + uSide - 1) = 0UL;
-
-                nuint y = 1;
-                nuint yEnd = uSide - 1;
-#if NET10_0_OR_GREATER
-                if (Vector256.IsHardwareAccelerated && side >= 8)
-                {
-                    nuint vecLimit = yEnd - 3;
-                    for (; y < vecLimit; y += 4)
-                    {
-                        nuint r = rowBase + y;
-                        (Vector256.LoadUnsafe(ref zRef, r - 1) &
-                         Vector256.LoadUnsafe(ref zRef, r) &
-                         Vector256.LoadUnsafe(ref zRef, r + 1)).StoreUnsafe(ref yzRef, r);
-                    }
-                }
-#endif
-                for (; y < yEnd; y++)
-                {
-                    nuint r = rowBase + y;
-                    Unsafe.Add(ref yzRef, r) =
-                        Unsafe.Add(ref zRef, r - 1) &
-                        Unsafe.Add(ref zRef, r) &
-                        Unsafe.Add(ref zRef, r + 1);
-                }
-            }
-
-            // Pass 2c: X-erosion + invert across all interior rows in one flat 1D vector sweep!
-            occ.Slice(0, side).CopyTo(shell.Slice(0, side));
-            int lastPlane = (side - 1) * side;
-            occ.Slice(lastPlane, side).CopyTo(shell.Slice(lastPlane, side));
-
-            nuint rIdx = uSide;
-            nuint rEnd = (nuint)(uint)lastPlane;
-#if NET10_0_OR_GREATER
-            if (Avx2.IsSupported)
-            {
-                for (; rIdx + 4 <= rEnd; rIdx += 4)
-                {
-                    Vector256<ulong> c = Vector256.LoadUnsafe(ref occRef, rIdx);
-                    Vector256<ulong> interior =
-                        Vector256.LoadUnsafe(ref yzRef, rIdx - uSide) &
-                        Vector256.LoadUnsafe(ref yzRef, rIdx) &
-                        Vector256.LoadUnsafe(ref yzRef, rIdx + uSide);
-                    Avx2.AndNot(interior, c).StoreUnsafe(ref zRef, rIdx);
-                }
-            }
-#endif
-            for (; rIdx < rEnd; rIdx++)
-            {
-                ulong c = Unsafe.Add(ref occRef, rIdx);
-                ulong interior =
-                    Unsafe.Add(ref yzRef, rIdx - uSide) &
-                    Unsafe.Add(ref yzRef, rIdx) &
-                    Unsafe.Add(ref yzRef, rIdx + uSide);
-                Unsafe.Add(ref zRef, rIdx) = c & ~interior;
-            }
-        }
-        finally
-        {
-            if (rentedYz is not null) ArrayPool<ulong>.Shared.Return(rentedYz);
-        }
-    }
-
-    private static void ErodeSixConnectedMultiWord(ReadOnlySpan<ulong> occ, Span<ulong> shell, int side, int wordsPerRow)
-    {
-        int planeWords = side * wordsPerRow;
-        occ.Slice(0, planeWords).CopyTo(shell.Slice(0, planeWords));
-        int lastPlane = (side - 1) * planeWords;
-        occ.Slice(lastPlane, planeWords).CopyTo(shell.Slice(lastPlane, planeWords));
+        // Fused single-pass streaming 26-connected erosion using 4 x 512B L1D rolling stack buffers (ALG-07/MEM-11):
+        // zero ArrayPool rent, single sequential read of occ[], single sequential write of shell[]!
+        occ.Slice(0, side).CopyTo(shell.Slice(0, side));
+        int lastPlane = (side - 1) * side;
+        occ.Slice(lastPlane, side).CopyTo(shell.Slice(lastPlane, side));
 
         ref ulong occRef = ref MemoryMarshal.GetReference(occ);
         ref ulong shRef = ref MemoryMarshal.GetReference(shell);
-        nuint uWpr = (nuint)(uint)wordsPerRow;
-        nuint uPlane = (nuint)(uint)planeWords;
+        nuint uSide = (nuint)(uint)side;
+
+        ulong* buf = stackalloc ulong[256]; // 2 KiB L1D: zTmp[64] + yz0[64] + yz1[64] + yz2[64]
+        ulong* zTmp = buf;
+        ulong* yzPrev = buf + 64;
+        ulong* yzCur = buf + 128;
+        ulong* yzNext = buf + 192;
+
+        ComputeYzPlaneSingleWord(ref occRef, zTmp, yzPrev, side);
+        ComputeYzPlaneSingleWord(ref Unsafe.Add(ref occRef, uSide), zTmp, yzCur, side);
 
         for (int x = 1; x < side - 1; x++)
         {
+            nuint rowBase = (nuint)(uint)x * uSide;
+            ComputeYzPlaneSingleWord(ref Unsafe.Add(ref occRef, rowBase + uSide), zTmp, yzNext, side);
+
+            ref ulong pPrev = ref Unsafe.AsRef<ulong>(yzPrev);
+            ref ulong pCur = ref Unsafe.AsRef<ulong>(yzCur);
+            ref ulong pNext = ref Unsafe.AsRef<ulong>(yzNext);
+
+            nuint y = 0;
+#if NET10_0_OR_GREATER
+            if (Avx2.IsSupported && side >= 4)
+            {
+                for (; y + 4 <= uSide; y += 4)
+                {
+                    Vector256<ulong> c = Vector256.LoadUnsafe(ref occRef, rowBase + y);
+                    Vector256<ulong> interior =
+                        Vector256.LoadUnsafe(ref pPrev, y) &
+                        Vector256.LoadUnsafe(ref pCur, y) &
+                        Vector256.LoadUnsafe(ref pNext, y);
+                    Avx2.AndNot(interior, c).StoreUnsafe(ref shRef, rowBase + y);
+                }
+            }
+#endif
+            for (; y < uSide; y++)
+            {
+                ulong c = Unsafe.Add(ref occRef, rowBase + y);
+                ulong interior = Unsafe.Add(ref pPrev, y) & Unsafe.Add(ref pCur, y) & Unsafe.Add(ref pNext, y);
+                Unsafe.Add(ref shRef, rowBase + y) = c & ~interior;
+            }
+
+            ulong* rot = yzPrev;
+            yzPrev = yzCur;
+            yzCur = yzNext;
+            yzNext = rot;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void ComputeYzPlaneSingleWord(ref ulong occPlane, ulong* zTmp, ulong* yzDst, int side)
+    {
+        ref ulong zRef = ref Unsafe.AsRef<ulong>(zTmp);
+        ref ulong yzRef = ref Unsafe.AsRef<ulong>(yzDst);
+        nuint uSide = (nuint)(uint)side;
+
+        nuint i = 0;
+#if NET10_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && side >= 4)
+        {
+            for (; i + 4 <= uSide; i += 4)
+            {
+                Vector256<ulong> c = Vector256.LoadUnsafe(ref occPlane, i);
+                (c & Vector256.ShiftLeft(c, 1) & Vector256.ShiftRightLogical(c, 1)).StoreUnsafe(ref zRef, i);
+            }
+        }
+#endif
+        for (; i < uSide; i++)
+        {
+            ulong c = Unsafe.Add(ref occPlane, i);
+            Unsafe.Add(ref zRef, i) = c & (c << 1) & (c >> 1);
+        }
+
+        yzRef = 0UL;
+        Unsafe.Add(ref yzRef, uSide - 1) = 0UL;
+        nuint y = 1;
+        nuint yEnd = uSide - 1;
+#if NET10_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && side >= 8)
+        {
+            nuint vecLimit = yEnd - 3;
+            for (; y < vecLimit; y += 4)
+            {
+                (Vector256.LoadUnsafe(ref zRef, y - 1) &
+                 Vector256.LoadUnsafe(ref zRef, y) &
+                 Vector256.LoadUnsafe(ref zRef, y + 1)).StoreUnsafe(ref yzRef, y);
+            }
+        }
+#endif
+        for (; y < yEnd; y++)
+        {
+            Unsafe.Add(ref yzRef, y) =
+                Unsafe.Add(ref zRef, y - 1) &
+                Unsafe.Add(ref zRef, y) &
+                Unsafe.Add(ref zRef, y + 1);
+        }
+    }
+
+    internal static void ErodeSixConnectedMultiWordRange(
+        ref ulong occRef, ref ulong shRef, int side, int wordsPerRow, int xStart, int xEnd)
+    {
+        int planeWords = side * wordsPerRow;
+        nuint uWpr = (nuint)(uint)wordsPerRow;
+        nuint uPlane = (nuint)(uint)planeWords;
+
+        if (xStart == 0)
+        {
+            MemoryMarshal.CreateReadOnlySpan(ref occRef, planeWords)
+                .CopyTo(MemoryMarshal.CreateSpan(ref shRef, planeWords));
+            xStart = 1;
+        }
+        int xLoopEnd = xEnd;
+        if (xEnd == side)
+        {
+            int lastPlane = (side - 1) * planeWords;
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref occRef, (nuint)(uint)lastPlane), planeWords)
+                .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref shRef, (nuint)(uint)lastPlane), planeWords));
+            xLoopEnd = side - 1;
+        }
+
+#if NET10_0_OR_GREATER
+        if (wordsPerRow == 2 && Avx2.IsSupported)
+        {
+            for (int x = xStart; x < xLoopEnd; x++)
+            {
+                nuint xBase = (nuint)(uint)x * uPlane;
+                // y = 0 and y = side - 1 boundary rows (2 ulongs each)
+                Unsafe.Add(ref shRef, xBase) = Unsafe.Add(ref occRef, xBase);
+                Unsafe.Add(ref shRef, xBase + 1) = Unsafe.Add(ref occRef, xBase + 1);
+                nuint lastRow = xBase + (nuint)(uint)(side - 1) * 2;
+                Unsafe.Add(ref shRef, lastRow) = Unsafe.Add(ref occRef, lastRow);
+                Unsafe.Add(ref shRef, lastRow + 1) = Unsafe.Add(ref occRef, lastRow + 1);
+
+                int y = 1;
+                int yEnd = side - 1;
+                // Process 2 full 128-voxel rows (4 ulongs = Vector256<ulong>) per step with 100% in-lane carry shifts!
+                for (; y + 2 <= yEnd; y += 2)
+                {
+                    nuint r = xBase + (nuint)(uint)y * 2;
+                    Vector256<ulong> c = Vector256.LoadUnsafe(ref occRef, r);
+                    Vector256<ulong> carryLeft = Avx2.ShiftLeftLogical128BitLane(
+                        Vector256.ShiftRightLogical(c, 63).AsByte(), 8).AsUInt64();
+                    Vector256<ulong> carryRight = Avx2.ShiftRightLogical128BitLane(
+                        Vector256.ShiftLeft(c, 63).AsByte(), 8).AsUInt64();
+                    Vector256<ulong> zMinus = Vector256.ShiftLeft(c, 1) | carryLeft;
+                    Vector256<ulong> zPlus = Vector256.ShiftRightLogical(c, 1) | carryRight;
+
+                    Vector256<ulong> interior =
+                        c &
+                        Vector256.LoadUnsafe(ref occRef, r - uPlane) &
+                        Vector256.LoadUnsafe(ref occRef, r + uPlane) &
+                        Vector256.LoadUnsafe(ref occRef, r - 2) &
+                        Vector256.LoadUnsafe(ref occRef, r + 2) &
+                        zMinus & zPlus;
+                    Avx2.AndNot(interior, c).StoreUnsafe(ref shRef, r);
+                }
+
+                for (; y < yEnd; y++)
+                {
+                    nuint r = xBase + (nuint)(uint)y * 2;
+                    ulong c0 = Unsafe.Add(ref occRef, r);
+                    ulong c1 = Unsafe.Add(ref occRef, r + 1);
+                    ulong i0 = c0 & Unsafe.Add(ref occRef, r - uPlane) & Unsafe.Add(ref occRef, r + uPlane)
+                        & Unsafe.Add(ref occRef, r - 2) & Unsafe.Add(ref occRef, r + 2)
+                        & (c0 << 1) & ((c0 >> 1) | (c1 << 63));
+                    ulong i1 = c1 & Unsafe.Add(ref occRef, r + 1 - uPlane) & Unsafe.Add(ref occRef, r + 1 + uPlane)
+                        & Unsafe.Add(ref occRef, r - 1) & Unsafe.Add(ref occRef, r + 3)
+                        & ((c1 << 1) | (c0 >> 63)) & (c1 >> 1);
+                    Unsafe.Add(ref shRef, r) = c0 & ~i0;
+                    Unsafe.Add(ref shRef, r + 1) = c1 & ~i1;
+                }
+            }
+            return;
+        }
+#endif
+
+        for (int x = xStart; x < xLoopEnd; x++)
+        {
             nuint xBase = (nuint)(uint)x * uPlane;
-            occ.Slice((int)xBase, wordsPerRow).CopyTo(shell.Slice((int)xBase, wordsPerRow));
-            int lastRow = (int)xBase + (side - 1) * wordsPerRow;
-            occ.Slice(lastRow, wordsPerRow).CopyTo(shell.Slice(lastRow, wordsPerRow));
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref occRef, xBase), wordsPerRow)
+                .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref shRef, xBase), wordsPerRow));
+            nuint lastRow = xBase + (nuint)(uint)(side - 1) * uWpr;
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref occRef, lastRow), wordsPerRow)
+                .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref shRef, lastRow), wordsPerRow));
 
             for (int y = 1; y < side - 1; y++)
             {
@@ -674,6 +750,121 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         Unsafe.Add(ref occRef, r + uWpr) &
                         zMinus & zPlus;
                     Unsafe.Add(ref shRef, r) = c & ~interior;
+                }
+            }
+        }
+    }
+
+    private static void ErodeSixConnectedMultiWord(ReadOnlySpan<ulong> occ, Span<ulong> shell, int side, int wordsPerRow) =>
+        ErodeSixConnectedMultiWordRange(ref MemoryMarshal.GetReference(occ), ref MemoryMarshal.GetReference(shell), side, wordsPerRow, 0, side);
+
+    // Computes 1-bit-per-4x4x4-brick non-empty summary bitmap (1 ulong per 16^3 Tree64 block) for x in [xStart..xEnd) (ALG-04).
+    internal static void BuildBrickSummaryRange(
+        ref ulong shRef, ref ulong summaryRef, int side, int wordsPerRow, int xStart, int xEnd)
+    {
+        int bSide = side >> 4;
+        int bPlane = bSide * bSide;
+        int planeWords = side * wordsPerRow;
+        nuint uWpr = (nuint)(uint)wordsPerRow;
+        nuint uPlane = (nuint)(uint)planeWords;
+        int y4Count = side >> 2;
+
+        for (int bx16 = xStart >> 4; bx16 < (xEnd >> 4); bx16++)
+        {
+            int xBlockBase = bx16 * bPlane;
+            MemoryMarshal.CreateSpan(ref Unsafe.Add(ref summaryRef, (nuint)(uint)xBlockBase), bPlane).Clear();
+
+            for (int cx4 = 0; cx4 < 4; cx4++)
+            {
+                int x0 = (bx16 << 4) + (cx4 << 2);
+                nuint p0 = (nuint)(uint)(x0 * planeWords);
+                nuint p1 = p0 + uPlane;
+                nuint p2 = p1 + uPlane;
+                nuint p3 = p2 + uPlane;
+
+                if (wordsPerRow == 1)
+                {
+                    for (int y4 = 0; y4 < y4Count; y4++)
+                    {
+                        nuint yOff = (nuint)(uint)(y4 << 2);
+                        ulong zOr;
+#if NET10_0_OR_GREATER
+                        if (Vector256.IsHardwareAccelerated)
+                        {
+                            Vector256<ulong> v =
+                                Vector256.LoadUnsafe(ref shRef, p0 + yOff) |
+                                Vector256.LoadUnsafe(ref shRef, p1 + yOff) |
+                                Vector256.LoadUnsafe(ref shRef, p2 + yOff) |
+                                Vector256.LoadUnsafe(ref shRef, p3 + yOff);
+                            if (v == Vector256<ulong>.Zero) continue;
+                            Vector128<ulong> v128 = v.GetLower() | v.GetUpper();
+                            zOr = v128.GetElement(0) | v128.GetElement(1);
+                        }
+                        else
+#endif
+                        {
+                            zOr =
+                                Unsafe.Add(ref shRef, p0 + yOff) | Unsafe.Add(ref shRef, p0 + yOff + 1) |
+                                Unsafe.Add(ref shRef, p0 + yOff + 2) | Unsafe.Add(ref shRef, p0 + yOff + 3) |
+                                Unsafe.Add(ref shRef, p1 + yOff) | Unsafe.Add(ref shRef, p1 + yOff + 1) |
+                                Unsafe.Add(ref shRef, p1 + yOff + 2) | Unsafe.Add(ref shRef, p1 + yOff + 3) |
+                                Unsafe.Add(ref shRef, p2 + yOff) | Unsafe.Add(ref shRef, p2 + yOff + 1) |
+                                Unsafe.Add(ref shRef, p2 + yOff + 2) | Unsafe.Add(ref shRef, p2 + yOff + 3) |
+                                Unsafe.Add(ref shRef, p3 + yOff) | Unsafe.Add(ref shRef, p3 + yOff + 1) |
+                                Unsafe.Add(ref shRef, p3 + yOff + 2) | Unsafe.Add(ref shRef, p3 + yOff + 3);
+                            if (zOr == 0UL) continue;
+                        }
+
+                        ulong t = zOr | (zOr >> 2);
+                        t |= t >> 1;
+                        t &= 0x1111_1111_1111_1111UL;
+                        int shiftXY = (cx4 << 4) | ((y4 & 3) << 2);
+                        int blockXY = xBlockBase + (y4 >> 2) * bSide;
+                        uint c0 = (uint)(t & 0xFFFFUL);
+                        uint c1 = (uint)((t >> 16) & 0xFFFFUL);
+                        uint c2 = (uint)((t >> 32) & 0xFFFFUL);
+                        uint c3 = (uint)(t >> 48);
+                        if (c0 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 0)) |= (ulong)(((c0 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c1 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 1)) |= (ulong)(((c1 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c2 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 2)) |= (ulong)(((c2 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c3 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 3)) |= (ulong)(((c3 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                    }
+                    continue;
+                }
+
+                for (int y4 = 0; y4 < y4Count; y4++)
+                {
+                    int shiftXY = (cx4 << 4) | ((y4 & 3) << 2);
+                    int blockXY = xBlockBase + (y4 >> 2) * bSide;
+                    nuint yOff = (nuint)(uint)((y4 << 2) * wordsPerRow);
+
+                    for (int w = 0; w < wordsPerRow; w++)
+                    {
+                        nuint off = yOff + (nuint)(uint)w;
+                        ulong zOr =
+                            Unsafe.Add(ref shRef, p0 + off) | Unsafe.Add(ref shRef, p0 + off + uWpr) |
+                            Unsafe.Add(ref shRef, p0 + off + uWpr * 2) | Unsafe.Add(ref shRef, p0 + off + uWpr * 3) |
+                            Unsafe.Add(ref shRef, p1 + off) | Unsafe.Add(ref shRef, p1 + off + uWpr) |
+                            Unsafe.Add(ref shRef, p1 + off + uWpr * 2) | Unsafe.Add(ref shRef, p1 + off + uWpr * 3) |
+                            Unsafe.Add(ref shRef, p2 + off) | Unsafe.Add(ref shRef, p2 + off + uWpr) |
+                            Unsafe.Add(ref shRef, p2 + off + uWpr * 2) | Unsafe.Add(ref shRef, p2 + off + uWpr * 3) |
+                            Unsafe.Add(ref shRef, p3 + off) | Unsafe.Add(ref shRef, p3 + off + uWpr) |
+                            Unsafe.Add(ref shRef, p3 + off + uWpr * 2) | Unsafe.Add(ref shRef, p3 + off + uWpr * 3);
+                        if (zOr == 0UL) continue;
+
+                        ulong t = zOr | (zOr >> 2);
+                        t |= t >> 1;
+                        t &= 0x1111_1111_1111_1111UL;
+                        int bzBase = blockXY + (w << 2);
+                        uint c0 = (uint)(t & 0xFFFFUL);
+                        uint c1 = (uint)((t >> 16) & 0xFFFFUL);
+                        uint c2 = (uint)((t >> 32) & 0xFFFFUL);
+                        uint c3 = (uint)(t >> 48);
+                        if (c0 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(bzBase + 0)) |= (ulong)(((c0 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c1 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(bzBase + 1)) |= (ulong)(((c1 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c2 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(bzBase + 2)) |= (ulong)(((c2 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (c3 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(bzBase + 3)) |= (ulong)(((c3 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                    }
                 }
             }
         }
@@ -851,6 +1042,144 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             mask |= plane << (dx << 4);
         }
         return mask;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildShellLinearXyzBlock16(
+        ref T srcRef,
+        ref ulong shRef,
+        int bx, int by, int bz,
+        int side, int planeStride, int wordsPerRow,
+        ulong brickMask,
+        ref TopDownScratch scratch)
+    {
+        if (brickMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+
+        ulong rem = brickMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            rem &= rem - 1UL;
+            int nx = bx + ((b >> 4) & 3) * 4;
+            int ny = by + ((b >> 2) & 3) * 4;
+            int nz = bz + (b & 3) * 4;
+            var outcome = BuildShellLinearXyzLeaf4(ref srcRef, ref shRef, nx, ny, nz, side, planeStride, wordsPerRow, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildShellMortonBlock16(
+        ref T srcRef,
+        ref ulong shRef,
+        int mortonBase,
+        int bx, int by, int bz,
+        int side, int wordsPerRow,
+        ulong brickMask,
+        ref TopDownScratch scratch)
+    {
+        if (brickMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        var t2m = Tree64LookupTables.Tree64ToMorton64;
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+
+        ulong rem = brickMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            rem &= rem - 1UL;
+            int nx = bx + ((b >> 4) & 3) * 4;
+            int ny = by + ((b >> 2) & 3) * 4;
+            int nz = bz + (b & 3) * 4;
+            int childMorton = mortonBase + ((int)t2m[b] << 6);
+            var outcome = BuildShellMortonLeaf4(ref srcRef, ref shRef, childMorton, nx, ny, nz, side, wordsPerRow, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static SubtreeOutcome BuildShellStridedBlock16(
+        ref T srcRef,
+        ref ulong shRef,
+        int bx, int by, int bz,
+        int side, in LinearStrides strides, int wordsPerRow,
+        ulong brickMask,
+        ref TopDownScratch scratch)
+    {
+        if (brickMask == 0UL)
+            return SubtreeOutcome.Empty;
+
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[64];
+        Span<T> leafValues = stackalloc T[64];
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+
+        ulong rem = brickMask;
+        while (rem != 0UL)
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            rem &= rem - 1UL;
+            int nx = bx + ((b >> 4) & 3) * 4;
+            int ny = by + ((b >> 2) & 3) * 4;
+            int nz = bz + (b & 3) * 4;
+            var outcome = BuildShellStridedLeaf4(ref srcRef, ref shRef, nx, ny, nz, side, in strides, wordsPerRow, ref scratch);
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.FullActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
     }
 
 #if NET10_0_OR_GREATER
