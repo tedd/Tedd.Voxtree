@@ -36,7 +36,7 @@ internal static class OctreeQueries
 
     internal static void Run(OctreeSpan tree, ref State state)
     {
-        if (state.OutputLayout is not (DenseVoxelLayout.Linear or DenseVoxelLayout.Morton))
+        if (state.OutputLayout is not (DenseVoxelLayout.Linear or DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4))
             state.Strides = new LinearStrides(state.OutputLayout, state.CopyBounds.MaxX - state.CopyBounds.MinX);
         if (state.Box.IsEmpty)
             return;
@@ -340,7 +340,7 @@ internal static class OctreeQueries
                     return;
                 }
             }
-            else
+            else if (state.OutputLayout != DenseVoxelLayout.Brick4x4x4)
             {
                 int dstSide = state.CopyBounds.MaxX - state.CopyBounds.MinX;
                 if (dstSide == state.CopyBounds.MaxY - state.CopyBounds.MinY &&
@@ -658,9 +658,9 @@ internal static class OctreeQueries
 
         internal int RowOffset(int x, int y, int z)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
                 return DenseVoxel.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ,
-                    CopyBounds.MaxX - CopyBounds.MinX, DenseVoxelLayout.Morton);
+                    CopyBounds.MaxX - CopyBounds.MinX, OutputLayout);
             if (OutputLayout != DenseVoxelLayout.Linear)
                 return Strides.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ);
             if (RingSide != 0)
@@ -674,7 +674,7 @@ internal static class OctreeQueries
 
         private void FillRow(int x, int y, int z, int count, uint value)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
             {
                 for (var i = 0; i < count; i++) Values[RowOffset(x, y, z + i)] = value;
                 return;
@@ -693,7 +693,7 @@ internal static class OctreeQueries
 
         internal void CopyRow(int x, int y, int z, ReadOnlySpan<uint> row)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
             {
                 for (var i = 0; i < row.Length; i++) Values[RowOffset(x, y, z + i)] = row[i];
                 return;

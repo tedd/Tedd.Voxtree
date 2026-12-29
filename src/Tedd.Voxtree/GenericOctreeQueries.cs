@@ -33,7 +33,7 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
 
     internal static void Run(OctreeSpan<T> tree, ref State state)
     {
-        if (state.OutputLayout is not (DenseVoxelLayout.Linear or DenseVoxelLayout.Morton))
+        if (state.OutputLayout is not (DenseVoxelLayout.Linear or DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4))
             state.Strides = new LinearStrides(state.OutputLayout, state.CopyBounds.MaxX - state.CopyBounds.MinX);
         switch (Unsafe.SizeOf<T>())
         {
@@ -718,9 +718,9 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
 
         private int RowOffset(int x, int y, int z)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
                 return DenseVoxel.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ,
-                    CopyBounds.MaxX - CopyBounds.MinX, DenseVoxelLayout.Morton);
+                    CopyBounds.MaxX - CopyBounds.MinX, OutputLayout);
             if (OutputLayout != DenseVoxelLayout.Linear)
                 return Strides.Index(x - CopyBounds.MinX, y - CopyBounds.MinY, z - CopyBounds.MinZ);
             if (RingSide != 0)
@@ -734,7 +734,7 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
 
         private void FillRow(int x, int y, int z, int count, T value)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
             {
                 for (var i = 0; i < count; i++) Values[RowOffset(x, y, z + i)] = value;
                 return;
@@ -752,7 +752,7 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
 
         internal void CopyRow(int x, int y, int z, ReadOnlySpan<T> row)
         {
-            if (OutputLayout == DenseVoxelLayout.Morton)
+            if (OutputLayout is DenseVoxelLayout.Morton or DenseVoxelLayout.Brick4x4x4)
             {
                 for (var i = 0; i < row.Length; i++) Values[RowOffset(x, y, z + i)] = row[i];
                 return;

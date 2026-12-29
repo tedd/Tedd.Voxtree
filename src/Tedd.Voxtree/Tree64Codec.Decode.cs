@@ -103,6 +103,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             ExpandNodeLinear(ref dataRef, ref valBase, 0u, ref dstRef, 0, side, side * side, rootShift, rootMask);
         }
+        else if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            int brickSide = side >> 2;
+            ExpandNodeBrick4x4x4(ref dataRef, ref valBase, 0u, ref dstRef, 0, 0, 0, brickSide, brickSide * brickSide, rootShift, rootMask);
+        }
         else if (layout == DenseVoxelLayout.Morton)
         {
             ExpandNodeMorton(ref dataRef, ref valBase, 0u, ref dstRef, 0, rootShift, rootMask);
@@ -226,6 +231,31 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            int brickSide = s.Side >> 2;
+            int brickPlane = brickSide * brickSide;
+            int brickStep = 1 << nextShift;
+            int baseBX = a0 * brickStep;
+            int baseBY = a1 * brickStep;
+
+            for (int cz = 0; cz < innerCount; cz++)
+            {
+                int b = (a0 << 4) | (a1 << 2) | cz;
+                int baseBZ = cz * brickStep;
+                byte k = s.RootKind[b];
+                if (k == 0)
+                    FillBrickCubeZero(ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, brickStep);
+                else if (k == 1)
+                    FillBrickCube(ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, brickStep, s.RootUniformVal[b]);
+                else if (nextShift == 0)
+                    ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX * brickPlane + baseBY * brickSide + baseBZ);
+                else
+                    ExpandNodeBrick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, nextShift, Tree64Codec.FullActiveMask);
+            }
+            return;
+        }
+
         if (layout == DenseVoxelLayout.Morton)
         {
             int subVoxelShift = shift * 3;
@@ -341,7 +371,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 PlaneStride = side * side,
                 RootShift = Tree64Codec.RootShift(levels),
                 Layout = layout,
-                Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton
+                Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton && layout != DenseVoxelLayout.Brick4x4x4
                     ? new LinearStrides(layout, side)
                     : default
             };

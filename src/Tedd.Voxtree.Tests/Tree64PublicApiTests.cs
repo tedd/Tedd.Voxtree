@@ -622,4 +622,77 @@ public sealed class Tree64PublicApiTests
         Assert.False(Tree64Span.TryCreateTrusted(badMagic, out _));
         Assert.Throws<FormatException>(() => Tree64Span.CreateTrusted(badMagic));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Phase5_Brick4x4x4LayoutMatchesLinearAcrossBuildShellLodAndCopyTo(int levels)
+    {
+        int side = 1 << levels;
+        int count = 1 << (levels * 3);
+        var linearU32 = CreateRichTerrain(levels);
+        var brickU32 = new uint[count];
+        DenseVoxel.Convert(linearU32, brickU32, levels, DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4);
+
+        // Round-trip DenseVoxel.Convert back to Linear
+        var roundTrip = new uint[count];
+        DenseVoxel.Convert(brickU32, roundTrip, levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+        Assert.Equal(linearU32, roundTrip);
+
+        // Full Build (sequential & parallel)
+        var tLinear = new Tree64(levels, linearU32, DenseVoxelLayout.Linear);
+        var tBrick = new Tree64(levels, brickU32, DenseVoxelLayout.Brick4x4x4);
+        Assert.True(tBrick.AsSpan().IsWellFormed());
+        Assert.Equal(tLinear.Data.ToArray(), tBrick.Data.ToArray());
+
+        // CopyTo Brick4x4x4
+        var unpackedBrick = new uint[count];
+        tLinear.CopyTo(unpackedBrick, DenseVoxelLayout.Brick4x4x4);
+        Assert.Equal(brickU32, unpackedBrick);
+
+        // Shell 6-connected & 26-connected
+        var sLin6 = Tree64ShellConverter.Convert<uint>(linearU32, levels, DenseVoxelLayout.Linear, Tree64ShellConnectivity.SixConnected);
+        var sBrk6 = Tree64ShellConverter.Convert<uint>(brickU32, levels, DenseVoxelLayout.Brick4x4x4, Tree64ShellConnectivity.SixConnected);
+        Assert.Equal(sLin6.Data.ToArray(), sBrk6.Data.ToArray());
+
+        var sLin26 = Tree64ShellConverter.Convert<uint>(linearU32, levels, DenseVoxelLayout.Linear, Tree64ShellConnectivity.TwentySixConnected);
+        var sBrk26 = Tree64ShellConverter.Convert<uint>(brickU32, levels, DenseVoxelLayout.Brick4x4x4, Tree64ShellConnectivity.TwentySixConnected);
+        Assert.Equal(sLin26.Data.ToArray(), sBrk26.Data.ToArray());
+
+        // Coarse LOD build
+        if (levels >= 4)
+        {
+            var lodLin = new Tree64(levels, linearU32, DenseVoxelLayout.Linear, minLeafLevel: 2);
+            var lodBrk = new Tree64(levels, brickU32, DenseVoxelLayout.Brick4x4x4, minLeafLevel: 2);
+            Assert.Equal(lodLin.Data.ToArray(), lodBrk.Data.ToArray());
+        }
+
+        // Byte & Ushort SIMD paths
+        if (levels >= 4)
+        {
+            var linB = Array.ConvertAll(linearU32, v => (byte)(v & 255u));
+            var brkB = new byte[count];
+            DenseVoxel<byte>.Convert(linB, brkB, levels, DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4);
+            var tbLin = new Tree64<byte>(levels, linB, DenseVoxelLayout.Linear);
+            var tbBrk = new Tree64<byte>(levels, brkB, DenseVoxelLayout.Brick4x4x4);
+            Assert.Equal(tbLin.Data.ToArray(), tbBrk.Data.ToArray());
+            var unB = new byte[count];
+            tbBrk.CopyTo(unB, DenseVoxelLayout.Brick4x4x4);
+            Assert.Equal(brkB, unB);
+
+            var linS = Array.ConvertAll(linearU32, v => (ushort)(v & 65535u));
+            var brkS = new ushort[count];
+            DenseVoxel<ushort>.Convert(linS, brkS, levels, DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4);
+            var tsLin = new Tree64<ushort>(levels, linS, DenseVoxelLayout.Linear);
+            var tsBrk = new Tree64<ushort>(levels, brkS, DenseVoxelLayout.Brick4x4x4);
+            Assert.Equal(tsLin.Data.ToArray(), tsBrk.Data.ToArray());
+            var unS = new ushort[count];
+            tsBrk.CopyTo(unS, DenseVoxelLayout.Brick4x4x4);
+            Assert.Equal(brkS, unS);
+        }
+    }
 }

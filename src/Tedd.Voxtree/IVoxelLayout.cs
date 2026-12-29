@@ -66,6 +66,25 @@ public readonly struct MortonLayout : IVoxelLayout
     public int Index(int x, int y, int z, int side) => (int)global::Tedd.MortonEncoding.Encode((uint)x, (uint)y, (uint)z);
 }
 
+/// <summary>
+/// Brick-tiled 4x4x4 layout matching <see cref="Tree64Node"/> child-slot order:
+/// bricks are ordered X/Y/Z-major and each 4x4x4 brick stores 64 contiguous voxels in <c>((lx &lt;&lt; 4) | (ly &lt;&lt; 2) | lz)</c> order.
+/// For <c>side &lt; 4</c> (<c>levels &lt;= 1</c>), falls back to linear XYZ order.
+/// </summary>
+public readonly struct Brick4x4x4Layout : IVoxelLayout
+{
+    /// <inheritdoc/>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int Index(int x, int y, int z, int side)
+    {
+        if (side < 4)
+            return (x * side + y) * side + z;
+        int brickSide = side >> 2;
+        int brickIdx = ((x >> 2) * brickSide + (y >> 2)) * brickSide + (z >> 2);
+        return (brickIdx << 6) | ((x & 3) << 4) | ((y & 3) << 2) | (z & 3);
+    }
+}
+
 // Resolve the layout once for recursive traversal and strided copies.
 internal readonly struct LinearStrides
 {

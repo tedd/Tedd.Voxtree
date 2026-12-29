@@ -109,6 +109,22 @@ internal static class OctreeCodec
         if (levels == 0)
             return BuildUniformOwned(source[0], 0);
 
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels == 1)
+                return BuildOwned(source, levels, DenseVoxelLayout.Linear);
+            var linear = ArrayPool<uint>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return BuildOwned(linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Linear);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(linear);
+            }
+        }
+
         var denseLength = GetDenseSize(source.Length);
         if (ProvesDense32(source))
         {
@@ -456,6 +472,21 @@ internal static class OctreeCodec
     {
         ValidateSource(source, levels);
         DenseVoxel.Validate(layout);
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return CreateBuildPlan(source, levels, DenseVoxelLayout.Linear);
+            var linear = ArrayPool<uint>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return CreateBuildPlan(linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Linear);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(linear);
+            }
+        }
         var denseLength = GetDenseSize(source.Length);
         if (ProvesDense32(source))
             return BuildPlan.Dense(denseLength);
@@ -504,6 +535,22 @@ internal static class OctreeCodec
 
         if (MemoryMarshal.AsBytes(source).Overlaps(destination))
             throw new ArgumentException("Source and destination must not overlap.", nameof(destination));
+
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return TryBuildCore(source, levels, destination, out bytesWritten, DenseVoxelLayout.Linear, skipProvesDense: false);
+            var linear = ArrayPool<uint>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return TryBuildCore(linear.AsSpan(0, source.Length), levels, destination, out bytesWritten, DenseVoxelLayout.Linear, skipProvesDense: false);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(linear);
+            }
+        }
 
         return TryBuildCore(source, levels, destination, out bytesWritten, layout, skipProvesDense: false);
     }
@@ -1571,6 +1618,24 @@ internal static class OctreeCodec
         {
             ReadDense(data[HeaderSize..], destination, levels, layout);
             return true;
+        }
+
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return TryCopyTo(data, levels, storageKind, destination, DenseVoxelLayout.Linear, trusted: true);
+            var linear = ArrayPool<uint>.Shared.Rent(count);
+            try
+            {
+                if (!TryCopyTo(data, levels, storageKind, linear.AsSpan(0, count), DenseVoxelLayout.Linear, trusted: true))
+                    return false;
+                DenseVoxel.ConvertLayout(linear.AsSpan(0, count), destination, levels, DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4);
+                return true;
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(linear);
+            }
         }
 
         var body = data[..^1];

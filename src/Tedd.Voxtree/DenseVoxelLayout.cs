@@ -26,7 +26,12 @@ public enum DenseVoxelLayout
     /// <summary>Linear ZXY order, Y fastest.</summary>
     LinearZXY = 5,
     /// <summary>Linear ZYX order, X fastest.</summary>
-    LinearZYX = 6
+    LinearZYX = 6,
+    /// <summary>
+    /// Tree64-native 4x4x4 brick-tiled order: bricks in X/Y/Z-major order, each storing 64 contiguous voxels in
+    /// <c>((lx &lt;&lt; 4) | (ly &lt;&lt; 2) | lz)</c> order (zero-transpose SIMD <see cref="Tree64{T}"/> builds and decodes).
+    /// </summary>
+    Brick4x4x4 = 7
 }
 
 /// <summary>A mutable, allocation-free view over channel-major dense cubic data.</summary>
@@ -83,7 +88,7 @@ public static class DenseVoxel
 
     internal static void Validate(DenseVoxelLayout layout)
     {
-        if ((uint)layout > (uint)DenseVoxelLayout.LinearZYX)
+        if ((uint)layout > (uint)DenseVoxelLayout.Brick4x4x4)
             throw new ArgumentOutOfRangeException(nameof(layout));
     }
     /// <summary>Calculates a checked dense-block index. The default order is XYZ, with Z fastest.</summary>
@@ -130,6 +135,7 @@ public static class DenseVoxel
             DenseVoxelLayout.LinearZXY => default(LinearZXY).Index(x, y, z, side),
             DenseVoxelLayout.LinearZYX => default(LinearZYX).Index(x, y, z, side),
             DenseVoxelLayout.Morton => default(MortonLayout).Index(x, y, z, side),
+            DenseVoxelLayout.Brick4x4x4 => default(Brick4x4x4Layout).Index(x, y, z, side),
             _ => throw new ArgumentOutOfRangeException(nameof(layout))
         };
 
@@ -158,6 +164,20 @@ public static class DenseVoxel
         }
 
         var side = 1 << levels;
+        if (sourceLayout == DenseVoxelLayout.Brick4x4x4 || destinationLayout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+            {
+                var effSrc = sourceLayout == DenseVoxelLayout.Brick4x4x4 ? DenseVoxelLayout.Linear : sourceLayout;
+                var effDst = destinationLayout == DenseVoxelLayout.Brick4x4x4 ? DenseVoxelLayout.Linear : destinationLayout;
+                if (effSrc == effDst) { source.CopyTo(destination); return; }
+                ConvertLayout(source, destination, levels, effSrc, effDst);
+                return;
+            }
+            ConvertBrick4x4x4Layout(source, destination, levels, side, sourceLayout, destinationLayout);
+            return;
+        }
+
         if (sourceLayout != DenseVoxelLayout.Morton && destinationLayout != DenseVoxelLayout.Morton)
         {
             var input = new LinearStrides(sourceLayout, side);
@@ -607,6 +627,141 @@ public static class DenseVoxel
                         row10[z + 1] = cube[5];
                         row01[z + 1] = cube[6];
                         row11[z + 1] = cube[7];
+                    }
+                }
+            }
+        }
+    }
+
+    private readonly unsafe struct BrickLinearConvertState<T> where T : unmanaged
+    {
+        public readonly T* Src;
+        public readonly T* Dst;
+        public readonly int Side, BrickSide, Plane, Workers;
+        public readonly bool ToBrick;
+
+        public BrickLinearConvertState(T* src, T* dst, int side, int brickSide, bool toBrick, int workers)
+        {
+            Src = src; Dst = dst; Side = side; BrickSide = brickSide; Plane = side * side; ToBrick = toBrick; Workers = workers;
+        }
+    }
+
+    private static unsafe void BrickLinearConvertWorker<T>(object? _, nint statePtr, int workerIdx) where T : unmanaged
+    {
+        ref readonly var s = ref Unsafe.AsRef<BrickLinearConvertState<T>>((void*)statePtr);
+        int start = (workerIdx * s.BrickSide) / s.Workers;
+        int end = ((workerIdx + 1) * s.BrickSide) / s.Workers;
+        if (start < end)
+            ConvertBrickLinearSlice(s.Src, s.Dst, s.Side, s.BrickSide, s.Plane, s.ToBrick, start, end);
+    }
+
+    private static unsafe void ConvertBrickLinearSlice<T>(
+        T* src, T* dst, int side, int brickSide, int plane, bool toBrick, int bxStart, int bxEnd) where T : unmanaged
+    {
+        int brickPlane = brickSide * brickSide;
+        for (int bx = bxStart; bx < bxEnd; bx++)
+        {
+            int xBase = bx << 2;
+            int bxOff = bx * brickPlane;
+            for (int by = 0; by < brickSide; by++)
+            {
+                int yBase = by << 2;
+                int bxyOff = bxOff + by * brickSide;
+                for (int bz = 0; bz < brickSide; bz++)
+                {
+                    int zBase = bz << 2;
+                    T* brick = (toBrick ? dst : src) + ((long)(bxyOff + bz) << 6);
+                    T* lin = (toBrick ? src : dst) + (long)(xBase * plane + yBase * side + zBase);
+                    if (toBrick)
+                    {
+                        for (int lx = 0; lx < 4; lx++)
+                        {
+                            T* linX = lin + lx * plane;
+                            T* bX = brick + (lx << 4);
+                            for (int ly = 0; ly < 4; ly++)
+                            {
+                                T* sRow = linX + ly * side;
+                                T* dRow = bX + (ly << 2);
+                                dRow[0] = sRow[0]; dRow[1] = sRow[1]; dRow[2] = sRow[2]; dRow[3] = sRow[3];
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int lx = 0; lx < 4; lx++)
+                        {
+                            T* linX = lin + lx * plane;
+                            T* bX = brick + (lx << 4);
+                            for (int ly = 0; ly < 4; ly++)
+                            {
+                                T* sRow = bX + (ly << 2);
+                                T* dRow = linX + ly * side;
+                                dRow[0] = sRow[0]; dRow[1] = sRow[1]; dRow[2] = sRow[2]; dRow[3] = sRow[3];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static unsafe void ConvertBrick4x4x4Layout<T>(
+        ReadOnlySpan<T> source, Span<T> destination, int levels, int side,
+        DenseVoxelLayout sourceLayout, DenseVoxelLayout destinationLayout) where T : unmanaged
+    {
+        bool toBrick = destinationLayout == DenseVoxelLayout.Brick4x4x4;
+        DenseVoxelLayout other = toBrick ? sourceLayout : destinationLayout;
+        int brickSide = side >> 2;
+
+        if (other == DenseVoxelLayout.Linear)
+        {
+            fixed (T* srcPtr = source)
+            fixed (T* dstPtr = destination)
+            {
+                int dop = levels >= 6
+                    ? VoxelWorkScheduler.ComputeTargetConcurrency(brickSide, VoxelWorkProfile.BandwidthBound)
+                    : 1;
+                if (dop > 1)
+                {
+                    var state = new BrickLinearConvertState<T>(srcPtr, dstPtr, side, brickSide, toBrick, dop);
+#if NET10_0_OR_GREATER
+                    VoxelWorkScheduler.Execute(dop, VoxelWorkProfile.BandwidthBound, &BrickLinearConvertWorker<T>, null, (nint)(&state));
+#else
+                    nint addr = (nint)(&state);
+                    VoxelWorkScheduler.Execute(dop, VoxelWorkProfile.BandwidthBound, w => BrickLinearConvertWorker<T>(null, addr, w));
+#endif
+                    return;
+                }
+                ConvertBrickLinearSlice(srcPtr, dstPtr, side, brickSide, side * side, toBrick, 0, brickSide);
+            }
+            return;
+        }
+
+        int brickPlane = brickSide * brickSide;
+        ref T srcRef = ref MemoryMarshal.GetReference(source);
+        ref T dstRef = ref MemoryMarshal.GetReference(destination);
+        for (int bx = 0; bx < brickSide; bx++)
+        {
+            int xBase = bx << 2;
+            int bxOff = bx * brickPlane;
+            for (int by = 0; by < brickSide; by++)
+            {
+                int yBase = by << 2;
+                int bxyOff = bxOff + by * brickSide;
+                for (int bz = 0; bz < brickSide; bz++)
+                {
+                    int zBase = bz << 2;
+                    int brickBase = (bxyOff + bz) << 6;
+                    int slot = 0;
+                    for (int lx = 0; lx < 4; lx++)
+                    for (int ly = 0; ly < 4; ly++)
+                    for (int lz = 0; lz < 4; lz++, slot++)
+                    {
+                        int otherIdx = Index(xBase + lx, yBase + ly, zBase + lz, side, other);
+                        if (toBrick)
+                            Unsafe.Add(ref dstRef, (nuint)(uint)(brickBase + slot)) = Unsafe.Add(ref srcRef, (nuint)(uint)otherIdx);
+                        else
+                            Unsafe.Add(ref dstRef, (nuint)(uint)otherIdx) = Unsafe.Add(ref srcRef, (nuint)(uint)(brickBase + slot));
                     }
                 }
             }

@@ -674,6 +674,21 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     StoreTaskChild(ref tm, uTask, sub, in outcome);
                 }
             }
+            else if (s.Layout == DenseVoxelLayout.Brick4x4x4)
+            {
+                int brickSide = s.Side >> 2;
+                int brickPlane = brickSide * brickSide;
+                int brickStep = 1 << s.NextShift;
+                int baseBX = cx * brickStep;
+                int baseBY = cy * brickStep;
+                for (int sub = 0; sub < zPerTask; sub++)
+                {
+                    int baseBZ = (czBase + sub) * brickStep;
+                    var outcome = BuildBrick4x4x4Node(ref srcRef, baseBX, baseBY, baseBZ, brickSide, brickPlane,
+                        s.NextShift, Tree64Codec.FullActiveMask, ref scratch);
+                    StoreTaskChild(ref tm, uTask, sub, in outcome);
+                }
+            }
             else if (s.Layout == DenseVoxelLayout.Morton)
             {
                 int subVoxelShift = s.RootShift * 3;
@@ -751,7 +766,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     RootShift = rootShift,
                     NextShift = rootShift - 2,
                     Layout = layout,
-                    Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton
+                    Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton && layout != DenseVoxelLayout.Brick4x4x4
                         ? new LinearStrides(layout, side)
                         : default,
                     SlotNodeCap = slotNodeCap,
@@ -816,6 +831,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int xPerSlab = side / s.SlabCount;
         int xStart = slab * xPerSlab;
         int xEnd = slab == s.SlabCount - 1 ? side : xStart + xPerSlab;
+
+        if (s.Layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            bool any = BuildOccupancyBrick4x4x4Slice(
+                ref Unsafe.AsRef<T>(s.SrcPtr),
+                ref Unsafe.AsRef<ulong>(s.OccPtr),
+                side, wpr, xStart >> 2, xEnd >> 2);
+            s.Flags[slab].AnySolid = any ? 1 : 0;
+            return;
+        }
 
         if (s.Layout == DenseVoxelLayout.Morton)
         {
@@ -941,7 +966,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 TotalWords = occ.Length,
                 SlabCount = slabCount,
                 Layout = layout,
-                Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton
+                Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton && layout != DenseVoxelLayout.Brick4x4x4
                     ? new LinearStrides(layout, side)
                     : default,
                 Flags = flags
@@ -1116,6 +1141,18 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         StoreTaskChild(ref tm, uTask, sub, in outcome);
                     }
                 }
+                else if (s.Layout == DenseVoxelLayout.Brick4x4x4)
+                {
+                    for (int sub = 0; sub < 2; sub++)
+                    {
+                        ulong bm = s.BrickSummary[s0 + sub];
+                        var outcome = bm == 0UL
+                            ? SubtreeOutcome.Empty
+                            : BuildShellBrick4x4x4Block16(ref srcRef, ref shRef, nx, ny, (czBase + sub) * step,
+                                s.Side, s.WordsPerRow, bm, ref scratch);
+                        StoreTaskChild(ref tm, uTask, sub, in outcome);
+                    }
+                }
                 else if (s.Layout == DenseVoxelLayout.Morton)
                 {
                     int subVoxelShift = s.RootShift * 3;
@@ -1150,6 +1187,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 {
                     var outcome = BuildShellLinearXyzNode(ref srcRef, ref shRef, nx, ny, (czBase + sub) * step,
                         s.Side, s.PlaneStride, s.WordsPerRow, s.NextShift, Tree64Codec.FullActiveMask, ref scratch);
+                    StoreTaskChild(ref tm, uTask, sub, in outcome);
+                }
+            }
+            else if (s.Layout == DenseVoxelLayout.Brick4x4x4)
+            {
+                for (int sub = 0; sub < zPerTask; sub++)
+                {
+                    var outcome = BuildShellBrick4x4x4Node(ref srcRef, ref shRef, nx, ny, (czBase + sub) * step,
+                        s.Side, s.WordsPerRow, s.NextShift, Tree64Codec.FullActiveMask, ref scratch);
                     StoreTaskChild(ref tm, uTask, sub, in outcome);
                 }
             }
@@ -1253,7 +1299,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         RootShift = rootShift,
                         NextShift = rootShift - 2,
                         Layout = layout,
-                        Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton
+                        Strides = layout != DenseVoxelLayout.Linear && layout != DenseVoxelLayout.Morton && layout != DenseVoxelLayout.Brick4x4x4
                             ? new LinearStrides(layout, side)
                             : default,
                         SlotNodeCap = slotNodeCap,

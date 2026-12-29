@@ -82,6 +82,22 @@ internal static partial class GenericOctreeCodec<TStorage>
         if (levels == 0)
             return BuildUniformOwned(source[0], 0);
 
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels == 1)
+                return BuildOwned(source, levels, DenseVoxelLayout.Linear);
+            var linear = ArrayPool<TStorage>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return BuildOwned(linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Linear);
+            }
+            finally
+            {
+                ArrayPool<TStorage>.Shared.Return(linear);
+            }
+        }
+
         var denseLength = GetDenseSize(source.Length);
         if (ValueSize == sizeof(uint) && OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
             return BuildDenseOwned(source, levels, layout, denseLength);
@@ -418,6 +434,21 @@ internal static partial class GenericOctreeCodec<TStorage>
     {
         ValidateSource(source, levels);
         DenseVoxel.Validate(layout);
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return CreateBuildPlan(source, levels, DenseVoxelLayout.Linear);
+            var linear = ArrayPool<TStorage>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return CreateBuildPlan(linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Linear);
+            }
+            finally
+            {
+                ArrayPool<TStorage>.Shared.Return(linear);
+            }
+        }
         var denseLength = GetDenseSize(source.Length);
         if (ValueSize == sizeof(uint) && OctreeCodec.ProvesDense32(MemoryMarshal.Cast<TStorage, uint>(source)))
             return BuildPlan.Dense(denseLength);
@@ -457,6 +488,22 @@ internal static partial class GenericOctreeCodec<TStorage>
         DenseVoxel.Validate(layout);
         if (MemoryMarshal.AsBytes(source).Overlaps(destination))
             throw new ArgumentException("Source and destination must not overlap.", nameof(destination));
+
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return TryBuildCore(source, levels, destination, out bytesWritten, DenseVoxelLayout.Linear, -1);
+            var linear = ArrayPool<TStorage>.Shared.Rent(source.Length);
+            try
+            {
+                DenseVoxel.ConvertLayout(source, linear.AsSpan(0, source.Length), levels, DenseVoxelLayout.Brick4x4x4, DenseVoxelLayout.Linear);
+                return TryBuildCore(linear.AsSpan(0, source.Length), levels, destination, out bytesWritten, DenseVoxelLayout.Linear, -1);
+            }
+            finally
+            {
+                ArrayPool<TStorage>.Shared.Return(linear);
+            }
+        }
 
         return TryBuildCore(source, levels, destination, out bytesWritten, layout, -1);
     }
@@ -825,6 +872,23 @@ internal static partial class GenericOctreeCodec<TStorage>
         {
             ReadDense(data[HeaderSize..], destination, levels, layout);
             return true;
+        }
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            if (levels <= 1)
+                return TryCopyTo(data, levels, storageKind, destination, DenseVoxelLayout.Linear, trusted: true);
+            var linear = ArrayPool<TStorage>.Shared.Rent(count);
+            try
+            {
+                if (!TryCopyTo(data, levels, storageKind, linear.AsSpan(0, count), DenseVoxelLayout.Linear, trusted: true))
+                    return false;
+                DenseVoxel.ConvertLayout(linear.AsSpan(0, count), destination, levels, DenseVoxelLayout.Linear, DenseVoxelLayout.Brick4x4x4);
+                return true;
+            }
+            finally
+            {
+                ArrayPool<TStorage>.Shared.Return(linear);
+            }
         }
         var body = data[..^1];
         int rootOffset = body.Length - data[^1];

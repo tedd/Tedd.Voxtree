@@ -94,6 +94,9 @@ public class DenseLayoutTests
             DenseVoxelLayout.LinearZXY => z * plane + x * side + y,
             DenseVoxelLayout.LinearZYX => z * plane + y * side + x,
             DenseVoxelLayout.Morton => (int)global::Tedd.MortonEncoding.Encode((uint)x, (uint)y, (uint)z),
+            DenseVoxelLayout.Brick4x4x4 => side < 4
+                ? x * plane + y * side + z
+                : ((((x >> 2) * (side >> 2) + (y >> 2)) * (side >> 2) + (z >> 2)) << 6) | ((x & 3) << 4) | ((y & 3) << 2) | (z & 3),
             _ => throw new ArgumentOutOfRangeException(nameof(layout))
         };
     }
@@ -104,8 +107,8 @@ public class DenseLayoutTests
         Assert.Equal(0, (int)DenseVoxelLayout.Linear);
         Assert.Equal(DenseVoxelLayout.Linear, DenseVoxelLayout.LinearXYZ);
         Assert.Equal(1, (int)DenseVoxelLayout.Morton);
-        Assert.Equal(7, Layouts.Length);
-        Assert.Throws<ArgumentOutOfRangeException>(() => DenseVoxel.GetIndex(0, 0, 0, 0, (DenseVoxelLayout)7));
+        Assert.Equal(8, Layouts.Length);
+        Assert.Throws<ArgumentOutOfRangeException>(() => DenseVoxel.GetIndex(0, 0, 0, 0, (DenseVoxelLayout)8));
         Assert.Throws<ArgumentOutOfRangeException>(() => DenseVoxel.GetIndex(0, 0, 0, 0, (DenseVoxelLayout)(-1)));
         Check<LinearXYZ>(DenseVoxelLayout.LinearXYZ);
         Check<LinearXZY>(DenseVoxelLayout.LinearXZY);
@@ -114,6 +117,7 @@ public class DenseLayoutTests
         Check<LinearZXY>(DenseVoxelLayout.LinearZXY);
         Check<LinearZYX>(DenseVoxelLayout.LinearZYX);
         Check<MortonLayout>(DenseVoxelLayout.Morton);
+        Check<Brick4x4x4Layout>(DenseVoxelLayout.Brick4x4x4);
 
         static void Check<TLayout>(DenseVoxelLayout layout) where TLayout : struct, IVoxelLayout
         {

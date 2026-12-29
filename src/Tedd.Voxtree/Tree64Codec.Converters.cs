@@ -236,6 +236,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return BuildLinearXyzNode(ref srcRef, 0, side, side * side, rootShift, rootMask, ref scratch);
         }
 
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            int brickSide = side >> 2;
+            return BuildBrick4x4x4Node(ref srcRef, 0, 0, 0, brickSide, brickSide * brickSide, rootShift, rootMask, ref scratch);
+        }
+
         if (layout == DenseVoxelLayout.Morton)
         {
             return BuildMortonNode(ref srcRef, 0, rootShift, rootMask, ref scratch);
@@ -265,6 +271,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             int strideShift = stopShift * 3;
             return BuildMortonCoarseNode(ref srcRef, 0, effShift, rootMask, strideShift, ref scratch);
+        }
+
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+        {
+            return BuildBrick4x4x4CoarseNode(ref srcRef, 0, 0, 0, side, effShift, rootMask, stopShift, ref scratch);
         }
 
         var baseStrides = new LinearStrides(layout, side);
@@ -471,7 +482,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     private static SubtreeOutcome BuildDenseLevel1(ref T srcRef, DenseVoxelLayout layout, ref TopDownScratch scratch)
     {
         Span<T> vals = stackalloc T[8];
-        if (layout == DenseVoxelLayout.Linear)
+        if (layout == DenseVoxelLayout.Linear || layout == DenseVoxelLayout.Brick4x4x4)
         {
             for (int i = 0; i < 8; i++) vals[i] = Unsafe.Add(ref srcRef, (nuint)i);
         }

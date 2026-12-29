@@ -171,6 +171,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         if (layout == DenseVoxelLayout.Linear)
             return BuildOccupancyLinearXyz(source, side, occ);
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+            return BuildOccupancyBrick4x4x4(source, side, wordsPerRow, occ);
         if (layout == DenseVoxelLayout.Morton)
             return BuildOccupancyMorton(source, side, wordsPerRow, occ);
         return BuildOccupancyStrided(source, side, wordsPerRow, new LinearStrides(layout, side), occ);
@@ -993,6 +995,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         if (layout == DenseVoxelLayout.Linear)
             return BuildShellLinearXyzNode(ref srcRef, ref shRef, 0, 0, 0, side, side * side, wordsPerRow, rootShift, rootMask, ref scratch);
+        if (layout == DenseVoxelLayout.Brick4x4x4)
+            return BuildShellBrick4x4x4Node(ref srcRef, ref shRef, 0, 0, 0, side, wordsPerRow, rootShift, rootMask, ref scratch);
         if (layout == DenseVoxelLayout.Morton)
             return BuildShellMortonNode(ref srcRef, ref shRef, 0, 0, 0, 0, side, wordsPerRow, rootShift, rootMask, ref scratch);
 
