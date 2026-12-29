@@ -73,6 +73,46 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         return false;
     }
 
+    /// <summary>
+    /// Creates a trusted view over an already-verified byte buffer using O(1) header and length validation only,
+    /// bypassing the O(nodes + values) full topology walk on construction and subsequent queries.
+    /// </summary>
+    /// <exception cref="FormatException">The 16-byte header or top-level byte bounds are invalid.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Tree64Span<T> CreateTrusted(ReadOnlySpan<byte> data)
+    {
+        VoxelType<T>.Validate();
+        if (!Tree64Codec.TryReadTrustedHeader(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out int levels, out var kind, out uint nodeCount, out uint valueCount, out uint valuesOffset))
+            Tree64ThrowHelper.ThrowMalformed();
+        return new Tree64Span<T>(data, levels, kind, nodeCount, valueCount, valuesOffset, trusted: true);
+    }
+
+    /// <summary>Creates a trusted view over an already-verified 32-bit word buffer (e.g. a mapped GPU SSBO) using O(1) header checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Tree64Span<T> CreateTrusted(ReadOnlySpan<uint> words) =>
+        CreateTrusted(MemoryMarshal.AsBytes(words));
+
+    /// <summary>Attempts to create a trusted view over an already-verified byte buffer using O(1) header and length checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryCreateTrusted(ReadOnlySpan<byte> data, out Tree64Span<T> view)
+    {
+        VoxelType<T>.Validate();
+        if (Tree64Codec.TryReadTrustedHeader(data, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out int levels, out var kind, out uint nodeCount, out uint valueCount, out uint valuesOffset))
+        {
+            view = new Tree64Span<T>(data, levels, kind, nodeCount, valueCount, valuesOffset, trusted: true);
+            return true;
+        }
+        view = default;
+        return false;
+    }
+
+    /// <summary>Attempts to create a trusted view over an already-verified 32-bit word buffer using O(1) header checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryCreateTrusted(ReadOnlySpan<uint> words, out Tree64Span<T> view) =>
+        TryCreateTrusted(MemoryMarshal.AsBytes(words), out view);
+
     /// <summary>Gets whether this view wraps a valid header.</summary>
     public bool IsValid => !_data.IsEmpty;
 
@@ -277,6 +317,32 @@ public readonly ref struct Tree64Span
     public Tree64Span(ReadOnlySpan<uint> words) => _inner = new Tree64Span<uint>(words);
 
     internal Tree64Span(Tree64Span<uint> inner) => _inner = inner;
+
+    /// <summary>Creates a trusted <see cref="uint"/> 64-tree view using O(1) header and length checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Tree64Span CreateTrusted(ReadOnlySpan<byte> data) => new(Tree64Span<uint>.CreateTrusted(data));
+
+    /// <summary>Creates a trusted <see cref="uint"/> 64-tree view over 32-bit words using O(1) header checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Tree64Span CreateTrusted(ReadOnlySpan<uint> words) => new(Tree64Span<uint>.CreateTrusted(words));
+
+    /// <summary>Attempts to create a trusted <see cref="uint"/> 64-tree view using O(1) header and length checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryCreateTrusted(ReadOnlySpan<byte> data, out Tree64Span view)
+    {
+        if (Tree64Span<uint>.TryCreateTrusted(data, out var inner))
+        {
+            view = new Tree64Span(inner);
+            return true;
+        }
+        view = default;
+        return false;
+    }
+
+    /// <summary>Attempts to create a trusted <see cref="uint"/> 64-tree view over 32-bit words using O(1) header checks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryCreateTrusted(ReadOnlySpan<uint> words, out Tree64Span view) =>
+        TryCreateTrusted(MemoryMarshal.AsBytes(words), out view);
 
     /// <summary>Gets whether this view is initialized.</summary>
     public bool IsValid => _inner.IsValid;

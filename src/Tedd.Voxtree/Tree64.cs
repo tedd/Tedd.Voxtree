@@ -21,22 +21,30 @@ public sealed class Tree64<T> where T : unmanaged
 
     private sealed class Snapshot
     {
-        internal static readonly Snapshot Unbuilt = new(Array.Empty<byte>(), default, 0u, 0u, 0u);
+        internal static readonly Snapshot Unbuilt = new(System.Array.Empty<byte>(), ReadOnlyMemory<byte>.Empty, default, 0u, 0u, 0u);
 
-        internal readonly byte[] Data;
+        internal readonly byte[]? BackingArray;
+        internal readonly ReadOnlyMemory<byte> Memory;
+        internal readonly int Length;
         internal readonly Tree64StorageKind Kind;
         internal readonly uint NodeCount;
         internal readonly uint ValueCount;
         internal readonly uint ValuesByteOffset;
 
-        internal Snapshot(byte[] data, Tree64StorageKind kind, uint nodeCount, uint valueCount, uint valuesByteOffset)
+        internal Snapshot(byte[]? backingArray, ReadOnlyMemory<byte> memory, Tree64StorageKind kind, uint nodeCount, uint valueCount, uint valuesByteOffset)
         {
-            Data = data;
+            BackingArray = backingArray;
+            Memory = memory;
+            Length = memory.Length;
             Kind = kind;
             NodeCount = nodeCount;
             ValueCount = valueCount;
             ValuesByteOffset = valuesByteOffset;
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ReadOnlySpan<byte> GetSpan() =>
+            BackingArray is { } arr ? arr : Memory.Span;
     }
 
     private readonly int _levels;
@@ -47,8 +55,12 @@ public sealed class Tree64<T> where T : unmanaged
     {
         Tree64Codec.TryReadHeader(encoded, VoxelType<T>.SizeCode, out _, out var kind,
             out uint nc, out uint vc, out uint vo);
-        Volatile.Write(ref _snapshot, new Snapshot(encoded, kind, nc, vc, vo));
+        Volatile.Write(ref _snapshot, new Snapshot(encoded, encoded, kind, nc, vc, vo));
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void PublishTrustedSnapshot(byte[]? backingArray, ReadOnlyMemory<byte> memory, Tree64StorageKind kind, uint nc, uint vc, uint vo) =>
+        Volatile.Write(ref _snapshot, new Snapshot(backingArray, memory, kind, nc, vc, vo));
 
     /// <summary>Creates an unbuilt 64-tree with the specified log2 side length (<c>0..10</c>).</summary>
     public Tree64(int levels)
@@ -79,6 +91,59 @@ public sealed class Tree64<T> where T : unmanaged
     /// <summary>Validates and wraps an already encoded 32-bit word buffer (such as a Vulkan storage buffer).</summary>
     public static Tree64<T> FromEncodedWords(ReadOnlySpan<uint> words) =>
         FromEncoded(MemoryMarshal.AsBytes(words));
+
+    /// <summary>
+    /// Wraps a caller-owned, already-verified byte array with zero copy and O(1) header validation only.
+    /// Caller must not mutate <paramref name="ownedBuffer"/> after transferring ownership.
+    /// </summary>
+    public static Tree64<T> FromTrustedBuffer(byte[] ownedBuffer)
+    {
+        if (ownedBuffer is null) throw new ArgumentNullException(nameof(ownedBuffer));
+        VoxelType<T>.Validate();
+        if (!Tree64Codec.TryReadTrustedHeader(ownedBuffer, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+            throw new FormatException("The encoded Tree64 header or byte length is malformed.");
+        var tree = new Tree64<T>(levels);
+        tree.PublishTrustedSnapshot(ownedBuffer, ownedBuffer, kind, nc, vc, vo);
+        return tree;
+    }
+
+    /// <summary>
+    /// Wraps an already-verified <see cref="ReadOnlyMemory{T}"/> buffer (such as a memory-mapped file, pooled slice,
+    /// or GPU readback owner) with zero copy and O(1) header validation only.
+    /// </summary>
+    public static Tree64<T> FromTrustedMemory(ReadOnlyMemory<byte> memory)
+    {
+        VoxelType<T>.Validate();
+        var span = memory.Span;
+        if (!Tree64Codec.TryReadTrustedHeader(span, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+            throw new FormatException("The encoded Tree64 header or byte length is malformed.");
+        byte[]? exactArray = MemoryMarshal.TryGetArray(memory, out var seg) &&
+                             seg.Offset == 0 && seg.Count == seg.Array!.Length
+            ? seg.Array
+            : null;
+        var tree = new Tree64<T>(levels);
+        tree.PublishTrustedSnapshot(exactArray, memory, kind, nc, vc, vo);
+        return tree;
+    }
+
+    /// <summary>Copies an already-verified byte packet into an owned buffer using O(1) header validation (skipping full topology validation).</summary>
+    public static Tree64<T> FromTrustedEncoded(ReadOnlySpan<byte> encoded)
+    {
+        VoxelType<T>.Validate();
+        if (!Tree64Codec.TryReadTrustedHeader(encoded, VoxelType<T>.SizeCode, Unsafe.SizeOf<T>(),
+                out int levels, out var kind, out uint nc, out uint vc, out uint vo))
+            throw new FormatException("The encoded Tree64 header or byte length is malformed.");
+        var copy = encoded.ToArray();
+        var tree = new Tree64<T>(levels);
+        tree.PublishTrustedSnapshot(copy, copy, kind, nc, vc, vo);
+        return tree;
+    }
+
+    /// <summary>Copies an already-verified 32-bit word packet into an owned buffer using O(1) header validation.</summary>
+    public static Tree64<T> FromTrustedEncodedWords(ReadOnlySpan<uint> words) =>
+        FromTrustedEncoded(MemoryMarshal.AsBytes(words));
 
     /// <summary>Converts an existing 8-way <see cref="Octree{T}"/> sparsely into a word-aligned full-density <see cref="Tree64{T}"/>.</summary>
     public static Tree64<T> FromOctree(Octree<T> source)
@@ -186,7 +251,7 @@ public sealed class Tree64<T> where T : unmanaged
     }
 
     /// <summary>Gets whether this instance contains a completed build.</summary>
-    public bool IsBuilt => Volatile.Read(ref _snapshot).Data.Length != 0;
+    public bool IsBuilt => Volatile.Read(ref _snapshot).Length != 0;
 
     /// <summary>Gets the log2 side length (<c>0..10</c>).</summary>
     public int Levels => _levels;
@@ -198,19 +263,19 @@ public sealed class Tree64<T> where T : unmanaged
     public long LongCount => 1L << (_levels * 3);
 
     /// <summary>Gets the encoded byte count, or zero before the first build.</summary>
-    public int EncodedLength => Volatile.Read(ref _snapshot).Data.Length;
+    public int EncodedLength => Volatile.Read(ref _snapshot).Length;
 
     /// <summary>Gets the immutable word-aligned encoded bytes.</summary>
-    public ReadOnlyMemory<byte> Data => Volatile.Read(ref _snapshot).Data;
+    public ReadOnlyMemory<byte> Data => Volatile.Read(ref _snapshot).Memory;
 
     /// <summary>Returns a trusted zero-allocation span view over the current snapshot.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Tree64Span<T> AsSpan()
     {
         var snap = Volatile.Read(ref _snapshot);
-        if (snap.Data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return new Tree64Span<T>(snap.Data, _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset, trusted: true);
+        return new Tree64Span<T>(snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset, trusted: true);
     }
 
     /// <summary>Returns the current snapshot as 32-bit words ready for direct GPU upload.</summary>
@@ -505,15 +570,19 @@ public sealed class Tree64<T> where T : unmanaged
     public T Get(int x, int y, int z, out int lodLevel)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
         if ((uint)(x | y | z) >= (uint)(1 << _levels))
             Tree64ThrowHelper.ThrowCoordsOutOfRange();
+        var arr = snap.BackingArray;
 #if NET10_0_OR_GREATER
-        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetArrayDataReference(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #else
-        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetReference<byte>(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
         return Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
     }
@@ -530,17 +599,21 @@ public sealed class Tree64<T> where T : unmanaged
     public bool TryGet(int x, int y, int z, out T value, out int lodLevel)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0 || (uint)(x | y | z) >= (uint)(1 << _levels))
+        if (snap.Length == 0 || (uint)(x | y | z) >= (uint)(1 << _levels))
         {
             value = default;
             lodLevel = 0;
             return false;
         }
+        var arr = snap.BackingArray;
 #if NET10_0_OR_GREATER
-        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetArrayDataReference(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #else
-        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetReference<byte>(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
         value = Tree64Codec<T>.GetTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, x, y, z, out lodLevel);
         return true;
@@ -561,13 +634,17 @@ public sealed class Tree64<T> where T : unmanaged
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
+        var arr = snap.BackingArray;
 #if NET10_0_OR_GREATER
-        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetArrayDataReference(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #else
-        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetReference<byte>(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
         Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
             xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
@@ -577,13 +654,17 @@ public sealed class Tree64<T> where T : unmanaged
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination, Span<int> lodLevels)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
+        var arr = snap.BackingArray;
 #if NET10_0_OR_GREATER
-        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetArrayDataReference(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #else
-        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetReference<byte>(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
         Tree64Codec<T>.GetBatchTrusted(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset,
             xs, ys, zs, destination, lodLevels, writeLod: true);
@@ -593,10 +674,9 @@ public sealed class Tree64<T> where T : unmanaged
     public void CopyRegion(int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ, Span<T> destination)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        Tree64Codec<T>.CopyRegionTrusted(data, _levels, snap.Kind, snap.ValuesByteOffset,
+        Tree64Codec<T>.CopyRegionTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
             minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
     }
 
@@ -609,10 +689,9 @@ public sealed class Tree64<T> where T : unmanaged
         Span<bool> hitMask)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return Tree64Codec<T>.RaycastBatchAosTrusted(data, _levels, snap.Kind, snap.ValuesByteOffset,
+        return Tree64Codec<T>.RaycastBatchAosTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
             origins, directions, maxDistance, hits, hitMask);
     }
 
@@ -625,10 +704,9 @@ public sealed class Tree64<T> where T : unmanaged
         Span<bool> hitMask)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
-        return Tree64Codec<T>.RaycastBatchSoaTrusted(data, _levels, snap.Kind, snap.ValuesByteOffset,
+        return Tree64Codec<T>.RaycastBatchSoaTrusted(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset,
             originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
     }
 
@@ -641,12 +719,11 @@ public sealed class Tree64<T> where T : unmanaged
         if (_levels > Octree.MaxLevels)
             throw new NotSupportedException("Octree<T> supports levels up to 9.");
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Octree<T>.CreateOwned(_levels,
-            Tree64Codec<T>.ToOctreeV2Owned(data, _levels, snap.Kind, snap.ValuesByteOffset));
+            Tree64Codec<T>.ToOctreeV2Owned(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset));
     }
 
     /// <summary>
@@ -656,11 +733,10 @@ public sealed class Tree64<T> where T : unmanaged
     public bool TryToOctree(Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
         using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
-        return Tree64Codec<T>.TryToOctreeV2(data, _levels, snap.Kind, snap.ValuesByteOffset, destination, out bytesWritten);
+        return Tree64Codec<T>.TryToOctreeV2(snap.GetSpan(), _levels, snap.Kind, snap.ValuesByteOffset, destination, out bytesWritten);
     }
 
     /// <summary>Casts a ray through this sparse 64-tree using hierarchical DDA.</summary>
@@ -668,13 +744,17 @@ public sealed class Tree64<T> where T : unmanaged
     public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Tree64RayHit<T> hit)
     {
         var snap = Volatile.Read(ref _snapshot);
-        var data = snap.Data;
-        if (data.Length == 0)
+        if (snap.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
+        var arr = snap.BackingArray;
 #if NET10_0_OR_GREATER
-        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetArrayDataReference(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #else
-        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+        ref byte dataRef = ref (arr is not null
+            ? ref MemoryMarshal.GetReference<byte>(arr)
+            : ref MemoryMarshal.GetReference(snap.Memory.Span));
 #endif
         return Tree64Codec<T>.Raycast(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, origin, direction, maxDistance, out hit);
     }
@@ -707,6 +787,18 @@ public sealed class Tree64
 
     /// <summary>Validates and wraps an encoded 32-bit word packet.</summary>
     public static Tree64 FromEncodedWords(ReadOnlySpan<uint> words) => new(Tree64<uint>.FromEncodedWords(words));
+
+    /// <summary>Wraps a caller-owned, already-verified byte array with zero copy and O(1) header checks.</summary>
+    public static Tree64 FromTrustedBuffer(byte[] ownedBuffer) => new(Tree64<uint>.FromTrustedBuffer(ownedBuffer));
+
+    /// <summary>Wraps an already-verified <see cref="ReadOnlyMemory{T}"/> buffer with zero copy and O(1) header checks.</summary>
+    public static Tree64 FromTrustedMemory(ReadOnlyMemory<byte> memory) => new(Tree64<uint>.FromTrustedMemory(memory));
+
+    /// <summary>Copies an already-verified byte packet into an owned buffer using O(1) header checks.</summary>
+    public static Tree64 FromTrustedEncoded(ReadOnlySpan<byte> encoded) => new(Tree64<uint>.FromTrustedEncoded(encoded));
+
+    /// <summary>Copies an already-verified 32-bit word packet into an owned buffer using O(1) header checks.</summary>
+    public static Tree64 FromTrustedEncodedWords(ReadOnlySpan<uint> words) => new(Tree64<uint>.FromTrustedEncodedWords(words));
 
     /// <summary>Converts an 8-way <see cref="Octree"/> into an owned full-density <see cref="Tree64"/>.</summary>
     public static Tree64 FromOctree(Octree source)

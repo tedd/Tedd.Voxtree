@@ -212,6 +212,51 @@ internal static class Tree64Codec
         return true;
     }
 
+    /// <summary>
+    /// Validates the 16-byte header and top-level buffer byte bounds in O(1) without walking internal nodes.
+    /// Intended for already-verified or trusted engine/GPU buffers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryReadTrustedHeader(
+        ReadOnlySpan<byte> data,
+        byte expectedSizeCode,
+        int valueSize,
+        out int levels,
+        out Tree64StorageKind kind,
+        out uint nodeCount,
+        out uint valueCount,
+        out uint valuesByteOffset)
+    {
+        if (!TryReadHeader(data, expectedSizeCode, out levels, out kind, out nodeCount, out valueCount, out valuesByteOffset))
+            return false;
+
+        int valueAlign = valueSize > 4 ? valueSize : 4;
+        long len = data.Length;
+
+        if (kind == Tree64StorageKind.Empty)
+            return len == HeaderSize && nodeCount == 0u && valueCount == 0u && valuesByteOffset == HeaderSize;
+
+        if (kind == Tree64StorageKind.Uniform)
+            return nodeCount == 0u && valueCount == 1u && valuesByteOffset == HeaderSize &&
+                   len >= HeaderSize + AlignUp(valueSize, 4);
+
+        if (kind == Tree64StorageKind.Dense)
+        {
+            if (levels > Octree.MaxLevels || nodeCount != 0u) return false;
+            long expectedVoxels = 1L << (levels * 3);
+            return valueCount == (uint)expectedVoxels &&
+                   valuesByteOffset == (uint)AlignUp(HeaderSize, valueAlign) &&
+                   len >= (long)valuesByteOffset + expectedVoxels * valueSize;
+        }
+
+        // Tree
+        if (nodeCount == 0u) return false;
+        long rawNodeEnd = HeaderSize + (long)nodeCount * Tree64Node.ByteSize;
+        long expectedValOff = (rawNodeEnd + (valueAlign - 1)) & ~(long)(valueAlign - 1);
+        return valuesByteOffset == (uint)expectedValOff &&
+               len >= expectedValOff + (long)valueCount * valueSize;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Tree64Node ReadNodeUnchecked(ReadOnlySpan<byte> data, uint nodeIndex)
     {

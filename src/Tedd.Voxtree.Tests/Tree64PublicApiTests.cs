@@ -574,4 +574,52 @@ public sealed class Tree64PublicApiTests
         Assert.Equal(0, failWritten);
         Assert.All(tinyBuf, b => Assert.Equal((byte)0xAB, b));
     }
+
+    [Fact]
+    public void Phase4_TrustedAndZeroCopyWrappersValidateHeaderAndEliminateCopies()
+    {
+        const int levels = 6;
+        var dense = CreateRichTerrain(levels);
+        var tree = new Tree64(levels, dense);
+        byte[] raw = tree.Data.ToArray();
+
+        // 1. Tree64Span.CreateTrusted / TryCreateTrusted
+        var span = Tree64Span.CreateTrusted(raw);
+        Assert.True(span.IsValid);
+        Assert.True(span.IsWellFormed());
+        Assert.Equal(tree.Get(10, 10, 10), span.Get(10, 10, 10));
+
+        Assert.True(Tree64Span.TryCreateTrusted(MemoryMarshal.Cast<byte, uint>(raw), out var wordSpan));
+        Assert.Equal(tree.Get(31, 20, 31), wordSpan.Get(31, 20, 31));
+
+        // 2. Zero-copy FromTrustedBuffer(byte[])
+        var zeroCopyTree = Tree64.FromTrustedBuffer(raw);
+        Assert.True(MemoryMarshal.TryGetArray(zeroCopyTree.Data, out var seg));
+        Assert.Same(raw, seg.Array);
+        Assert.Equal(tree.Get(15, 12, 20), zeroCopyTree.Get(15, 12, 20));
+
+        // 3. Zero-copy FromTrustedMemory(ReadOnlyMemory<byte>) with non-zero slice offset
+        var padded = new byte[raw.Length + 16];
+        raw.CopyTo(padded.AsSpan(8));
+        var sliceMem = new ReadOnlyMemory<byte>(padded, 8, raw.Length);
+        var memTree = Tree64.FromTrustedMemory(sliceMem);
+        Assert.Equal(tree.EncodedLength, memTree.EncodedLength);
+        Assert.Equal(tree.Get(15, 12, 20), memTree.Get(15, 12, 20));
+        var rayOrigin = new Vector3(-5f, 20f, 32f);
+        var rayDir = Vector3.Normalize(new Vector3(1f, -0.1f, 0.05f));
+        Assert.Equal(tree.Raycast(rayOrigin, rayDir, 200f, out var h1), memTree.Raycast(rayOrigin, rayDir, 200f, out var h2));
+        Assert.Equal(h1.Value, h2.Value);
+        Assert.Equal(h1.Distance, h2.Distance);
+
+        // 4. Rejects corrupted header / truncated buffers in O(1)
+        var truncated = raw.AsSpan(0, raw.Length - 4).ToArray();
+        Assert.False(Tree64Span.TryCreateTrusted(truncated, out _));
+        Assert.Throws<FormatException>(() => Tree64.FromTrustedBuffer(truncated));
+        Assert.Throws<FormatException>(() => Tree64.FromTrustedMemory(truncated));
+
+        var badMagic = (byte[])raw.Clone();
+        badMagic[0] = 0x00;
+        Assert.False(Tree64Span.TryCreateTrusted(badMagic, out _));
+        Assert.Throws<FormatException>(() => Tree64Span.CreateTrusted(badMagic));
+    }
 }
