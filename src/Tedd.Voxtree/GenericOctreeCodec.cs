@@ -1973,32 +1973,102 @@ internal static partial class GenericOctreeCodec<TStorage>
     private static bool TryValidateNode(ReadOnlySpan<byte> body, int nodeOffset, int level,
         out int subtreeStart, out int nodeEnd)
     {
+        if (level <= 0 || (uint)nodeOffset >= (uint)body.Length)
+        {
+            subtreeStart = default;
+            nodeEnd = default;
+            return false;
+        }
+
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int cursor = nodeOffset + 1;
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0)
+            {
+                nodeEnd = cursor + 8;
+                if (uniformMask == byte.MaxValue)
+                {
+                    subtreeStart = nodeOffset;
+                    return packed != (packed & 0xff) * 0x0101010101010101UL;
+                }
+                if (level == 1)
+                {
+                    subtreeStart = default;
+                    return false;
+                }
+                int expectedEnd = nodeOffset;
+                for (int child = 7; child >= 0; child--)
+                {
+                    if ((uniformMask & (1 << child)) != 0) continue;
+                    uint distance = (byte)(packed >> (child << 3));
+                    if (distance == 0 || distance > (uint)(nodeOffset - HeaderSize))
+                    {
+                        subtreeStart = default;
+                        return false;
+                    }
+                    int childOffset = nodeOffset - (int)distance;
+                    if (!TryValidateNode(body, childOffset, level - 1, out int childStart, out int childEnd) ||
+                        childEnd != expectedEnd)
+                    {
+                        subtreeStart = default;
+                        return false;
+                    }
+                    expectedEnd = childStart;
+                }
+                subtreeStart = expectedEnd;
+                return true;
+            }
+        }
+
+        return TryValidateNodeSlow(body, nodeOffset, cursor, uniformMask, level, out subtreeStart, out nodeEnd);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryValidateNodeSlow(ReadOnlySpan<byte> body, int nodeOffset, int cursor,
+        byte uniformMask, int level, out int subtreeStart, out int nodeEnd)
+    {
         subtreeStart = default;
         nodeEnd = default;
-        if (level <= 0 || (uint)nodeOffset >= (uint)body.Length) return false;
+        if (level == 1 && uniformMask != byte.MaxValue) return false;
 
-        var cursor = nodeOffset;
-        var uniformMask = body[cursor++];
-        Span<TStorage> values = stackalloc TStorage[8];
+        if (uniformMask == byte.MaxValue)
+        {
+            if (!TryReadValue(body, ref cursor, out var first)) return false;
+            var collapsible = true;
+            for (var child = 1; child < 8; child++)
+            {
+                if (!TryReadValue(body, ref cursor, out var val)) return false;
+                collapsible &= val.Equals(first);
+            }
+            nodeEnd = cursor;
+            if (collapsible) return false;
+            subtreeStart = nodeOffset;
+            return true;
+        }
+
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out OctreeCodec.UInt8Buffer distancesBuf);
+        Span<uint> distances = distancesBuf;
+#else
         Span<uint> distances = stackalloc uint[8];
+#endif
         for (var child = 0; child < 8; child++)
         {
             if ((uniformMask & (1 << child)) != 0)
             {
-                if (!TryReadValue(body, ref cursor, out values[child])) return false;
+                if (!TryReadValue(body, ref cursor, out _)) return false;
             }
             else if (!OctreeCodec.TryReadVarUInt(body, ref cursor, out distances[child])) return false;
         }
 
         nodeEnd = cursor;
-        if (level == 1 && uniformMask != byte.MaxValue) return false;
-        if (uniformMask == byte.MaxValue)
-        {
-            var collapsible = true;
-            for (var child = 1; child < 8; child++) collapsible &= values[child].Equals(values[0]);
-            if (collapsible) return false;
-        }
-
         var expectedEnd = nodeOffset;
         for (var child = 7; child >= 0; child--)
         {

@@ -2177,24 +2177,87 @@ internal static class OctreeCodec
         out int subtreeStart,
         out int nodeEnd)
     {
+        if (level <= 0 || (uint)nodeOffset >= (uint)body.Length)
+        {
+            subtreeStart = default;
+            nodeEnd = default;
+            return false;
+        }
+
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int cursor = nodeOffset + 1;
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+
+        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0)
+            {
+                nodeEnd = cursor + 8;
+                if (uniformMask == byte.MaxValue)
+                {
+                    subtreeStart = nodeOffset;
+                    // Eight identical values must be encoded as one uniform region.
+                    return packed != (packed & 0xff) * 0x0101010101010101UL;
+                }
+                if (level == 1)
+                {
+                    subtreeStart = default;
+                    return false;
+                }
+                int expectedEnd = nodeOffset;
+                for (int child = 7; child >= 0; child--)
+                {
+                    if ((uniformMask & (1 << child)) != 0)
+                        continue;
+                    uint distance = (byte)(packed >> (child << 3));
+                    if (distance == 0 || distance > (uint)(nodeOffset - HeaderSize))
+                    {
+                        subtreeStart = default;
+                        return false;
+                    }
+                    int childOffset = nodeOffset - (int)distance;
+                    if (!TryValidateNode(body, childOffset, level - 1, out int childStart, out int childEnd) ||
+                        childEnd != expectedEnd)
+                    {
+                        subtreeStart = default;
+                        return false;
+                    }
+                    expectedEnd = childStart;
+                }
+                subtreeStart = expectedEnd;
+                return true;
+            }
+        }
+
+        return TryValidateNodeSlow(body, nodeOffset, cursor, uniformMask, level, out subtreeStart, out nodeEnd);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryValidateNodeSlow(
+        ReadOnlySpan<byte> body,
+        int nodeOffset,
+        int cursor,
+        byte uniformMask,
+        int level,
+        out int subtreeStart,
+        out int nodeEnd)
+    {
         subtreeStart = default;
         nodeEnd = default;
 
-        if (level <= 0 || (uint)nodeOffset >= (uint)body.Length)
+        if (level == 1 && uniformMask != byte.MaxValue)
             return false;
 
-        var cursor = nodeOffset;
-        var uniformMask = body[cursor++];
-        if (uniformMask == byte.MaxValue && HasSingleByteTokens(body[cursor..], out var packed))
-        {
-            subtreeStart = nodeOffset;
-            nodeEnd = cursor + 8;
-            // Eight identical values must be encoded as one uniform region.
-            return packed != (packed & 0xff) * 0x0101010101010101UL;
-        }
-
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out UInt8Buffer tokensBuf);
+        Span<uint> tokens = tokensBuf;
+#else
         Span<uint> tokens = stackalloc uint[8];
-
+#endif
         for (var child = 0; child < 8; child++)
         {
             if (!TryReadVarUInt(body, ref cursor, out tokens[child]))
@@ -2202,9 +2265,6 @@ internal static class OctreeCodec
         }
 
         nodeEnd = cursor;
-        if (level == 1 && uniformMask != byte.MaxValue)
-            return false;
-
         if (uniformMask == byte.MaxValue)
         {
             var value = tokens[0];
@@ -2213,6 +2273,8 @@ internal static class OctreeCodec
                 collapsible &= tokens[child] == value;
             if (collapsible)
                 return false;
+            subtreeStart = nodeOffset;
+            return true;
         }
 
         var expectedEnd = nodeOffset;

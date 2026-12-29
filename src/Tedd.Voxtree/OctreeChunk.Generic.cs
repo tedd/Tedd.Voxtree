@@ -1,8 +1,10 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Tedd.Voxtree;
 
@@ -78,16 +80,129 @@ public sealed class OctreeChunk<T> where T : unmanaged
         return true;
     }
 
-    private static ReadOnlyMemory<byte>[] ValidateAndCopy(int levels,
+    private static unsafe ReadOnlyMemory<byte>[] ValidateAndCopy(int levels,
         ReadOnlySpan<ReadOnlyMemory<byte>> channels)
     {
         VoxelType<T>.Validate();
         OctreeCodec.ValidateLevels(levels);
         if (channels.IsEmpty) throw new ArgumentException("At least one channel is required.", nameof(channels));
-        foreach (var channel in channels)
-            if (!OctreeSpan<T>.TryCreate(channel.Span, out var view) || view.Levels != levels || !view.IsWellFormed())
+        var copy = channels.ToArray();
+        long totalBytes = 0;
+        for (int i = 0; i < copy.Length; i++)
+        {
+            var span = copy[i].Span;
+            if (!OctreeSpan<T>.TryCreate(span, out var view) || view.Levels != levels)
                 throw new FormatException("Every channel must be a well-formed encoding with the specified value width and depth.");
-        return channels.ToArray();
+            totalBytes += span.Length;
+        }
+        if (copy.Length >= 2 && totalBytes >= 4096 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(copy.Length, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            int failed = 0;
+            var state = new ValidateMemoryArrayState(levels, &failed);
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(copy.Length, VoxelWorkProfile.ComputeHeavy, &ValidateMemoryArrayWorker, copy, (nint)(&state));
+#else
+            nint addr = (nint)(&state);
+            VoxelWorkScheduler.Execute(copy.Length, VoxelWorkProfile.ComputeHeavy, i => ValidateMemoryArrayWorker(copy, addr, i));
+#endif
+            if (failed != 0)
+                throw new FormatException("Every channel must be a well-formed encoding with the specified value width and depth.");
+            return copy;
+        }
+        for (int i = 0; i < copy.Length; i++)
+        {
+            var span = copy[i].Span;
+            if (!VoxelCodec<T>.IsWellFormed(span, levels, VoxelCodec<T>.GetStorageKindUnchecked(span)))
+                throw new FormatException("Every channel must be a well-formed encoding with the specified value width and depth.");
+        }
+        return copy;
+    }
+
+    private readonly unsafe struct ValidateMemoryArrayState
+    {
+        public readonly int Levels;
+        public readonly int* Failed;
+        public ValidateMemoryArrayState(int levels, int* failed) { Levels = levels; Failed = failed; }
+    }
+
+    private static unsafe void ValidateMemoryArrayWorker(object? channelsObj, nint statePtr, int idx)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ValidateMemoryArrayState>((void*)statePtr);
+        if (Volatile.Read(ref *s.Failed) != 0) return;
+        var span = ((ReadOnlyMemory<byte>[])channelsObj!)[idx].Span;
+        if (!VoxelCodec<T>.IsWellFormed(span, s.Levels, VoxelCodec<T>.GetStorageKindUnchecked(span)))
+            Volatile.Write(ref *s.Failed, 1);
+    }
+
+    private readonly unsafe struct ValidatePacketChannelsState
+    {
+        public readonly byte* Data;
+        public readonly int* Offsets;
+        public readonly int* Lengths;
+        public readonly int Levels;
+        public readonly int* Failed;
+        public readonly int* NonEmpty;
+
+        public ValidatePacketChannelsState(byte* data, int* offsets, int* lengths, int levels, int* failed, int* nonEmpty)
+        {
+            Data = data; Offsets = offsets; Lengths = lengths; Levels = levels; Failed = failed; NonEmpty = nonEmpty;
+        }
+    }
+
+    private static unsafe void ValidatePacketChannelWorker(object? _, nint statePtr, int idx)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ValidatePacketChannelsState>((void*)statePtr);
+        if (Volatile.Read(ref *s.Failed) != 0) return;
+        var slice = new ReadOnlySpan<byte>(s.Data + s.Offsets[idx], s.Lengths[idx]);
+        var kind = VoxelCodec<T>.GetStorageKindUnchecked(slice);
+        if (!VoxelCodec<T>.IsWellFormed(slice, s.Levels, kind))
+        {
+            Volatile.Write(ref *s.Failed, 1);
+            return;
+        }
+        if (Volatile.Read(ref *s.NonEmpty) == 0 && !VoxelCodec<T>.IsEmpty(slice, kind))
+            Volatile.Write(ref *s.NonEmpty, 1);
+    }
+
+    private static unsafe bool ValidatePacketChannels(ReadOnlySpan<byte> data, int levels,
+        ReadOnlySpan<int> offsets, ReadOnlySpan<int> lengths, out bool isEmpty)
+    {
+        int count = offsets.Length;
+        int failed = 0;
+        int nonEmpty = 0;
+        if (count >= 2 && data.Length >= 4096 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(count, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            fixed (byte* dataPtr = data)
+            fixed (int* offPtr = offsets)
+            fixed (int* lenPtr = lengths)
+            {
+                var state = new ValidatePacketChannelsState(dataPtr, offPtr, lenPtr, levels, &failed, &nonEmpty);
+#if NET10_0_OR_GREATER
+                VoxelWorkScheduler.Execute(count, VoxelWorkProfile.ComputeHeavy, &ValidatePacketChannelWorker, null, (nint)(&state));
+#else
+                nint addr = (nint)(&state);
+                VoxelWorkScheduler.Execute(count, VoxelWorkProfile.ComputeHeavy, i => ValidatePacketChannelWorker(null, addr, i));
+#endif
+            }
+            isEmpty = nonEmpty == 0;
+            return failed == 0;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            var slice = data.Slice(offsets[i], lengths[i]);
+            var kind = VoxelCodec<T>.GetStorageKindUnchecked(slice);
+            if (!VoxelCodec<T>.IsWellFormed(slice, levels, kind))
+            {
+                isEmpty = false;
+                return false;
+            }
+            if (nonEmpty == 0 && !VoxelCodec<T>.IsEmpty(slice, kind))
+                nonEmpty = 1;
+        }
+        isEmpty = nonEmpty == 0;
+        return true;
     }
 
     /// <summary>The chunk depth.</summary>
@@ -513,32 +628,38 @@ public sealed class OctreeChunk<T> where T : unmanaged
         var count = BinaryPrimitives.ReadInt32LittleEndian(data[4..]);
         if (count <= 0 || count > (data.Length - HeaderSize) / 8)
             throw new FormatException("Invalid channel count.");
-        var offset = HeaderSize;
-        var isEmpty = true;
-        for (var index = 0; index < count; index++)
+        int levels = data[3];
+        int[]? rented = count > 64 ? ArrayPool<int>.Shared.Rent(count * 2) : null;
+        try
         {
-            if (data.Length - offset < sizeof(int)) throw new FormatException("Truncated channel header.");
-            var channelLength = BinaryPrimitives.ReadInt32LittleEndian(data[offset..]);
-            offset += sizeof(int);
-            if (channelLength < 4 || channelLength > data.Length - offset ||
-                !OctreeSpan<T>.TryCreate(data.Slice(offset, channelLength), out var channel) ||
-                channel.Levels != data[3] || !channel.IsWellFormed())
+            Span<int> offsets = rented is not null ? rented.AsSpan(0, count) : stackalloc int[count];
+            Span<int> lengths = rented is not null ? rented.AsSpan(count, count) : stackalloc int[count];
+            var offset = HeaderSize;
+            for (var index = 0; index < count; index++)
+            {
+                if (data.Length - offset < sizeof(int)) throw new FormatException("Truncated channel header.");
+                var channelLength = BinaryPrimitives.ReadInt32LittleEndian(data[offset..]);
+                offset += sizeof(int);
+                if (channelLength < 4 || channelLength > data.Length - offset ||
+                    !OctreeSpan<T>.TryCreate(data.Slice(offset, channelLength), out var channel) ||
+                    channel.Levels != levels)
+                    throw new FormatException("Invalid generic channel payload.");
+                offsets[index] = offset;
+                lengths[index] = channelLength;
+                offset += channelLength;
+            }
+            if (offset != data.Length) throw new FormatException("Trailing chunk packet data.");
+            if (!ValidatePacketChannels(data, levels, offsets, lengths, out var isEmpty))
                 throw new FormatException("Invalid generic channel payload.");
-            if (isEmpty && !VoxelCodec<T>.IsEmpty(channel.Data, VoxelCodec<T>.GetStorageKindUnchecked(channel.Data)))
-                isEmpty = false;
-            offset += channelLength;
+            var channels = new ReadOnlyMemory<byte>[count];
+            for (var index = 0; index < count; index++)
+                channels[index] = encoded.Slice(offsets[index], lengths[index]);
+            return new OctreeChunk<T>(levels, channels, encoded, isEmpty);
         }
-        if (offset != data.Length) throw new FormatException("Trailing chunk packet data.");
-        var channels = new ReadOnlyMemory<byte>[count];
-        offset = HeaderSize;
-        for (var index = 0; index < count; index++)
+        finally
         {
-            var channelLength = BinaryPrimitives.ReadInt32LittleEndian(data[offset..]);
-            offset += sizeof(int);
-            channels[index] = encoded.Slice(offset, channelLength);
-            offset += channelLength;
+            if (rented is not null) ArrayPool<int>.Shared.Return(rented);
         }
-        return new OctreeChunk<T>(data[3], channels, encoded, isEmpty);
     }
 
     private static OctreeChunk<T> FromExtendedEncoded(ReadOnlyMemory<byte> encoded)
@@ -553,59 +674,67 @@ public sealed class OctreeChunk<T> where T : unmanaged
                               (long)sideChannelCount * 3 * sizeof(int);
         if (directoryLength > data.Length) throw new FormatException("Truncated chunk directory.");
 
+        int levels = data[3];
         var channelHeaderOffset = ExtendedHeaderSize;
         var sideHeaderOffset = checked(channelHeaderOffset + channelCount * 2 * sizeof(int));
         var expectedPayloadOffset = checked((int)directoryLength);
-        var isEmpty = true;
-        for (var index = 0; index < channelCount; index++)
+
+        int[]? rented = channelCount > 64 ? ArrayPool<int>.Shared.Rent(channelCount * 2) : null;
+        try
         {
-            var length = BinaryPrimitives.ReadInt32LittleEndian(data[channelHeaderOffset..]);
-            var position = BinaryPrimitives.ReadInt32LittleEndian(data[(channelHeaderOffset + sizeof(int))..]);
-            channelHeaderOffset += 2 * sizeof(int);
-            if (length < 4 || position != expectedPayloadOffset || length > data.Length - position ||
-                !OctreeSpan<T>.TryCreate(data.Slice(position, length), out var channel) ||
-                channel.Levels != data[3] || !channel.IsWellFormed())
+            Span<int> offsets = rented is not null ? rented.AsSpan(0, channelCount) : stackalloc int[channelCount];
+            Span<int> lengths = rented is not null ? rented.AsSpan(channelCount, channelCount) : stackalloc int[channelCount];
+            for (var index = 0; index < channelCount; index++)
+            {
+                var length = BinaryPrimitives.ReadInt32LittleEndian(data[channelHeaderOffset..]);
+                var position = BinaryPrimitives.ReadInt32LittleEndian(data[(channelHeaderOffset + sizeof(int))..]);
+                channelHeaderOffset += 2 * sizeof(int);
+                if (length < 4 || position != expectedPayloadOffset || length > data.Length - position ||
+                    !OctreeSpan<T>.TryCreate(data.Slice(position, length), out var channel) ||
+                    channel.Levels != levels)
+                    throw new FormatException("Invalid generic channel payload.");
+                offsets[index] = position;
+                lengths[index] = length;
+                expectedPayloadOffset += length;
+            }
+
+            var previousId = -1;
+            for (var index = 0; index < sideChannelCount; index++)
+            {
+                var channelId = BinaryPrimitives.ReadInt32LittleEndian(data[sideHeaderOffset..]);
+                var length = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + sizeof(int))..]);
+                var position = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + 2 * sizeof(int))..]);
+                sideHeaderOffset += 3 * sizeof(int);
+                if (channelId <= previousId || length < 0 || position != expectedPayloadOffset ||
+                    length > data.Length - position)
+                    throw new FormatException("Invalid side-channel payload.");
+                previousId = channelId;
+                expectedPayloadOffset += length;
+            }
+            if (expectedPayloadOffset != data.Length) throw new FormatException("Trailing chunk packet data.");
+
+            if (!ValidatePacketChannels(data, levels, offsets, lengths, out var isEmpty))
                 throw new FormatException("Invalid generic channel payload.");
-            if (isEmpty && !VoxelCodec<T>.IsEmpty(channel.Data, VoxelCodec<T>.GetStorageKindUnchecked(channel.Data)))
-                isEmpty = false;
-            expectedPayloadOffset += length;
-        }
 
-        var previousId = -1;
-        for (var index = 0; index < sideChannelCount; index++)
-        {
-            var channelId = BinaryPrimitives.ReadInt32LittleEndian(data[sideHeaderOffset..]);
-            var length = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + sizeof(int))..]);
-            var position = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + 2 * sizeof(int))..]);
-            sideHeaderOffset += 3 * sizeof(int);
-            if (channelId <= previousId || length < 0 || position != expectedPayloadOffset ||
-                length > data.Length - position)
-                throw new FormatException("Invalid side-channel payload.");
-            previousId = channelId;
-            expectedPayloadOffset += length;
-        }
-        if (expectedPayloadOffset != data.Length) throw new FormatException("Trailing chunk packet data.");
+            var channels = new ReadOnlyMemory<byte>[channelCount];
+            for (var index = 0; index < channelCount; index++)
+                channels[index] = encoded.Slice(offsets[index], lengths[index]);
 
-        var channels = new ReadOnlyMemory<byte>[channelCount];
-        channelHeaderOffset = ExtendedHeaderSize;
-        for (var index = 0; index < channelCount; index++)
-        {
-            var length = BinaryPrimitives.ReadInt32LittleEndian(data[channelHeaderOffset..]);
-            var position = BinaryPrimitives.ReadInt32LittleEndian(data[(channelHeaderOffset + sizeof(int))..]);
-            channelHeaderOffset += 2 * sizeof(int);
-            channels[index] = encoded.Slice(position, length);
+            SideChannelCollection? sideChannels = sideChannelCount > 0 ? new SideChannelCollection() : null;
+            sideHeaderOffset = ExtendedHeaderSize + channelCount * 2 * sizeof(int);
+            for (var index = 0; index < sideChannelCount; index++)
+            {
+                var channelId = BinaryPrimitives.ReadInt32LittleEndian(data[sideHeaderOffset..]);
+                var length = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + sizeof(int))..]);
+                var position = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + 2 * sizeof(int))..]);
+                sideHeaderOffset += 3 * sizeof(int);
+                sideChannels!.Create(channelId, data.Slice(position, length));
+            }
+            return new OctreeChunk<T>(levels, channels, isEmpty: isEmpty, sideChannels: sideChannels);
         }
-
-        SideChannelCollection? sideChannels = sideChannelCount > 0 ? new SideChannelCollection() : null;
-        sideHeaderOffset = ExtendedHeaderSize + channelCount * 2 * sizeof(int);
-        for (var index = 0; index < sideChannelCount; index++)
+        finally
         {
-            var channelId = BinaryPrimitives.ReadInt32LittleEndian(data[sideHeaderOffset..]);
-            var length = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + sizeof(int))..]);
-            var position = BinaryPrimitives.ReadInt32LittleEndian(data[(sideHeaderOffset + 2 * sizeof(int))..]);
-            sideHeaderOffset += 3 * sizeof(int);
-            sideChannels!.Create(channelId, data.Slice(position, length));
+            if (rented is not null) ArrayPool<int>.Shared.Return(rented);
         }
-        return new OctreeChunk<T>(data[3], channels, isEmpty: isEmpty, sideChannels: sideChannels);
     }
 }

@@ -123,35 +123,43 @@ public sealed partial class WorldEntity<T> where T : unmanaged
                 throw new InvalidOperationException("The chunk exceeds the configured side-channel storage limit.");
         }
 
-        var succeeded = new bool[dirty.Count];
+        var succeeded = ArrayPool<bool>.Shared.Rent(dirty.Count);
+        Array.Clear(succeeded, 0, dirty.Count);
         Exception? firstError = null;
         var items = dirty;
-        VoxelWorkScheduler.Execute(items.Count, VoxelWorkProfile.ComputeHeavy, idx =>
+        try
         {
-            try
+            VoxelWorkScheduler.Execute(items.Count, VoxelWorkProfile.ComputeHeavy, idx =>
             {
-                var (addr, chunk) = items[idx];
-                SaveChunkPayload(storage, addr, chunk);
-                succeeded[idx] = true;
-            }
-            catch (Exception ex)
-            {
-                Interlocked.CompareExchange(ref firstError, ex, null);
-            }
-        });
+                try
+                {
+                    var (addr, chunk) = items[idx];
+                    SaveChunkPayload(storage, addr, chunk);
+                    succeeded[idx] = true;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref firstError, ex, null);
+                }
+            });
 
-        int written = 0;
-        for (int i = 0; i < items.Count; i++)
-        {
-            if (succeeded[i])
+            int written = 0;
+            for (int i = 0; i < items.Count; i++)
             {
-                _chunks.MarkClean(items[i].Address, items[i].Chunk);
-                written++;
+                if (succeeded[i])
+                {
+                    _chunks.MarkClean(items[i].Address, items[i].Chunk);
+                    written++;
+                }
             }
+            if (firstError is not null)
+                ExceptionDispatchInfo.Capture(firstError).Throw();
+            return written;
         }
-        if (firstError is not null)
-            ExceptionDispatchInfo.Capture(firstError).Throw();
-        return written;
+        finally
+        {
+            ArrayPool<bool>.Shared.Return(succeeded);
+        }
     }
 
     /// <summary>Loads and validates a stored base-layer chunk. False means no file exists.</summary>
