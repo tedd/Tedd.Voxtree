@@ -411,8 +411,20 @@ public sealed class Tree64<T> where T : unmanaged
     }
 
     /// <summary>Casts a ray through this sparse 64-tree using hierarchical DDA.</summary>
-    public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Tree64RayHit<T> hit) =>
-        AsSpan().Raycast(origin, direction, maxDistance, out hit);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Tree64RayHit<T> hit)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        var data = snap.Data;
+        if (data.Length == 0)
+            Tree64ThrowHelper.ThrowNotBuilt();
+#if NET10_0_OR_GREATER
+        ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(data);
+#else
+        ref byte dataRef = ref MemoryMarshal.GetReference<byte>(data);
+#endif
+        return Tree64Codec<T>.Raycast(ref dataRef, _levels, snap.Kind, snap.ValuesByteOffset, origin, direction, maxDistance, out hit);
+    }
 }
 
 /// <summary>

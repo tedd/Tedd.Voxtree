@@ -48,6 +48,23 @@ internal static class Tree64BitOps
         return PopCount(isolated - 1UL);
 #endif
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int LeadingZeroCount(uint value)
+    {
+#if NET10_0_OR_GREATER
+        return BitOperations.LeadingZeroCount(value);
+#else
+        if (value == 0u) return 32;
+        int n = 0;
+        if ((value & 0xFFFF0000u) == 0u) { n += 16; value <<= 16; }
+        if ((value & 0xFF000000u) == 0u) { n += 8; value <<= 8; }
+        if ((value & 0xF0000000u) == 0u) { n += 4; value <<= 4; }
+        if ((value & 0xC0000000u) == 0u) { n += 2; value <<= 2; }
+        if ((value & 0x80000000u) == 0u) { n += 1; }
+        return n;
+#endif
+    }
 }
 
 internal static class Tree64ThrowHelper
@@ -1241,12 +1258,72 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     destination[DenseVoxel.Index(x, y, z, side, layout)] = val;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float FastMin(float a, float b) => a < b ? a : b;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float FastMax(float a, float b) => a > b ? a : b;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadNodeMasksUnchecked(
+        ref byte dataRef, uint nodeIndex, out ulong childMask, out ulong leafMask)
+    {
+        nuint byteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize;
+        ref byte nodeRef = ref Unsafe.Add(ref dataRef, byteOffset);
+        if (BitConverter.IsLittleEndian)
+        {
+            childMask = Unsafe.ReadUnaligned<ulong>(ref nodeRef);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nodeRef, 8));
+            return;
+        }
+        var slice = MemoryMarshal.CreateReadOnlySpan(ref nodeRef, Tree64Node.ByteSize);
+        childMask = BinaryPrimitives.ReadUInt32LittleEndian(slice)
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(4, 4)) << 32);
+        leafMask = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(8, 4))
+            | ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(12, 4)) << 32);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ReadNodeFirstChildUnchecked(ref byte dataRef, uint nodeIndex)
+    {
+        nuint byteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize + 16;
+        if (BitConverter.IsLittleEndian)
+            return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dataRef, byteOffset));
+        return BinaryPrimitives.ReadUInt32LittleEndian(
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref dataRef, byteOffset), 4));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ReadNodeFirstValueUnchecked(ref byte dataRef, uint nodeIndex)
+    {
+        nuint byteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize + 20;
+        if (BitConverter.IsLittleEndian)
+            return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dataRef, byteOffset));
+        return BinaryPrimitives.ReadUInt32LittleEndian(
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref dataRef, byteOffset), 4));
+    }
+
     /// <summary>
     /// Exact hierarchical 64-tree DDA ray traversal matching GPU shader semantics.
     /// Skips empty <c>(1 &lt;&lt; shift)^3</c> blocks in O(1) and hits both fine <c>1^3</c> voxels and coarse LOD leaves.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool Raycast(
         ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        Vector3 origin,
+        Vector3 direction,
+        float maxDistance,
+        out Tree64RayHit<T> hit) =>
+        Raycast(ref MemoryMarshal.GetReference(data), levels, kind, valuesOffset, origin, direction, maxDistance, out hit);
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    internal static bool Raycast(
+        ref byte dataRef,
         int levels,
         Tree64StorageKind kind,
         uint valuesOffset,
@@ -1256,316 +1333,323 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         out Tree64RayHit<T> hit)
     {
         hit = default;
-        if (maxDistance <= 0f || !(direction.LengthSquared() > 0f))
+        float dx = direction.X, dy = direction.Y, dz = direction.Z;
+        if (maxDistance <= 0f || !(dx * dx + dy * dy + dz * dz > 0f) || kind == Tree64StorageKind.Empty)
             return false;
 
         int side = 1 << levels;
         float sideF = side;
+        float ox = origin.X, oy = origin.Y, oz = origin.Z;
 
-        if (!IntersectAabb(origin, direction, sideF, out float tEnter, out float tExit,
-                out sbyte entryNx, out sbyte entryNy, out sbyte entryNz))
+        // Compute 3-axis reciprocals & AABB slabs in parallel via Vector128<float> (1 vdivps instead of 6 vdivss!).
+        float invX, invY, invZ;
+        float tEnter, tExit;
+        sbyte nx = 0, ny = 0, nz = 0;
+
+        bool moveX = MathF.Abs(dx) >= 1e-20f;
+        bool moveY = MathF.Abs(dy) >= 1e-20f;
+        bool moveZ = MathF.Abs(dz) >= 1e-20f;
+
+#if NET10_0_OR_GREATER
+        if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<float> vDir = Vector128.Create(
+                moveX ? dx : 1f,
+                moveY ? dy : 1f,
+                moveZ ? dz : 1f,
+                1f);
+            Vector128<float> vInv = Vector128.Create(1f) / vDir;
+            invX = moveX ? vInv.GetElement(0) : 0f;
+            invY = moveY ? vInv.GetElement(1) : 0f;
+            invZ = moveZ ? vInv.GetElement(2) : 0f;
+        }
+        else
+#endif
+        {
+            invX = moveX ? 1f / dx : 0f;
+            invY = moveY ? 1f / dy : 0f;
+            invZ = moveZ ? 1f / dz : 0f;
+        }
+
+        tEnter = -1e30f;
+        tExit = maxDistance;
+
+        if (moveX)
+        {
+            float a = -ox * invX;
+            float b = (sideF - ox) * invX;
+            float nearT = dx > 0f ? a : b;
+            float farT = dx > 0f ? b : a;
+            if (nearT > tEnter) { tEnter = nearT; nx = dx > 0f ? (sbyte)-1 : (sbyte)1; }
+            if (farT < tExit) tExit = farT;
+        }
+        else if (!(ox >= 0f && ox < sideF)) return false;
+
+        if (moveY)
+        {
+            float a = -oy * invY;
+            float b = (sideF - oy) * invY;
+            float nearT = dy > 0f ? a : b;
+            float farT = dy > 0f ? b : a;
+            if (nearT > tEnter) { tEnter = nearT; nx = 0; ny = dy > 0f ? (sbyte)-1 : (sbyte)1; }
+            if (farT < tExit) tExit = farT;
+        }
+        else if (!(oy >= 0f && oy < sideF)) return false;
+
+        if (moveZ)
+        {
+            float a = -oz * invZ;
+            float b = (sideF - oz) * invZ;
+            float nearT = dz > 0f ? a : b;
+            float farT = dz > 0f ? b : a;
+            if (nearT > tEnter) { tEnter = nearT; nx = 0; ny = 0; nz = dz > 0f ? (sbyte)-1 : (sbyte)1; }
+            if (farT < tExit) tExit = farT;
+        }
+        else if (!(oz >= 0f && oz < sideF)) return false;
+
+        float t = tEnter > 0f ? tEnter : 0f;
+        if (!(tExit > t))
             return false;
 
-        tExit = Math.Min(tExit, maxDistance);
-        float t = Math.Max(tEnter, 0f);
-        if (tExit <= t)
-            return false;
-
-        if (kind == Tree64StorageKind.Empty)
-            return false;
-
-        sbyte nx = tEnter >= 0f ? entryNx : (sbyte)0;
-        sbyte ny = tEnter >= 0f ? entryNy : (sbyte)0;
-        sbyte nz = tEnter >= 0f ? entryNz : (sbyte)0;
-
-        float invX = Math.Abs(direction.X) >= 1e-20f ? 1f / direction.X : 0f;
-        float invY = Math.Abs(direction.Y) >= 1e-20f ? 1f / direction.Y : 0f;
-        float invZ = Math.Abs(direction.Z) >= 1e-20f ? 1f / direction.Z : 0f;
-        bool moveX = Math.Abs(direction.X) >= 1e-20f;
-        bool moveY = Math.Abs(direction.Y) >= 1e-20f;
-        bool moveZ = Math.Abs(direction.Z) >= 1e-20f;
-
-        int cx = moveX ? ReconcileOwnedCell(0, side, origin.X, direction.X, invX, t) : EntryCoord(origin.X, 0f, side);
-        int cy = moveY ? ReconcileOwnedCell(0, side, origin.Y, direction.Y, invY, t) : EntryCoord(origin.Y, 0f, side);
-        int cz = moveZ ? ReconcileOwnedCell(0, side, origin.Z, direction.Z, invZ, t) : EntryCoord(origin.Z, 0f, side);
+        if (tEnter < 0f) { nx = 0; ny = 0; nz = 0; }
 
         if (kind == Tree64StorageKind.Uniform)
         {
-            T uVal = ReadValueUnchecked(data, valuesOffset, 0);
-            if (IsZero(in uVal))
-                return false;
+            T uVal = ReadValueUnchecked(ref dataRef, valuesOffset, 0);
+            if (IsZero(in uVal)) return false;
             hit = new Tree64RayHit<T>(t, 0, 0, 0, levels, nx, ny, nz, uVal, 1);
             return true;
         }
 
+        int sideM1 = side - 1;
+        int cx = nx != 0 ? (dx > 0f ? 0 : sideM1) : (moveX ? FastReconcile(0, sideM1, ox, dx, invX, t) : ClampInt((int)MathF.Floor(ox), 0, sideM1));
+        int cy = ny != 0 ? (dy > 0f ? 0 : sideM1) : (moveY ? FastReconcile(0, sideM1, oy, dy, invY, t) : ClampInt((int)MathF.Floor(oy), 0, sideM1));
+        int cz = nz != 0 ? (dz > 0f ? 0 : sideM1) : (moveZ ? FastReconcile(0, sideM1, oz, dz, invZ, t) : ClampInt((int)MathF.Floor(oz), 0, sideM1));
+
+        int stepX = dx > 0f ? 1 : -1;
+        int stepY = dy > 0f ? 1 : -1;
+        int stepZ = dz > 0f ? 1 : -1;
+        int posX = dx > 0f ? 1 : 0;
+        int posY = dy > 0f ? 1 : 0;
+        int posZ = dz > 0f ? 1 : 0;
+        sbyte nStepX = dx > 0f ? (sbyte)-1 : (sbyte)1;
+        sbyte nStepY = dy > 0f ? (sbyte)-1 : (sbyte)1;
+        sbyte nStepZ = dz > 0f ? (sbyte)-1 : (sbyte)1;
+        float tDeltaX = MathF.Abs(invX);
+        float tDeltaY = MathF.Abs(invY);
+        float tDeltaZ = MathF.Abs(invZ);
+        uint uSide = (uint)side;
+
         if (kind == Tree64StorageKind.Dense)
         {
+            float dtMaxX = moveX ? ((cx + posX) - ox) * invX : float.PositiveInfinity;
+            float dtMaxY = moveY ? ((cy + posY) - oy) * invY : float.PositiveInfinity;
+            float dtMaxZ = moveZ ? ((cz + posZ) - oz) * invZ : float.PositiveInfinity;
+            int planeStride = side * side;
+            int idx = (cx * side + cy) * side + cz;
+            int dIdxX = stepX * planeStride;
+            int dIdxY = stepY * side;
             int steps = 0;
             int maxSteps = 3 * side + 4;
-            while (steps < maxSteps && t < tExit && (uint)(cx | cy | cz) < (uint)side)
+            while (steps < maxSteps)
             {
                 steps++;
-                T val = ReadValueUnchecked(data, valuesOffset, (uint)((cx * side + cy) * side + cz));
+                T val = ReadValueUnchecked(ref dataRef, valuesOffset, (uint)idx);
                 if (!IsZero(in val))
                 {
                     hit = new Tree64RayHit<T>(t, cx, cy, cz, 0, nx, ny, nz, val, steps);
                     return true;
                 }
-                if (!AdvanceBlock(origin, direction, invX, invY, invZ, moveX, moveY, moveZ,
-                        1, tExit, ref cx, ref cy, ref cz, ref t, out nx, out ny, out nz))
-                    return false;
+                float tNext = FastMin(dtMaxX, FastMin(dtMaxY, dtMaxZ));
+                if (tNext >= tExit) return false;
+                t = FastMax(t, tNext);
+                nx = 0; ny = 0; nz = 0;
+                if (dtMaxX <= tNext) { cx += stepX; idx += dIdxX; dtMaxX += tDeltaX; nx = nStepX; }
+                if (dtMaxY <= tNext) { cy += stepY; idx += dIdxY; dtMaxY += tDeltaY; if (nx == 0) ny = nStepY; }
+                if (dtMaxZ <= tNext) { cz += stepZ; idx += stepZ; dtMaxZ += tDeltaZ; if (nx == 0 && ny == 0) nz = nStepZ; }
+                if ((uint)(cx | cy | cz) >= uSide) return false;
             }
             return false;
         }
 
-        // Hierarchical 64-tree traversal with a register-sized 6-level stack (MaxLevels=10 -> at most 5 levels).
+        // Hierarchical 64-tree traversal: 24-byte node stack + O(1) LZCNT LCA ascent + register-only 4x4x4 leaf DDA!
         Span<uint> stackNodes = stackalloc uint[6];
-        Span<int> stackShifts = stackalloc int[6];
-        Span<int> stackBoxX = stackalloc int[6];
-        Span<int> stackBoxY = stackalloc int[6];
-        Span<int> stackBoxZ = stackalloc int[6];
-
-        int rootShift = Tree64Codec.RootShift(levels);
+        ref uint stackRef = ref MemoryMarshal.GetReference(stackNodes);
+        uint leafLimit = uSide < 4u ? uSide : 4u;
+        int curShift = Tree64Codec.RootShift(levels);
         uint curNodeIdx = 0;
-        int curShift = rootShift;
-        int curBoxX = 0, curBoxY = 0, curBoxZ = 0;
         int depth = 0;
         int stepCount = 0;
         int stepBudget = 3 * side + 8;
 
-        while (stepCount < stepBudget && t < tExit && (uint)(cx | cy | cz) < (uint)side)
-        {
-            // Pop stack while (cx, cy, cz) has exited the current node's (4 << curShift)^3 box.
-            while (depth > 0)
-            {
-                int domainMask = ~((4 << curShift) - 1);
-                if (((cx ^ curBoxX) & domainMask) == 0 &&
-                    ((cy ^ curBoxY) & domainMask) == 0 &&
-                    ((cz ^ curBoxZ) & domainMask) == 0)
-                    break;
+        ReadNodeMasksUnchecked(ref dataRef, 0, out ulong curChildMask, out ulong curLeafMask);
 
-                depth--;
-                curNodeIdx = stackNodes[depth];
-                curShift = stackShifts[depth];
-                curBoxX = stackBoxX[depth];
-                curBoxY = stackBoxY[depth];
-                curBoxZ = stackBoxZ[depth];
+        while (stepCount < stepBudget)
+        {
+            if (curShift == 0)
+            {
+                int leafBaseX = cx & ~3;
+                int leafBaseY = cy & ~3;
+                int leafBaseZ = cz & ~3;
+                int lx = cx & 3;
+                int ly = cy & 3;
+                int lz = cz & 3;
+
+                float tMaxX = moveX ? ((cx + posX) - ox) * invX : float.PositiveInfinity;
+                float tMaxY = moveY ? ((cy + posY) - oy) * invY : float.PositiveInfinity;
+                float tMaxZ = moveZ ? ((cz + posZ) - oz) * invZ : float.PositiveInfinity;
+
+                while (stepCount < stepBudget)
+                {
+                    int b = (lx << 4) | (ly << 2) | lz;
+                    stepCount++;
+
+                    if ((curLeafMask & (1UL << b)) != 0UL)
+                    {
+                        uint firstVal = ReadNodeFirstValueUnchecked(ref dataRef, curNodeIdx);
+                        uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(curLeafMask, b);
+                        hit = new Tree64RayHit<T>(t, cx, cy, cz, 0, nx, ny, nz,
+                            ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
+                        return true;
+                    }
+
+                    float tNext = FastMin(tMaxX, FastMin(tMaxY, tMaxZ));
+                    if (tNext >= tExit) return false;
+                    t = FastMax(t, tNext);
+
+                    nx = 0; ny = 0; nz = 0;
+                    if (tMaxX <= tNext) { cx += stepX; lx += stepX; tMaxX += tDeltaX; nx = nStepX; }
+                    if (tMaxY <= tNext) { cy += stepY; ly += stepY; tMaxY += tDeltaY; if (nx == 0) ny = nStepY; }
+                    if (tMaxZ <= tNext) { cz += stepZ; lz += stepZ; tMaxZ += tDeltaZ; if (nx == 0 && ny == 0) nz = nStepZ; }
+
+                    if ((uint)(lx | ly | lz) >= leafLimit)
+                    {
+                        if ((uint)(cx | cy | cz) >= uSide) return false;
+                        uint diff = (uint)((leafBaseX ^ cx) | (leafBaseY ^ cy) | (leafBaseZ ^ cz));
+                        int ascend = (31 - Tree64BitOps.LeadingZeroCount(diff)) >> 1;
+                        depth -= ascend;
+                        curShift = ascend << 1;
+                        curNodeIdx = Unsafe.Add(ref stackRef, (nuint)(uint)depth);
+                        ReadNodeMasksUnchecked(ref dataRef, curNodeIdx, out curChildMask, out curLeafMask);
+                        break;
+                    }
+                }
+                continue;
             }
 
-            // Descend until we hit an empty block or a uniform leaf block.
-            while (true)
+            int cb = (((cx >> curShift) & 3) << 4) | (((cy >> curShift) & 3) << 2) | ((cz >> curShift) & 3);
+            ulong cbit = 1UL << cb;
+
+            if ((curChildMask & cbit) != 0UL)
             {
-                Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, curNodeIdx);
-                int b = (((cx >> curShift) & 3) << 4) | (((cy >> curShift) & 3) << 2) | ((cz >> curShift) & 3);
-                ulong bit = 1UL << b;
+                Unsafe.Add(ref stackRef, (nuint)(uint)depth) = curNodeIdx;
+                depth++;
+                uint firstChild = ReadNodeFirstChildUnchecked(ref dataRef, curNodeIdx);
+                curNodeIdx = firstChild + (uint)Tree64BitOps.PopCountPrefix(curChildMask, cb);
+                curShift -= 2;
+                ReadNodeMasksUnchecked(ref dataRef, curNodeIdx, out curChildMask, out curLeafMask);
+                continue;
+            }
 
-                if ((node.ChildMask & bit) != 0)
-                {
-                    stackNodes[depth] = curNodeIdx;
-                    stackShifts[depth] = curShift;
-                    stackBoxX[depth] = curBoxX;
-                    stackBoxY[depth] = curBoxY;
-                    stackBoxZ[depth] = curBoxZ;
-                    depth++;
+            stepCount++;
+            int blockSize = 1 << curShift;
+            int alignMask = ~(blockSize - 1);
+            int bx = cx & alignMask;
+            int by = cy & alignMask;
+            int bz = cz & alignMask;
 
-                    int childMaskAlign = ~((1 << curShift) - 1);
-                    curBoxX = cx & childMaskAlign;
-                    curBoxY = cy & childMaskAlign;
-                    curBoxZ = cz & childMaskAlign;
-                    curNodeIdx = node.FirstChildIndex + (uint)Tree64BitOps.PopCountPrefix(node.ChildMask, b);
-                    curShift -= 2;
-                    continue;
-                }
+            if ((curLeafMask & cbit) != 0UL)
+            {
+                uint firstVal = ReadNodeFirstValueUnchecked(ref dataRef, curNodeIdx);
+                uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(curLeafMask, cb);
+                hit = new Tree64RayHit<T>(t, bx, by, bz, curShift, nx, ny, nz,
+                    ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
+                return true;
+            }
 
-                stepCount++;
-                int blockSize = 1 << curShift;
-                int alignMask = ~(blockSize - 1);
-                int bx = cx & alignMask;
-                int by = cy & alignMask;
-                int bz = cz & alignMask;
+            float tx = moveX ? ((posX != 0 ? bx + blockSize : bx) - ox) * invX : float.PositiveInfinity;
+            float ty = moveY ? ((posY != 0 ? by + blockSize : by) - oy) * invY : float.PositiveInfinity;
+            float tz = moveZ ? ((posZ != 0 ? bz + blockSize : bz) - oz) * invZ : float.PositiveInfinity;
 
-                if ((node.LeafMask & bit) != 0)
-                {
-                    uint valIdx = node.FirstValueIndex + (uint)Tree64BitOps.PopCountPrefix(node.LeafMask, b);
-                    T hitVal = ReadValueUnchecked(data, valuesOffset, valIdx);
-                    hit = new Tree64RayHit<T>(t, bx, by, bz, curShift, nx, ny, nz, hitVal, stepCount);
-                    return true;
-                }
+            float tNextC = FastMin(tx, FastMin(ty, tz));
+            if (tNextC >= tExit) return false;
+            t = FastMax(t, tNextC);
 
-                // Empty sub-cube of side (1 << curShift): skip across the entire block in one DDA step!
-                if (!AdvanceBlock(origin, direction, invX, invY, invZ, moveX, moveY, moveZ,
-                        blockSize, tExit, ref cx, ref cy, ref cz, ref t, out nx, out ny, out nz))
-                    return false;
+            int oldX = cx, oldY = cy, oldZ = cz;
+            int hiX = bx + blockSize - 1, hiY = by + blockSize - 1, hiZ = bz + blockSize - 1;
+            nx = 0; ny = 0; nz = 0;
+            if (tx <= tNextC) { cx = posX != 0 ? bx + blockSize : bx - 1; nx = nStepX; }
+            else if (moveX) cx = FastReconcile(bx, hiX, ox, dx, invX, t);
 
-                break;
+            if (ty <= tNextC) { cy = posY != 0 ? by + blockSize : by - 1; if (nx == 0) ny = nStepY; }
+            else if (moveY) cy = FastReconcile(by, hiY, oy, dy, invY, t);
+
+            if (tz <= tNextC) { cz = posZ != 0 ? bz + blockSize : bz - 1; if (nx == 0 && ny == 0) nz = nStepZ; }
+            else if (moveZ) cz = FastReconcile(bz, hiZ, oz, dz, invZ, t);
+
+            if ((uint)(cx | cy | cz) >= uSide) return false;
+
+            uint cDiff = (uint)((oldX ^ cx) | (oldY ^ cy) | (oldZ ^ cz));
+            if ((cDiff >> (curShift + 2)) != 0u)
+            {
+                int ascend = ((31 - Tree64BitOps.LeadingZeroCount(cDiff)) - curShift) >> 1;
+                depth -= ascend;
+                curShift += ascend << 1;
+                curNodeIdx = Unsafe.Add(ref stackRef, (nuint)(uint)depth);
+                ReadNodeMasksUnchecked(ref dataRef, curNodeIdx, out curChildMask, out curLeafMask);
             }
         }
 
         return false;
     }
 
+    // Inline 1-ULP slab reconciliation (no while-loops on hot path; cold loop only if >1 cell drift).
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool AdvanceBlock(
-        Vector3 origin,
-        Vector3 direction,
-        float invX,
-        float invY,
-        float invZ,
-        bool moveX,
-        bool moveY,
-        bool moveZ,
-        int blockSize,
-        float tExit,
-        ref int cx,
-        ref int cy,
-        ref int cz,
-        ref float t,
-        out sbyte nx,
-        out sbyte ny,
-        out sbyte nz)
+    private static int FastReconcile(int lower, int hi, float origin, float dir, float invDir, float t)
     {
-        int alignMask = ~(blockSize - 1);
-        int bx = cx & alignMask;
-        int by = cy & alignMask;
-        int bz = cz & alignMask;
-
-        float tx = moveX ? ((direction.X > 0f ? bx + blockSize : bx) - origin.X) * invX : float.PositiveInfinity;
-        float ty = moveY ? ((direction.Y > 0f ? by + blockSize : by) - origin.Y) * invY : float.PositiveInfinity;
-        float tz = moveZ ? ((direction.Z > 0f ? bz + blockSize : bz) - origin.Z) * invZ : float.PositiveInfinity;
-
-        float tNext = Math.Min(tx, Math.Min(ty, tz));
-        nx = 0; ny = 0; nz = 0;
-        if (tNext >= tExit)
-            return false;
-
-        t = Math.Max(t, tNext);
-
-        bool stepX = moveX && tx <= tNext;
-        bool stepY = moveY && ty <= tNext;
-        bool stepZ = moveZ && tz <= tNext;
-
-        if (stepX)
-        {
-            cx = direction.X > 0f ? bx + blockSize : bx - 1;
-            nx = direction.X > 0f ? (sbyte)-1 : (sbyte)1;
-        }
-        else if (blockSize > 1 && moveX)
-        {
-            cx = ReconcileOwnedCell(bx, blockSize, origin.X, direction.X, invX, t);
-        }
-
-        if (stepY)
-        {
-            cy = direction.Y > 0f ? by + blockSize : by - 1;
-            if (nx == 0) ny = direction.Y > 0f ? (sbyte)-1 : (sbyte)1;
-        }
-        else if (blockSize > 1 && moveY)
-        {
-            cy = ReconcileOwnedCell(by, blockSize, origin.Y, direction.Y, invY, t);
-        }
-
-        if (stepZ)
-        {
-            cz = direction.Z > 0f ? bz + blockSize : bz - 1;
-            if (nx == 0 && ny == 0) nz = direction.Z > 0f ? (sbyte)-1 : (sbyte)1;
-        }
-        else if (blockSize > 1 && moveZ)
-        {
-            cz = ReconcileOwnedCell(bz, blockSize, origin.Z, direction.Z, invZ, t);
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Resolves the cell in <c>[lower, lower + size - 1]</c> whose monotone slab <c>[enter, leave)</c>
-    /// under <c>(plane - origin) * invDir</c> contains <paramref name="t"/>, avoiding 1-ULP <c>origin + dir * t</c> floor drift.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ReconcileOwnedCell(int lower, int size, float origin, float dir, float invDir, float t)
-    {
-        int hi = lower + size - 1;
         int c = ClampInt((int)MathF.Floor(origin + dir * t), lower, hi);
         if (dir > 0f)
         {
-            while (c < hi && ((c + 1) - origin) * invDir <= t) c++;
-            while (c > lower && (c - origin) * invDir > t) c--;
+            if (c < hi && ((c + 1) - origin) * invDir <= t) return ReconcileSlowPos(c + 1, hi, origin, invDir, t);
+            if (c > lower && (c - origin) * invDir > t) return ReconcileSlowNegBound(c - 1, lower, origin, invDir, t);
         }
         else
         {
-            while (c > lower && (c - origin) * invDir <= t) c--;
-            while (c < hi && ((c + 1) - origin) * invDir > t) c++;
+            if (c > lower && (c - origin) * invDir <= t) return ReconcileSlowNeg(c - 1, lower, origin, invDir, t);
+            if (c < hi && ((c + 1) - origin) * invDir > t) return ReconcileSlowPosBound(c + 1, hi, origin, invDir, t);
         }
         return c;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int EntryCoord(float pos, float dir, int side)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReconcileSlowPos(int c, int hi, float origin, float invDir, float t)
     {
-        float fl = MathF.Floor(pos);
-        int c = (int)fl;
-        if (dir < 0f && pos == fl)
-            c--;
-        return ClampInt(c, 0, side - 1);
+        while (c < hi && ((c + 1) - origin) * invDir <= t) c++;
+        return c;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReconcileSlowNegBound(int c, int lower, float origin, float invDir, float t)
+    {
+        while (c > lower && (c - origin) * invDir > t) c--;
+        return c;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReconcileSlowNeg(int c, int lower, float origin, float invDir, float t)
+    {
+        while (c > lower && (c - origin) * invDir <= t) c--;
+        return c;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReconcileSlowPosBound(int c, int hi, float origin, float invDir, float t)
+    {
+        while (c < hi && ((c + 1) - origin) * invDir > t) c++;
+        return c;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ClampInt(int val, int min, int max) =>
         val < min ? min : (val > max ? max : val);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IntersectAabb(
-        Vector3 o,
-        Vector3 d,
-        float side,
-        out float enter,
-        out float leave,
-        out sbyte nx,
-        out sbyte ny,
-        out sbyte nz)
-    {
-        enter = -1e30f;
-        leave = 1e30f;
-        nx = 0; ny = 0; nz = 0;
-
-        if (!SlabAxis(o.X, d.X, side, 0, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
-        if (!SlabAxis(o.Y, d.Y, side, 1, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
-        if (!SlabAxis(o.Z, d.Z, side, 2, ref enter, ref leave, ref nx, ref ny, ref nz)) return false;
-
-        return leave > Math.Max(enter, 0f);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool SlabAxis(
-        float o,
-        float d,
-        float hi,
-        int axis,
-        ref float enter,
-        ref float leave,
-        ref sbyte nx,
-        ref sbyte ny,
-        ref sbyte nz)
-    {
-        if (Math.Abs(d) < 1e-20f)
-            return o >= 0f && o < hi;
-
-        float inv = 1f / d;
-        float a = (0f - o) * inv;
-        float b = (hi - o) * inv;
-        float nearT = Math.Min(a, b);
-        float farT = Math.Max(a, b);
-        if (nearT > enter)
-        {
-            enter = nearT;
-            nx = 0; ny = 0; nz = 0;
-            sbyte s = d > 0f ? (sbyte)-1 : (sbyte)1;
-            if (axis == 0) nx = s;
-            else if (axis == 1) ny = s;
-            else nz = s;
-        }
-        if (farT < leave)
-            leave = farT;
-        return true;
-    }
 }

@@ -176,7 +176,7 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
             Tree64ThrowHelper.ThrowSpanUninitialized();
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
-        return Tree64Codec<T>.Raycast(_data, _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
+        return Tree64Codec<T>.Raycast(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
     }
 }
 
