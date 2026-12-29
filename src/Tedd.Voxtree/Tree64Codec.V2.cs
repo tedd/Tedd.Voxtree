@@ -979,6 +979,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             if (sameCount >= 3)
             {
+#if NET10_0_OR_GREATER
+                if (!writeLod && Sse41.IsSupported)
+                {
+                    ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+                    GetTreeBatchCoherentSimd4V2(ref dataRef, rootShift, leafNodesOffset, ref valBase,
+                        ref xRef, ref yRef, ref zRef, ref dstRef, uLen);
+                    return;
+                }
+#endif
                 if (writeLod)
                     GetTreeBatchCoherentV2<WriteLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
                         ref xRef, ref yRef, ref zRef, ref dstRef, ref lodRef, uLen);
@@ -1008,6 +1017,112 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (writeLod) Unsafe.Add(ref lodRef, i) = lod;
         }
     }
+
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void GetTreeBatchCoherentSimd4V2(
+        ref byte dataRef, int rootShift, uint leafNodesOffset, ref T valBase,
+        ref int xRef, ref int yRef, ref int zRef, ref T dstRef, nuint len)
+    {
+        ref T cachedVals = ref valBase;
+        ulong cachedMask = 0UL;
+        T cachedUniform = default;
+        CoherentBrickMissState miss = default;
+
+        ref uint uxRef = ref Unsafe.As<int, uint>(ref xRef);
+        ref uint uyRef = ref Unsafe.As<int, uint>(ref yRef);
+        ref uint uzRef = ref Unsafe.As<int, uint>(ref zRef);
+        Vector128<uint> vThree = Vector128.Create(3u);
+        Vector128<uint> vSeqZ = Vector128.Create(0u, 1u, 2u, 3u);
+        Vector128<uint> vCX = Vector128.Create(uint.MaxValue);
+        Vector128<uint> vCY = Vector128<uint>.Zero;
+        Vector128<uint> vCZ = Vector128<uint>.Zero;
+        Vector128<uint> vCmpMask = Vector128.Create(~3u);
+
+        nuint i = 0;
+        nuint limit4 = len - 3;
+        while (i < limit4)
+        {
+            Vector128<uint> vx = Vector128.LoadUnsafe(ref uxRef, i);
+            Vector128<uint> vy = Vector128.LoadUnsafe(ref uyRef, i);
+            Vector128<uint> vz = Vector128.LoadUnsafe(ref uzRef, i);
+
+            Vector128<uint> diff = ((vx ^ vCX) | (vy ^ vCY) | (vz ^ vCZ)) & vCmpMask;
+            if (!Sse41.TestZ(diff, diff))
+            {
+                uint x0 = vx.GetElement(0), y0 = vy.GetElement(0), z0 = vz.GetElement(0);
+                T v0 = ResolveCoherentMissV2(ref dataRef, ref valBase, rootShift, leafNodesOffset, x0, y0, z0, ref miss);
+                cachedMask = miss.LeafMask;
+                vCX = Vector128.Create(x0);
+                vCY = Vector128.Create(y0);
+                vCZ = Vector128.Create(z0);
+                if (cachedMask != 0UL)
+                {
+                    cachedVals = ref Unsafe.Add(ref valBase, (nuint)miss.FirstVal);
+                    vCmpMask = Vector128.Create(~3u);
+                }
+                else
+                {
+                    cachedUniform = miss.UniformVal;
+                    vCmpMask = Vector128.Create(miss.Lod > 0 ? miss.CoarseMask : ~3u);
+                }
+
+                diff = ((vx ^ vCX) | (vy ^ vCY) | (vz ^ vCZ)) & vCmpMask;
+                if (!Sse41.TestZ(diff, diff))
+                {
+                    Unsafe.Add(ref dstRef, i) = v0;
+                    i++;
+                    continue;
+                }
+            }
+
+            if (cachedMask == 0UL)
+            {
+                WriteUniform4(ref dstRef, i, cachedUniform);
+            }
+            else
+            {
+                Vector128<uint> seqDiff = (vx ^ Sse2.Shuffle(vx, 0)) | (vy ^ Sse2.Shuffle(vy, 0)) | ((vz & vThree) ^ vSeqZ);
+                if (Sse41.TestZ(seqDiff, seqDiff))
+                {
+                    int lb0 = (int)(((vx.GetElement(0) & 3u) << 4) | ((vy.GetElement(0) & 3u) << 2));
+                    if (cachedMask == ulong.MaxValue)
+                    {
+                        CopyContiguous4(ref cachedVals, (nuint)(uint)lb0, ref dstRef, i);
+                    }
+                    else
+                    {
+                        uint nib = (uint)((cachedMask >> lb0) & 0xFu);
+                        if (nib == 0u)
+                            WriteUniform4(ref dstRef, i, default);
+                        else
+                        {
+                            nuint rank = (nuint)(uint)Tree64BitOps.PopCountPrefix(cachedMask, lb0);
+                            if (nib == 0xFu)
+                                CopyContiguous4(ref cachedVals, rank, ref dstRef, i);
+                            else
+                                WritePartialNibble4(ref cachedVals, rank, nib, ref dstRef, i);
+                        }
+                    }
+                }
+                else
+                {
+                    WriteLeaf4NonSeq(ref cachedVals, cachedMask, ref uxRef, ref uyRef, ref uzRef, ref dstRef, i);
+                }
+            }
+            i += 4;
+        }
+
+        if (i < len)
+        {
+            int dummyLod = 0;
+            uint valuesOffset = (uint)Unsafe.ByteOffset(ref dataRef, ref Unsafe.As<T, byte>(ref valBase));
+            GetTreeBatchCoherentV2<NoLodPolicy>(ref dataRef, rootShift, leafNodesOffset, valuesOffset,
+                ref Unsafe.Add(ref xRef, i), ref Unsafe.Add(ref yRef, i), ref Unsafe.Add(ref zRef, i),
+                ref Unsafe.Add(ref dstRef, i), ref dummyLod, len - i);
+        }
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void GetTreeBatchCoherentV2<TLod>(
