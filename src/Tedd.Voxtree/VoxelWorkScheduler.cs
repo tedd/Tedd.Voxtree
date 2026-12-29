@@ -253,6 +253,24 @@ internal static unsafe class VoxelWorkScheduler
 
         ExecuteCore(itemCount, concurrency, profile, body: null, fnPtr: fnPtr, managedState: managedState, state: nativeState);
     }
+#else
+    /// <summary>
+    /// Zero-allocation cached-delegate dispatch over unmanaged caller state and an optional GC-tracked object on netstandard2.1.
+    /// </summary>
+    internal static void Execute(int itemCount, VoxelWorkProfile profile,
+        Action<object?, nint, int> statefulBody, object? managedState, nint nativeState)
+    {
+        if (itemCount <= 0) return;
+
+        int concurrency = ComputeTargetConcurrency(itemCount, profile);
+        if (concurrency <= 1)
+        {
+            for (int i = 0; i < itemCount; i++) statefulBody(managedState, nativeState, i);
+            return;
+        }
+
+        ExecuteCore(itemCount, concurrency, profile, body: null, fnPtr: statefulBody, managedState: managedState, state: nativeState);
+    }
 #endif
 
     private static void ExecuteCore(int itemCount, int concurrency, VoxelWorkProfile profile,
@@ -260,7 +278,7 @@ internal static unsafe class VoxelWorkScheduler
 #if NET10_0_OR_GREATER
         delegate*<object?, nint, int, void> fnPtr,
 #else
-        void* fnPtr,
+        Action<object?, nint, int>? fnPtr,
 #endif
         object? managedState,
         IntPtr state)
@@ -333,18 +351,16 @@ internal static unsafe class VoxelWorkScheduler
 #if NET10_0_OR_GREATER
         delegate*<object?, nint, int, void> fnPtr,
 #else
-        void* fnPtr,
+        Action<object?, nint, int>? fnPtr,
 #endif
         object? managedState,
         IntPtr state)
     {
-#if NET10_0_OR_GREATER
         if (fnPtr != null)
         {
             for (int i = 0; i < itemCount; i++) fnPtr(managedState, state, i);
             return;
         }
-#endif
         for (int i = 0; i < itemCount; i++) body!(i);
     }
 
@@ -525,9 +541,11 @@ internal static unsafe class VoxelWorkScheduler
         var body = job.Body;
 #if NET10_0_OR_GREATER
         delegate*<object?, nint, int, void> fnPtr = job.FnPtr;
+#else
+        Action<object?, nint, int>? fnPtr = job.FnPtr;
+#endif
         object? managedState = job.ManagedState;
         nint state = job.State;
-#endif
         try
         {
             while (Volatile.Read(ref job.Aborted.Value) == 0)
@@ -535,12 +553,8 @@ internal static unsafe class VoxelWorkScheduler
                 int index = Interlocked.Increment(ref job.NextIndex.Value) - 1;
                 if (index >= count)
                     return;
-#if NET10_0_OR_GREATER
                 if (fnPtr != null) fnPtr(managedState, state, index);
                 else body!(index);
-#else
-                body!(index);
-#endif
             }
         }
         catch (Exception ex)
@@ -554,7 +568,7 @@ internal static unsafe class VoxelWorkScheduler
 #if NET10_0_OR_GREATER
         delegate*<object?, nint, int, void> fnPtr,
 #else
-        void* fnPtr,
+        Action<object?, nint, int>? fnPtr,
 #endif
         object? managedState,
         IntPtr state)
@@ -615,9 +629,11 @@ internal static unsafe class VoxelWorkScheduler
         private readonly Action<int>? _body;
 #if NET10_0_OR_GREATER
         private readonly delegate*<object?, nint, int, void> _fnPtr;
+#else
+        private readonly Action<object?, nint, int>? _fnPtr;
+#endif
         private readonly object? _managedState;
         private readonly nint _state;
-#endif
         public readonly CountdownEvent Done;
         public int Next;
         public Exception? Error;
@@ -626,30 +642,24 @@ internal static unsafe class VoxelWorkScheduler
 #if NET10_0_OR_GREATER
             delegate*<object?, nint, int, void> fnPtr,
 #else
-            void* fnPtr,
+            Action<object?, nint, int>? fnPtr,
 #endif
             object? managedState,
             IntPtr state, CountdownEvent done)
         {
             Count = count;
             _body = body;
-#if NET10_0_OR_GREATER
             _fnPtr = fnPtr;
             _managedState = managedState;
             _state = state;
-#endif
             Done = done;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Invoke(int index)
         {
-#if NET10_0_OR_GREATER
             if (_fnPtr != null) _fnPtr(_managedState, _state, index);
             else _body!(index);
-#else
-            _body!(index);
-#endif
         }
     }
 
@@ -820,9 +830,11 @@ internal static unsafe class VoxelWorkScheduler
         public Action<int>? Body;
 #if NET10_0_OR_GREATER
         public delegate*<object?, nint, int, void> FnPtr;
+#else
+        public Action<object?, nint, int>? FnPtr;
+#endif
         public object? ManagedState;
         public nint State;
-#endif
         public long DispatchTimestamp;
         public Exception? Exception;
         public PaddedInt NextIndex;
@@ -833,7 +845,7 @@ internal static unsafe class VoxelWorkScheduler
 #if NET10_0_OR_GREATER
             delegate*<object?, nint, int, void> fnPtr,
 #else
-            void* fnPtr,
+            Action<object?, nint, int>? fnPtr,
 #endif
             object? managedState,
             IntPtr state)
@@ -843,11 +855,9 @@ internal static unsafe class VoxelWorkScheduler
             HelperCount = helperCount;
             TrackWakeStats = trackWakeStats;
             Body = body;
-#if NET10_0_OR_GREATER
             FnPtr = fnPtr;
             ManagedState = managedState;
             State = state;
-#endif
             DispatchTimestamp = trackWakeStats ? Stopwatch.GetTimestamp() : 0;
             NextIndex.Value = 0;
             Aborted.Value = 0;
@@ -859,11 +869,9 @@ internal static unsafe class VoxelWorkScheduler
         {
             Body = null;
             Exception = null;
-#if NET10_0_OR_GREATER
             FnPtr = null;
             ManagedState = null;
             State = 0;
-#endif
         }
     }
 }

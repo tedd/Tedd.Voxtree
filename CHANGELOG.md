@@ -2,6 +2,37 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.4.0
+
+### Added
+
+- **Parallel top-down `Tree64` builders & fast-path sampler (`BuildTopDownParallel`, `ITree64FastSampler<T>`):**
+  Added `BuildTopDownParallel` and `TryBuildTopDownParallel` (by-value sampler copies and `Func<TSampler>` factory overloads) plus `ITree64FastSampler<T>` (`TryClassifySubcube` O(1) subtree pruning + pre-compacted `ClassifyNodeCompact`) via `BuildTopDownFast*` and `TryBuildTopDownFast*` (**7.42×** / **6.66×** faster 64³ builds, 0 B/op).
+- **Batched & coherent `Tree64` queries (`GetBatch`, `CopyRegion`, `RaycastBatch`):**
+  Added `GetBatch` (adaptive same-brick leaf cache + 4-way interleaved traversal), AABB-pruned sparse `CopyRegion` (**6.01×** faster), and `RaycastBatch` in both AoS (`Vector3`) and SoA (`float` lanes) forms with 8-wide AVX2 ray-AABB slab pre-culling and parallel chunking (**3.86×** AoS / **2.88×** SoA, 0 B/op) across `Tree64`, `Tree64<T>`, `Tree64Span`, and `Tree64Span<T>`.
+- **Execution options, reusable scratch, outer-parallel `ConvertBatch` & zero-alloc `TryToOctree`:**
+  Added `Tree64BuildOptions` (`MaxDegreeOfParallelism`, `FormatVersion`), caller-owned `Tree64ConverterScratch<T>`, outer-parallel `Tree64FullConverter.ConvertBatch` / `Tree64ShellConverter.ConvertBatch` (**2.75×** / **2.09×** faster across 16×64³ chunks with **-8.42 MB/op** / **-2.89 MB/op** fewer allocations), and zero-allocation `TryToOctree` (**1.21×** faster, 194 KB → **0 B/op**).
+- **Trusted & zero-copy buffer wrappers (`CreateTrusted`, `FromTrustedBuffer`, `FromTrustedMemory`):**
+  Added O(1) header-only `Tree64Span<T>.CreateTrusted` / `TryCreateTrusted` (**66.63×** faster single-shot lookups) and zero-validation, zero-copy `Tree64<T>.FromTrustedBuffer(byte[])`, `FromTrustedMemory(ReadOnlyMemory<byte>)`, and `FromTrustedEncoded` (**308.02×** faster, 561.6 KB → 128 B/op) backed by dual `byte[]` / `ReadOnlyMemory<byte>` snapshots.
+- **Brick-native dense layout (`DenseVoxelLayout.Brick4x4x4`, `Brick4x4x4Layout`):**
+  Added `DenseVoxelLayout.Brick4x4x4 = 7` storing each 4×4×4 leaf contiguously in exact `Tree64Node` bit order (`((x & 3) << 4) | ((y & 3) << 2) | (z & 3)`), wired across `DenseVoxel`, `Octree`, `Octree<T>`, and zero-transpose AVX2 `Tree64` `Build` / `BuildShell` / `CopyTo` kernels (**1.61×** `CopyTo`, **1.19×** `Build`, 0 B/op).
+- **Incremental `Tree64` updates (`WithVoxel`, `WithBrick4x4x4`, `MutableTree64<T>` / `MutableTree64`):**
+  Added O(depth) surgical cloning `WithVoxel` and `WithBrick4x4x4` with a single-copy direct-splice fast path for in-place mixed-leaf edits (**3.90×** faster, -139.7 KB/op), plus `MutableTree64<T>` / `MutableTree64` maintaining a `Brick4x4x4` grid with a `ulong[]` dirty-brick bitmap and single-pass direct parallel `Flush()` / `TryFlush()` (**4.19×** faster than parallel `TryBuild` on 16 edits, **0 B/op** across all targets including `netstandard2.1`).
+- **Opt-in Binary Format v2 (`Tree64FormatVersion.V2`):**
+  Added cache-line-aligned Binary Format v2 with a 32-byte header, 32-byte `Tree64InternalNodeV2` (2 per 64 B cache line, zero splits), 16-byte `Tree64LeafNodeV2` (4 per 64 B cache line, ~31% smaller node buffer), 16-byte-aligned values, and a monotonic-cursor linear validator (**1.83×** faster `IsWellFormed`, 0 B/op). Format v1 remains the default; all readers, writers, converters, and `MutableTree64` auto-dispatch transparently on v1 and v2 headers (`EncodingVersion`, `InternalNodeCount`, `LeafNodeCount`).
+
+### Performance
+
+- **13-pass core `Tree64` & Octree/Dense converter optimizations (`dc17dc7..8b578ad`):**
+  Cached `Tree64` snapshot metadata with cold `[DoesNotReturn]` throw helpers and BMI2 `BZHI` lookups; added positive-octant mirrored `Raycast` with `Vector128` `vdivps`, O(1) `LZCNT` LCA ascent, and incremental leaf/dense DDA (**3.02×** dense / **2.53×** tree); split `BuildLeafTopDown` with `[SkipLocalsInit]` and fast coarse-LOD builds (**19.99×**); replaced recursive `IsWellFormed` with an iterative O(1)-range 64-bit bitset validator (**14.64×**); added vectorized zero-clear layout-specialized parallel `CopyTo` with AVX2/SSE2 4×4×4 transposes (**44.53×** Dense at ~95 GB/s, **19.45×** ZYX, **18.41×** Morton, **18.28×** Linear); fused direct `Tree64 → Octree v2` with depth-2 last-L3 parallelism (**7.91×** wall / **9.60×** cycles); and expanded parallel Octree/Dense converters to 32-task even / 8-task odd partitioning with parallel Pass 3 finalization, fused rolling-plane 26-connected erosion, inlined SIMD-12 leaf compaction, and trusted LEB128 decoding (**1.27×–2.42×** additional speedup on top of 3.3.0; 29/29 scenarios faster, 0 regressions).
+- **Zero-allocation `netstandard2.1` parallel dispatch:**
+  Added cached stateful delegate dispatch on `VoxelWorkScheduler` for `netstandard2.1` (`net8.0`), eliminating per-flush closure allocations in `MutableTree64.TryFlush`.
+
+### Compatibility
+
+- 100% backward compatible with all existing `Octree`, `OctreeChunk`, `OctreeWorld`, `WorldEntity`, and `Tree64` Format v1 APIs and serialized formats. Note: `Enum.GetValues<DenseVoxelLayout>().Distinct()` now yields 8 distinct layouts (including `Brick4x4x4`).
+- Verified with **1,575 / 1,575** passing tests across `net11.0` (526), `net10.0` (525), and `net8.0` / `netstandard2.1` (524) with 0 warnings and 0 errors in `Tedd.Voxtree`.
+
 ## 3.3.0
 
 ### Added

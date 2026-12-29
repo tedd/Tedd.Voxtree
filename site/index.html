@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#f7faf9" />
     <meta
       name="description"
-      content="Sparse voxel octrees for .NET with L3-cache-domain-aware adaptive parallelism, AVX2/SIMD scans and conversions, lock-free SeqLock world reads, deferred point edits, and zero-copy query paths."
+      content="Sparse voxel octrees and GPU-ready Tree64 64-trees (Format v1/v2) for .NET with L3-aware adaptive parallelism, AVX2 raycasting and conversions, Brick4x4x4 dense layout, incremental MutableTree64 updates, lock-free SeqLock world reads, and zero-copy query paths."
     />
     <meta
       property="og:title"
@@ -14,7 +14,7 @@
     />
     <meta
       property="og:description"
-      content="Use sparse voxel trees, SIMD-enabled scans, independent channels, immutable publication, and caller-owned buffers in read-heavy game systems."
+      content="Use sparse voxel octrees and cache-line-aligned Tree64 64-trees with AVX2 raycasting, direct GPU buffer converters, incremental updates, and caller-owned buffers in read-heavy game systems."
     />
     <meta property="og:type" content="website" />
     <title>Tedd.Voxtree — explicit voxel storage for .NET</title>
@@ -51,16 +51,16 @@
       <section class="hero" id="top">
         <div class="hero-grid" aria-hidden="true"></div>
         <div class="hero-copy">
-          <p class="eyebrow"><span></span> Voxel octree storage for .NET</p>
+          <p class="eyebrow"><span></span> Voxel octrees &amp; GPU Tree64 for .NET</p>
           <h1>Encode voxel data.<br />Query it <em>in place.</em></h1>
           <p class="lede">
-            Tedd.Voxtree encodes one cubic voxel channel as a versioned,
-            contiguous byte sequence. Build from z-fastest linear input or
-            Morton Encoding (also known as the <strong>Z-order curve</strong> or
-            Lebesgue curve), then query owned or caller-managed storage without
-            expanding the tree first. Group independent channels in immutable
-            chunks, then place them in bounded sparse regions or signed 64-bit
-            streamed worlds.
+            Tedd.Voxtree encodes cubic voxel channels as compact versioned
+            <strong>Octrees</strong> and cache-line-aligned <strong>Tree64</strong>
+            64-trees (Format v1 &amp; v2) for real-time CPU/GPU ray-tracing.
+            Build from linear, Morton, or native <code>Brick4x4x4</code> buffers,
+            stream directly into mapped GPU buffers with zero allocations, apply
+            incremental dirty-brick edits, and scale across multi-channel chunks
+            and unbounded signed 64-bit streamed worlds.
           </p>
           <div class="hero-actions">
             <a
@@ -154,20 +154,20 @@
 
       <section class="proof-strip" aria-label="Technical characteristics">
         <p>
+          <strong>Tree64 GPU 64-trees (v1 &amp; v2)</strong
+          ><span>4×4×4 bitmask trees, 32 B/16 B cache-line-aligned v2 nodes, AVX2 <code>RaycastBatch</code>, and direct Vulkan SSBO streaming</span>
+        </p>
+        <p>
           <strong>L3-aware adaptive parallelism</strong
-          ><span>Discovers L3 domains, confines shards to last L3, and widens dynamically under load</span>
+          ><span>Discovers L3 domains, confines shards to last L3, and scales across physical cores for builds, converts, and batches</span>
         </p>
         <p>
-          <strong>AVX2 &amp; Vector128 pipelines</strong
-          ><span>Vectorized point reads, decode, masked counts, and 100+ GB/s layout conversions</span>
+          <strong>Zero-copy &amp; trusted views</strong
+          ><span><code>CreateTrusted</code>, <code>FromTrustedBuffer</code>/<code>Memory</code>, caller-buffer builds, and 0 B warm-path queries</span>
         </p>
         <p>
-          <strong>Zero-copy / allocation-free</strong
-          ><span>Borrowed lookup, caller-buffer builds, and 0 B warm-path concurrent world reads</span>
-        </p>
-        <p>
-          <strong>Scalable concurrent worlds</strong
-          ><span>Single-load SeqLock reads, direct-mapped caches, and lock-free flat-table deferred stores</span>
+          <strong>Incremental edits &amp; worlds</strong
+          ><span>Dirty-brick <code>MutableTree64</code>, O(depth) <code>WithVoxel</code>, SeqLock <code>OctreeWorld</code>, and flat-table deferred stores</span>
         </p>
       </section>
 
@@ -205,21 +205,23 @@
             </p>
           </article>
           <article class="spec-card reveal">
-            <p class="card-kicker">Morton indexing</p>
-            <h3><code>DenseVoxelLayout.Morton</code></h3>
+            <p class="card-kicker">Morton &amp; Brick4x4x4 indexing</p>
+            <h3><code>Morton</code> &amp; <code>Brick4x4x4</code></h3>
             <p>
-              Morton encoding maps three-dimensional coordinates to a
-              one-dimensional index by interleaving coordinate bits. Conversion
-              writes to caller-provided spans.
+              <code>DenseVoxelLayout.Morton</code> interleaves coordinate bits
+              for 3D cache locality, while <code>Brick4x4x4</code> stores each
+              4×4×4 leaf contiguously in exact <code>Tree64Node</code> bit order
+              for zero-transpose AVX2 builds and decodes.
             </p>
           </article>
           <article class="spec-card reveal">
             <p class="card-kicker">Encoded representation</p>
-            <h3>One contiguous byte sequence</h3>
+            <h3>Pointer-free Octree &amp; Tree64</h3>
             <p>
-              Uniform regions collapse to value leaves. If a tree would not be
-              smaller, the encoder selects a dense payload. The format contains
-              offsets and no process-local pointers.
+              Uniform regions collapse to value leaves in one contiguous buffer.
+              <code>Tree64</code> adds 64-bit occupancy bitmasks and opt-in
+              Format v2 (32 B internal + 16 B leaf nodes, ~31% smaller node
+              tables with zero 64 B cache-line splits).
             </p>
           </article>
         </div>
@@ -311,8 +313,35 @@
         <div class="feature-grid">
           <article class="feature-card featured reveal">
             <span class="feature-icon">▦</span>
+            <p class="card-kicker">GPU 64-trees &amp; Format v2</p>
+            <h3>Tree64 v1/v2 with direct GPU streaming</h3>
+            <p>
+              <code>Tree64&lt;T&gt;</code> and <code>Tree64Span&lt;T&gt;</code> pack
+              4×4×4 bitmask nodes directly into caller-owned
+              <code>Span&lt;uint&gt;</code> buffers via
+              <code>Tree64FullConverter</code>, <code>Tree64ShellConverter</code>
+              (6/26-connected AVX2 shell culling), outer-parallel
+              <code>ConvertBatch</code>, and opt-in cache-line-aligned
+              <code>Tree64FormatVersion.V2</code>.
+            </p>
+          </article>
+          <article class="feature-card reveal">
+            <span class="feature-icon">⚡</span>
+            <p class="card-kicker">Batched raycast &amp; live edits</p>
+            <h3>AVX2 RaycastBatch &amp; MutableTree64</h3>
+            <p>
+              Shoot coherent or arbitrary ray batches with 8-wide AVX2 AABB
+              pre-culling (<code>RaycastBatch</code> AoS/SoA), extract sub-boxes
+              with <code>CopyRegion</code>, build procedurally via
+              <code>BuildTopDownFastParallel</code>, or stream dirty-brick edits
+              with zero allocations through <code>MutableTree64&lt;T&gt;</code>
+              and O(depth) <code>WithVoxel</code>.
+            </p>
+          </article>
+          <article class="feature-card reveal">
+            <span class="feature-icon">▦</span>
             <p class="card-kicker">Sparse voxel encoding</p>
-            <h3>Sparse voxel tree with a dense fallback</h3>
+            <h3>Sparse octree with a dense fallback</h3>
             <p>
               Uniform octants become value leaves in one pointer-free byte
               sequence. When tree encoding would not be smaller, the encoder
@@ -424,26 +453,196 @@
       <section class="benchmarks section-shell" id="benchmarks" aria-labelledby="benchmark-title">
         <div class="section-intro reveal">
           <div>
-            <p class="eyebrow">Benchmarks · Tedd.Voxtree 3.2.0</p>
-            <h2 id="benchmark-title">Up to 78.1× confirmatory (117× quiet-host) with L3-aware parallelism, incremental patching, and AVX2.</h2>
+            <p class="eyebrow">Benchmarks · Tedd.Voxtree 3.4.0</p>
+            <h2 id="benchmark-title">Up to 308× on trusted zero-copy APIs, 44.5× on Tree64 GPU decodes, and 78.1× on Octree worlds.</h2>
           </div>
           <p>
             Fresh-process DotNetLab confirmatory benchmarks (10 randomized blocks,
             Ryzen 9 5950X 16C/32T dual-CCD, .NET 11.0.1 Release,
-            <code>affinity_mode: "none"</code>) comparing clean baseline
-            <code>3.0.1</code> against <code>3.2.0</code> across all 26 workloads
-            with zero regressions (every row <code>p ≤ 0.0037</code>).
+            <code>affinity_mode: "none"</code>, independent oracles on every
+            scenario) covering both the <code>3.4.0</code> Tree64 engine / public
+            APIs and the <code>3.2.0</code> Octree/World suite with zero
+            regressions.
           </p>
         </div>
 
         <div class="benchmark-table-wide">
           <table>
-            <caption>Tedd.Voxtree 3.0.1 vs. 3.2.0 · Confirmatory fresh-process suite (10 blocks)</caption>
+            <caption>Tedd.Voxtree 3.4.0 · Tree64 core optimizations &amp; high-throughput public APIs (10 confirmatory blocks)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Workload</th>
+                <th scope="col">Baseline mean</th>
+                <th scope="col">3.4.0 mean</th>
+                <th scope="col">Alloc Δ / op</th>
+                <th scope="col">Speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row"><code>Tree64.FromTrustedBuffer</code> vs <code>FromEncoded</code> (64³, zero-copy)</th>
+                <td>88.8 µs</td>
+                <td>288.3 ns</td>
+                <td>-99.98% (-561.4 KB)</td>
+                <td class="highlight">308.02×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64Span.CreateTrusted</code> + <code>Get</code> vs <code>new Tree64Span</code> (64³)</th>
+                <td>13.0 µs</td>
+                <td>195.6 ns</td>
+                <td>0 B</td>
+                <td class="highlight">66.63×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.CopyTo</code> Dense (64³, ~95 GB/s vs 3.3.0)</th>
+                <td>491.4 µs</td>
+                <td>11.0 µs</td>
+                <td>0 B</td>
+                <td class="highlight">44.53×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.Build</code> coarse LOD (64³, vs 3.3.0)</th>
+                <td>1.761 ms</td>
+                <td>88.1 µs</td>
+                <td>0 B</td>
+                <td class="highlight">19.99×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.CopyTo</code> LinearZYX / Morton / Linear (64³, AVX2/SSE2 vs 3.3.0)</th>
+                <td>658.8–779.1 µs</td>
+                <td>36.0–40.1 µs</td>
+                <td>0 B</td>
+                <td class="highlight">18.28–19.45×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64Span.IsWellFormed</code> (64³, iterative 64-bit bitset vs 3.3.0)</th>
+                <td>247.7 µs</td>
+                <td>16.9 µs</td>
+                <td>0 B</td>
+                <td class="highlight">14.64×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.ToOctree</code> (64³, direct v2 fusion + L3 parallel vs 3.3.0)</th>
+                <td>1.154 ms</td>
+                <td>145.8 µs</td>
+                <td>0 B</td>
+                <td class="highlight">7.91×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>BuildTopDownFastParallel</code> / <code>BuildTopDownParallel</code> (64³)</th>
+                <td>364.5–376.7 µs</td>
+                <td>49.1–56.5 µs</td>
+                <td>0 B</td>
+                <td class="highlight">6.66–7.42×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.CopyRegion</code> (16³ sub-box in 64³ vs full <code>CopyTo</code>)</th>
+                <td>42.1 µs</td>
+                <td>7.0 µs</td>
+                <td>0 B</td>
+                <td class="highlight">6.01×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>MutableTree64.TryFlush</code> (16 edits, 64³ vs parallel <code>TryBuild</code>)</th>
+                <td>57.0 µs</td>
+                <td>13.6 µs</td>
+                <td>0 B</td>
+                <td class="highlight">4.19×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.WithVoxel</code> (64³, direct-splice vs decode+rebuild)</th>
+                <td>233.7 µs</td>
+                <td>60.0 µs</td>
+                <td>-139.7 KB</td>
+                <td class="highlight">3.90×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>RaycastBatch</code> AoS / SoA (512 rays, 8-wide AVX2 AABB pre-cull)</th>
+                <td>37.6–37.7 µs</td>
+                <td>9.8–13.1 µs</td>
+                <td>0 B</td>
+                <td class="highlight">2.88–3.86×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.Raycast</code> Dense / Tree (mirrored SSE + LZCNT LCA vs 3.3.0)</th>
+                <td>8.0 / 18.8 µs</td>
+                <td>2.6 / 7.4 µs</td>
+                <td>0 B</td>
+                <td class="highlight">2.53–3.02×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64FullConverter.ConvertBatch</code> (16 × 64³ outer-parallel)</th>
+                <td>3.162 ms</td>
+                <td>1.151 ms</td>
+                <td>-93.7% (-8.42 MB)</td>
+                <td class="highlight">2.75×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Octree v1 → Tree64</code> Shell6 wide <code>uint</code> (64³, vs 3.3.0)</th>
+                <td>351.2 µs</td>
+                <td>145.0 µs</td>
+                <td>0 B</td>
+                <td class="highlight">2.42×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64ShellConverter.ConvertBatch</code> (16 × 64³ outer-parallel)</th>
+                <td>1.713 ms</td>
+                <td>820.6 µs</td>
+                <td>-93.7% (-2.89 MB)</td>
+                <td class="highlight">2.09×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Dense Morton / Linear → Tree64</code> Full <code>uint</code> (64³, vs 3.3.0)</th>
+                <td>135.0–161.8 µs</td>
+                <td>70.6–81.1 µs</td>
+                <td>0 B</td>
+                <td class="highlight">1.91–2.00×</td>
+              </tr>
+              <tr>
+                <th scope="row">Format v2 <code>IsWellFormed</code> vs Format v1 (64³, ~31% smaller nodes)</th>
+                <td>13.4 µs</td>
+                <td>7.3 µs</td>
+                <td>0 B</td>
+                <td class="highlight">1.83×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.CopyTo</code> / <code>Build</code> <code>Brick4x4x4</code> vs <code>Linear</code> (64³)</th>
+                <td>28.8 / 57.4 µs</td>
+                <td>17.9 / 48.2 µs</td>
+                <td>0 B</td>
+                <td class="highlight">1.19–1.61×</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Tree64.TryToOctree</code> vs <code>ToOctree</code> (64³)</th>
+                <td>100.0 µs</td>
+                <td>82.6 µs</td>
+                <td>-100% (-194 KB → 0 B)</td>
+                <td class="highlight">1.21×</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="benchmark-notes">
+          All 50 confirmatory <code>3.4.0</code> Tree64 scenarios (29 core
+          <code>3.3.0 → 3.4.0</code> comparisons + 21 public API &amp; Format v2
+          comparisons) validated against independent oracles with zero regressions.
+          Format v2 reduces node tables by ~31% (16 B leaves / 32 B internals, zero
+          64 B cache-line splits) while keeping Format v1 as the default.
+          <a href="benchmarks/voxtree-3.4.0.csv" download>Download 3.4.0 Tree64 confirmatory results (CSV)</a>
+        </p>
+
+        <div class="benchmark-sub">
+          <h3>Octree, Chunk &amp; World engine benchmarks (3.0.1 → 3.2.0+)</h3>
+        </div>
+
+        <div class="benchmark-table-wide">
+          <table>
+            <caption>Tedd.Voxtree 3.0.1 vs. 3.2.0+ · Octree &amp; World confirmatory suite (10 blocks)</caption>
             <thead>
               <tr>
                 <th scope="col">Workload</th>
                 <th scope="col">3.0.1 mean</th>
-                <th scope="col">3.2.0 mean</th>
+                <th scope="col">3.2.0+ mean</th>
                 <th scope="col">Alloc Δ / op</th>
                 <th scope="col">Speedup</th>
               </tr>
@@ -967,6 +1166,23 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
             >
           </div>
           <div>
+            <strong>Tree64&lt;T&gt; &amp; Tree64Span&lt;T&gt;</strong
+            ><span
+              >GPU-ready 4×4×4 64-tree snapshots (Format v1 &amp; cache-line-aligned
+              Format v2) with zero-copy <code>CreateTrusted</code> /
+              <code>FromTrustedBuffer</code> / <code>FromTrustedMemory</code>,
+              AVX2 <code>RaycastBatch</code>, and O(depth) <code>WithVoxel</code>.</span
+            >
+          </div>
+          <div>
+            <strong>MutableTree64&lt;T&gt;</strong
+            ><span
+              ><code>Brick4x4x4</code>-backed mutable grid with a dirty-brick
+              bitmap and zero-allocation <code>TryFlush</code> directly into GPU
+              staging buffers.</span
+            >
+          </div>
+          <div>
             <strong>OctreeWorld&lt;T&gt;</strong
             ><span
               >Represents a bounded sparse region, distinguishes unloaded from
@@ -1012,7 +1228,7 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
 
       <section class="final-cta">
         <div class="cta-grid" aria-hidden="true"></div>
-        <p class="eyebrow">Tedd.Voxtree 3.2</p>
+        <p class="eyebrow">Tedd.Voxtree 3.4</p>
         <h2>Start with an explicit<br /><span>storage contract.</span></h2>
         <p>
           Select the dense layout, value width, ownership model, and world

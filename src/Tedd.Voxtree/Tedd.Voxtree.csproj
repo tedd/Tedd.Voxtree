@@ -7,18 +7,18 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>3.3.0</Version>
+    <Version>3.4.0</Version>
     <PackageId>Tedd.Voxtree</PackageId>
     <Authors>Tedd Hansen</Authors>
-    <Description>Compact span-backed voxel octrees and word-aligned 64-trees (Tree64) with allocation-free queries, direct-buffer GPU/ray-tracing converters, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>
+    <Description>Compact span-backed voxel octrees and cache-line-aligned 64-trees (Tree64 v1/v2) with allocation-free batched queries, AVX2 raycasting, incremental MutableTree64 editing, Brick4x4x4 native dense layout, direct-buffer GPU converters, multi-channel chunks, and disk-backed global/LOD chunk streaming.</Description>
     <Copyright>Copyright © Tedd Hansen</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/tedd/Tedd.Voxtree</PackageProjectUrl>
     <RepositoryUrl>https://github.com/tedd/Tedd.Voxtree</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>octree;tree64;voxel;raytracing;vulkan;span;zero-allocation;performance;streaming;lod;zstandard;simd;avx2;multithreaded</PackageTags>
-    <PackageReleaseNotes>Tree64 64-tree format, hierarchical DDA raycast, and SIMD/L3-parallel Full &amp; Shell direct-buffer converters: adds word-aligned 64-tree (4x4x4) Tree64/Tree64&lt;T&gt;/Tree64Span/Tree64Span&lt;T&gt; storage and hierarchical 3D DDA raycasting for real-time CPU/GPU ray-tracing; adds Tree64FullConverter and Tree64ShellConverter (6- and 26-connected bitwise AVX2 shell erosion) converting directly from Octree/OctreeSpan (v1/v2) or dense buffers (all 7 layouts, 1/2/4/8/16-byte widths) into caller-owned Span&lt;uint&gt;/Span&lt;byte&gt; buffers (e.g., mapped Vulkan buffers) with zero intermediate copies. Optimized with DotNetLab across SIMD 4x4x4 brick building, flat 32 KiB L1D occupancy bitmaps, register-only SWAR octree decode, Vector128 masks, and L3-aware 16-column parallel conversion (6.6x-151.0x faster across 18/18 confirmatory scenarios, 50.2-98.5 us per 64^3 chunk, 0 B/op direct-buffer). 100% compatible with all existing Octree/Chunk/World APIs and serialized formats.</PackageReleaseNotes>
+    <PackageTags>octree;tree64;voxel;raytracing;vulkan;span;zero-allocation;performance;streaming;lod;zstandard;simd;avx2;multithreaded;brick4x4x4</PackageTags>
+    <PackageReleaseNotes>Tree64 high-throughput public APIs, Binary Format v2, Brick4x4x4 dense layout, MutableTree64 incremental updates, and 13-pass core Tree64 optimizations: adds BuildTopDownParallel &amp; ITree64FastSampler (up to 7.42x), GetBatch/CopyRegion/RaycastBatch AoS &amp; SoA with 8-wide AVX2 AABB culling (up to 6.01x/3.86x), Tree64BuildOptions, Tree64ConverterScratch, outer-parallel ConvertBatch (2.75x, -8.42 MB/op), zero-alloc TryToOctree, trusted zero-copy Tree64Span.CreateTrusted (66.6x) &amp; Tree64.FromTrustedBuffer/FromTrustedMemory (308x, -561 KB/op), DenseVoxelLayout.Brick4x4x4 zero-transpose AVX2 kernels (1.61x CopyTo), O(depth) WithVoxel/WithBrick4x4x4 (3.90x) &amp; dirty-brick MutableTree64 (4.19x, 0 B/op), and opt-in Binary Format v2 (32B internal + 16B leaf cache-line-aligned nodes, ~31% smaller node tables, 1.83x faster IsWellFormed). Also includes 13 core Tree64 optimization passes (44.5x CopyTo Dense, 20.0x Build LOD, 19.5x CopyTo ZYX, 14.6x IsWellFormed, 7.9x ToOctree, 3.0x Raycast, and up to 2.42x faster Octree/Dense converters). 100% backward compatible (Format v1 default); verified with 1,575/1,575 passing tests across net11.0, net10.0, and net8.0 (netstandard2.1).</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>

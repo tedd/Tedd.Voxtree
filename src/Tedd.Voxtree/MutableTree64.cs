@@ -856,6 +856,10 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
         public int ActiveCount;
     }
 
+#if !NET10_0_OR_GREATER
+    private static readonly Action<object?, nint, int> s_level6DirectBlockWorker = Level6DirectBlockWorker;
+#endif
+
     private static unsafe void Level6DirectBlockWorker(object? stateObj, nint statePtr, int blockOrder)
     {
         ref var s = ref Unsafe.AsRef<Level6DirectEmitState>((void*)statePtr);
@@ -1102,8 +1106,7 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
 #if NET10_0_OR_GREATER
                     VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorker, null, (nint)(&state));
 #else
-                    nint addr = (nint)(&state);
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, idx => Level6DirectBlockWorker(null, addr, idx));
+                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, s_level6DirectBlockWorker, null, (nint)(&state));
 #endif
                 }
                 else
