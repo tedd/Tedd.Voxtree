@@ -348,14 +348,14 @@ internal static class VoxelCodec<T> where T : unmanaged
     }
 
     internal static bool TryCopyTo(ReadOnlySpan<byte> data, int levels, StorageKind storageKind, Span<T> destination,
-        DenseVoxelLayout layout = DenseVoxelLayout.Linear) =>
+        DenseVoxelLayout layout = DenseVoxelLayout.Linear, bool trusted = false) =>
         Unsafe.SizeOf<T>() switch
         {
-            1 => GenericOctreeCodec<byte>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, byte>(destination), layout),
-            2 => GenericOctreeCodec<ushort>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, ushort>(destination), layout),
-            4 => GenericOctreeCodec<uint>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, uint>(destination), layout),
-            8 => GenericOctreeCodec<ulong>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, ulong>(destination), layout),
-            16 => GenericOctreeCodec<VoxelUInt128>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, VoxelUInt128>(destination), layout),
+            1 => GenericOctreeCodec<byte>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, byte>(destination), layout, trusted),
+            2 => GenericOctreeCodec<ushort>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, ushort>(destination), layout, trusted),
+            4 => GenericOctreeCodec<uint>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, uint>(destination), layout, trusted),
+            8 => GenericOctreeCodec<ulong>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, ulong>(destination), layout, trusted),
+            16 => GenericOctreeCodec<VoxelUInt128>.TryCopyTo(data, levels, storageKind, MemoryMarshal.Cast<T, VoxelUInt128>(destination), layout, trusted),
             _ => ThrowUnsupported<bool>()
         };
 

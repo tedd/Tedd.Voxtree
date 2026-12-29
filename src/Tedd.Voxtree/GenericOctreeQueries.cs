@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Tedd.Voxtree;
 
@@ -75,12 +76,138 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         }
         var body = data[..^1];
         var root = body.Length - data[^1];
+        if (state.Kind == QueryKind.Count && tree.Levels >= 6 &&
+            state.Box.MinX == 0 && state.Box.MinY == 0 && state.Box.MinZ == 0 &&
+            state.Box.MaxX == tree.SideLength && state.Box.MaxY == tree.SideLength && state.Box.MaxZ == tree.SideLength &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(64, VoxelWorkProfile.ComputeHeavy) > 1)
+        {
+            state.Count += CountWholeParallel64<TStorage>(body, root, tree.Levels, state.Filter);
+            return;
+        }
         if (state.Kind == QueryKind.Count || state.Kind == QueryKind.Any)
             VisitMatches<TStorage>(body, root, tree.Levels, 0, 0, 0, ref state);
         else
             Visit<TStorage>(body, root, tree.Levels, 0, 0, 0, ref state);
     }
 
+    private readonly unsafe struct ParallelCount64State
+    {
+        public readonly byte* Body;
+        public readonly int BodyLength;
+        public readonly int SubLevel;
+        public readonly int* NodeOffsets;
+        public readonly VoxelFilter<T> Filter;
+        public readonly int* Counts;
+        public readonly int* Malformed;
+
+        public ParallelCount64State(byte* body, int bodyLength, int subLevel, int* nodeOffsets,
+            VoxelFilter<T> filter, int* counts, int* malformed)
+        {
+            Body = body; BodyLength = bodyLength; SubLevel = subLevel; NodeOffsets = nodeOffsets;
+            Filter = filter; Counts = counts; Malformed = malformed;
+        }
+    }
+
+    private static unsafe void CountSubOctantWorker<TStorage>(object? _, nint statePtr, int idx)
+        where TStorage : unmanaged, IEquatable<TStorage>
+    {
+        ref readonly var s = ref Unsafe.AsRef<ParallelCount64State>((void*)statePtr);
+        try
+        {
+            var body = new ReadOnlySpan<byte>(s.Body, s.BodyLength);
+            s.Counts[idx] = CountWhole<TStorage>(body, s.NodeOffsets[idx], s.SubLevel, s.Filter);
+        }
+        catch (FormatException)
+        {
+            Volatile.Write(ref *s.Malformed, 1);
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe int CountWholeParallel64<TStorage>(ReadOnlySpan<byte> body, int rootOffset, int levels, VoxelFilter<T> filter)
+        where TStorage : unmanaged, IEquatable<TStorage>
+    {
+        TStorage* rootValues = stackalloc TStorage[8];
+        uint* rootDists = stackalloc uint[8];
+        var rootMask = ReadNode(body, rootOffset, levels, new Span<TStorage>(rootValues, 8), new Span<uint>(rootDists, 8));
+        int depth1Shift = (levels - 1) * 3;
+        if (rootMask == byte.MaxValue)
+            return filter.CountIn(MemoryMarshal.Cast<TStorage, T>(new ReadOnlySpan<TStorage>(rootValues, 8))) << depth1Shift;
+
+        int depth2Shift = (levels - 2) * 3;
+        int depth1Vol = 1 << depth1Shift;
+        int depth2Vol = 1 << depth2Shift;
+        int uniformTotal = 0;
+        int* nodeOffsets = stackalloc int[64];
+        int taskCount = 0;
+        TStorage* childValues = stackalloc TStorage[8];
+        uint* childDists = stackalloc uint[8];
+
+        for (int c0 = 0; c0 < 8; c0++)
+        {
+            if ((rootMask & (1 << c0)) != 0)
+            {
+                if (filter.Matches(ToValue(rootValues[c0])))
+                    uniformTotal += depth1Vol;
+                continue;
+            }
+            uint dist0 = rootDists[c0];
+            if (dist0 == 0 || dist0 > (uint)(rootOffset - GenericOctreeCodec<TStorage>.HeaderSize))
+                throw new FormatException("Malformed child offset.");
+            int c0Off = rootOffset - (int)dist0;
+            var c0Mask = ReadNode(body, c0Off, levels - 1, new Span<TStorage>(childValues, 8), new Span<uint>(childDists, 8));
+            if (c0Mask == byte.MaxValue)
+            {
+                uniformTotal += filter.CountIn(MemoryMarshal.Cast<TStorage, T>(new ReadOnlySpan<TStorage>(childValues, 8))) << depth2Shift;
+                continue;
+            }
+            for (int c1 = 0; c1 < 8; c1++)
+            {
+                if ((c0Mask & (1 << c1)) != 0)
+                {
+                    if (filter.Matches(ToValue(childValues[c1])))
+                        uniformTotal += depth2Vol;
+                }
+                else
+                {
+                    uint dist1 = childDists[c1];
+                    if (dist1 == 0 || dist1 > (uint)(c0Off - GenericOctreeCodec<TStorage>.HeaderSize))
+                        throw new FormatException("Malformed child offset.");
+                    nodeOffsets[taskCount++] = c0Off - (int)dist1;
+                }
+            }
+        }
+
+        if (taskCount == 0)
+            return uniformTotal;
+        if (taskCount == 1)
+            return uniformTotal + CountWhole<TStorage>(body, nodeOffsets[0], levels - 2, filter);
+
+        int* counts = stackalloc int[64];
+        int malformed = 0;
+        fixed (byte* bodyPtr = body)
+        {
+            var state = new ParallelCount64State(bodyPtr, body.Length, levels - 2, nodeOffsets, filter, counts, &malformed);
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, &CountSubOctantWorker<TStorage>, null, (nint)(&state));
+#else
+            nint stateAddr = (nint)(&state);
+            VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.ComputeHeavy, i => CountSubOctantWorker<TStorage>(null, stateAddr, i));
+#endif
+        }
+        if (malformed != 0)
+            throw new FormatException("Malformed child offset.");
+        int total = uniformTotal;
+        for (int i = 0; i < taskCount; i++)
+            total += counts[i];
+        return total;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static void VisitMatches<TStorage>(ReadOnlySpan<byte> data, int offset, int level,
         int x, int y, int z, ref State state)
         where TStorage : unmanaged, IEquatable<TStorage>
@@ -93,8 +220,15 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
             else if (AnyWhole<TStorage>(data, offset, level, state.Filter)) { state.Count = 1; state.Done = true; }
             return;
         }
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out GenericOctreeCodec<TStorage>.Storage8Buffer valuesBuf);
+        Unsafe.SkipInit(out OctreeCodec.UInt8Buffer distancesBuf);
+        Span<TStorage> values = valuesBuf;
+        Span<uint> distances = distancesBuf;
+#else
         Span<TStorage> values = stackalloc TStorage[8];
         Span<uint> distances = stackalloc uint[8];
+#endif
         var mask = ReadNode(data, offset, level, values, distances);
         var half = 1 << (level - 1);
         var box = state.Box;
@@ -123,15 +257,23 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         }
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static int CountWhole<TStorage>(ReadOnlySpan<byte> data, int offset, int level, VoxelFilter<T> filter)
         where TStorage : unmanaged, IEquatable<TStorage>
     {
 #if NET10_0_OR_GREATER
         if (PackedVoxelSearch.TryReadNode(data, offset, level, GenericOctreeCodec<TStorage>.HeaderSize, out var packed))
             return filter.CountPacked(packed) << ((level - 1) * 3);
-#endif
+        Unsafe.SkipInit(out GenericOctreeCodec<TStorage>.Storage8Buffer valuesBuf);
+        Unsafe.SkipInit(out OctreeCodec.UInt8Buffer distancesBuf);
+        Span<TStorage> values = valuesBuf;
+        Span<uint> distances = distancesBuf;
+#else
         Span<TStorage> values = stackalloc TStorage[8];
         Span<uint> distances = stackalloc uint[8];
+#endif
         var mask = ReadNode(data, offset, level, values, distances);
         var volumeShift = (level - 1) * 3;
         if (mask == byte.MaxValue) return filter.CountIn(MemoryMarshal.Cast<TStorage, T>(values)) << volumeShift;
@@ -153,15 +295,23 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         return count;
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static bool AnyWhole<TStorage>(ReadOnlySpan<byte> data, int offset, int level, VoxelFilter<T> filter)
         where TStorage : unmanaged, IEquatable<TStorage>
     {
 #if NET10_0_OR_GREATER
         if (PackedVoxelSearch.TryReadNode(data, offset, level, GenericOctreeCodec<TStorage>.HeaderSize, out var packed))
             return filter.CountPacked(packed) != 0;
-#endif
+        Unsafe.SkipInit(out GenericOctreeCodec<TStorage>.Storage8Buffer valuesBuf);
+        Unsafe.SkipInit(out OctreeCodec.UInt8Buffer distancesBuf);
+        Span<TStorage> values = valuesBuf;
+        Span<uint> distances = distancesBuf;
+#else
         Span<TStorage> values = stackalloc TStorage[8];
         Span<uint> distances = stackalloc uint[8];
+#endif
         var mask = ReadNode(data, offset, level, values, distances);
         if (mask == byte.MaxValue) return filter.AnyIn(MemoryMarshal.Cast<TStorage, T>(values));
         for (var child = 0; child < 8; child++)
@@ -189,20 +339,16 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
             throw new FormatException("Malformed tree node.");
         var cursor = offset;
         var mask = data[cursor++];
-        if (data.Length - cursor >= sizeof(ulong))
+        if (BitConverter.IsLittleEndian && (uint)(data.Length - cursor) >= sizeof(ulong))
         {
-            var packed = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(cursor, sizeof(ulong)));
+            var packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref MemoryMarshal.GetReference(data), (nuint)(uint)cursor));
             if ((packed & 0x8080808080808080UL) == 0)
             {
                 for (var child = 0; child < 8; child++, packed >>= 8)
                 {
-                    if ((mask & (1 << child)) != 0)
-                    {
-                        var value = default(TStorage);
-                        StorageInteger<TStorage>.TryAppendSevenBits(ref value, (byte)packed, 0);
-                        values[child] = value;
-                    }
-                    else distances[child] = (byte)packed;
+                    byte b = (byte)packed;
+                    if ((mask & (1 << child)) != 0) values[child] = GenericOctreeCodec<TStorage>.FromSingleByte(b);
+                    else distances[child] = b;
                 }
                 return mask;
             }
@@ -394,14 +540,36 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
         Unsafe.As<TStorage, T>(ref value);
 
     // Coalesce complete rows/planes and dispatch the operation once per query.
-    private static int CountDense(ReadOnlySpan<T> values, int side, VoxelBox box, VoxelFilter<T> filter)
+    private static unsafe int CountDense(ReadOnlySpan<T> values, int side, VoxelBox box, VoxelFilter<T> filter)
     {
         var width = box.MaxZ - box.MinZ;
         var count = 0;
         if (width == side)
         {
             if (box.MinY == 0 && box.MaxY == side)
-                return filter.CountIn(values.Slice(box.MinX * side * side, box.Count));
+            {
+                var slice = values.Slice(box.MinX * side * side, box.Count);
+                if (slice.Length >= 65536 &&
+                    VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.BandwidthBound) > 1)
+                {
+                    int slices = Math.Min(32, Math.Max(2, slice.Length >> 14));
+                    int* partial = stackalloc int[32];
+                    fixed (T* ptr = slice)
+                    {
+                        var st = new ParallelDenseCountState(ptr, slice.Length, slices, filter, partial);
+#if NET10_0_OR_GREATER
+                        VoxelWorkScheduler.Execute(slices, VoxelWorkProfile.BandwidthBound, &CountDenseWorker, null, (nint)(&st));
+#else
+                        nint addr = (nint)(&st);
+                        VoxelWorkScheduler.Execute(slices, VoxelWorkProfile.BandwidthBound, i => CountDenseWorker(null, addr, i));
+#endif
+                    }
+                    int sum = 0;
+                    for (int i = 0; i < slices; i++) sum += partial[i];
+                    return sum;
+                }
+                return filter.CountIn(slice);
+            }
             var length = (box.MaxY - box.MinY) * side;
             for (var x = box.MinX; x < box.MaxX; x++)
                 count += filter.CountIn(values.Slice((x * side + box.MinY) * side, length));
@@ -413,6 +581,28 @@ internal static class GenericOctreeQueries<T> where T : unmanaged
                 count += filter.CountIn(values.Slice((x * side + y) * side + box.MinZ, width));
         }
         return count;
+    }
+
+    private readonly unsafe struct ParallelDenseCountState
+    {
+        public readonly T* Values;
+        public readonly int Length;
+        public readonly int Slices;
+        public readonly VoxelFilter<T> Filter;
+        public readonly int* Counts;
+
+        public ParallelDenseCountState(T* values, int length, int slices, VoxelFilter<T> filter, int* counts)
+        {
+            Values = values; Length = length; Slices = slices; Filter = filter; Counts = counts;
+        }
+    }
+
+    private static unsafe void CountDenseWorker(object? _, nint statePtr, int idx)
+    {
+        ref readonly var s = ref Unsafe.AsRef<ParallelDenseCountState>((void*)statePtr);
+        int start = (int)((long)idx * s.Length / s.Slices);
+        int end = (int)((long)(idx + 1) * s.Length / s.Slices);
+        s.Counts[idx] = s.Filter.CountIn(new ReadOnlySpan<T>(s.Values + start, end - start));
     }
 
     private static bool AnyDense(ReadOnlySpan<T> values, int side, VoxelBox box, VoxelFilter<T> filter)
