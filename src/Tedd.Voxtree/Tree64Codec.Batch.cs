@@ -184,6 +184,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public uint CoarseX, CoarseY, CoarseZ;
         public int CoarseShift;
         public T CoarseVal;
+        public uint ParentKeyPlus1;
+        public ulong ParentChildMask;
+        public ulong ParentLeafMask;
+        public uint ParentFirstChild;
+        public uint ParentFirstVal;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -435,7 +440,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (!Sse41.TestZ(diff, diff))
             {
                 uint x0 = vx.GetElement(0), y0 = vy.GetElement(0), z0 = vz.GetElement(0);
-                T v0 = ResolveCoherentMissV1(ref dataRef, ref valBase, rootShift, x0, y0, z0, ref miss);
+                ResolveCoherentBrickV1(ref dataRef, ref valBase, rootShift, x0, y0, z0, ref miss);
                 cachedMask = miss.LeafMask;
                 vCX = Vector128.Create(x0);
                 vCY = Vector128.Create(y0);
@@ -454,6 +459,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 diff = ((vx ^ vCX) | (vy ^ vCY) | (vz ^ vCZ)) & vCmpMask;
                 if (!Sse41.TestZ(diff, diff))
                 {
+                    T v0;
+                    if (cachedMask == 0UL) v0 = cachedUniform;
+                    else
+                    {
+                        int lb = (int)(((x0 & 3u) << 4) | ((y0 & 3u) << 2) | (z0 & 3u));
+                        v0 = (cachedMask & (1UL << lb)) != 0UL
+                            ? Unsafe.Add(ref cachedVals, (nuint)(uint)Tree64BitOps.PopCountPrefix(cachedMask, lb))
+                            : default;
+                    }
                     Unsafe.Add(ref dstRef, i) = v0;
                     i++;
                     continue;
@@ -582,7 +596,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static T ResolveCoherentMissV1(
+    private static void ResolveCoherentBrickV1(
         ref byte dataRef,
         ref T valBase,
         int rootShift,
@@ -591,13 +605,42 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         uint uz,
         ref CoherentBrickMissState miss)
     {
+        // Fast path 1: sibling 4x4x4 brick inside the cached shift==2 (16^3) parent node (ALG-06/MEM-08).
+        uint pKeyPlus1 = (((ux >> 4) << 16) | ((uy >> 4) << 8) | (uz >> 4)) + 1u;
+        if (miss.ParentKeyPlus1 == pKeyPlus1)
+        {
+            int b2 = (int)((((ux >> 2) & 3u) << 4) | (((uy >> 2) & 3u) << 2) | ((uz >> 2) & 3u));
+            ulong bit2 = 1UL << b2;
+            if ((miss.ParentChildMask & bit2) != 0UL)
+            {
+                uint childIdx = miss.ParentFirstChild + (uint)Tree64BitOps.PopCountPrefix(miss.ParentChildMask, b2);
+                ref byte leafRef = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)childIdx * Tree64Node.ByteSize);
+                miss.LeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref leafRef, 8));
+                miss.FirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref leafRef, 20));
+                miss.UniformVal = default;
+                miss.Lod = 0;
+                return;
+            }
+            T uVal = (miss.ParentLeafMask & bit2) != 0UL
+                ? Unsafe.Add(ref valBase, (nuint)(miss.ParentFirstVal + (uint)Tree64BitOps.PopCountPrefix(miss.ParentLeafMask, b2)))
+                : default;
+            miss.LeafMask = 0UL;
+            miss.UniformVal = uVal;
+            miss.Lod = 2;
+            miss.CoarseShift = 2;
+            miss.CoarseMask = ~3u;
+            miss.CoarseX = ux; miss.CoarseY = uy; miss.CoarseZ = uz;
+            miss.CoarseVal = uVal;
+            return;
+        }
+
         if (miss.CoarseMask != 0u &&
             ((((ux ^ miss.CoarseX) | (uy ^ miss.CoarseY) | (uz ^ miss.CoarseZ)) & miss.CoarseMask) == 0u))
         {
             miss.LeafMask = 0UL;
             miss.UniformVal = miss.CoarseVal;
             miss.Lod = miss.CoarseShift;
-            return miss.CoarseVal;
+            return;
         }
 
         nuint nodeByteOffset = Tree64Codec.HeaderSize;
@@ -609,12 +652,30 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int b = (int)((((ux >> s) & 3u) << 4) | (((uy >> s) & 3u) << 2) | ((uz >> s) & 3u));
             ulong bit = 1UL << b;
 
+            if (s == 2)
+            {
+                miss.ParentKeyPlus1 = pKeyPlus1;
+                miss.ParentChildMask = childMask;
+                miss.ParentLeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nodeRef, 8));
+                miss.ParentFirstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 16));
+                miss.ParentFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 20));
+            }
+
             if ((childMask & bit) != 0UL)
             {
                 uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, 16));
                 uint childIdx = firstChild + (uint)Tree64BitOps.PopCountPrefix(childMask, b);
                 nodeByteOffset = (nuint)Tree64Codec.HeaderSize + (nuint)childIdx * Tree64Node.ByteSize;
                 s -= 2;
+                if (s == 0)
+                {
+                    ref byte leafRef = ref Unsafe.Add(ref dataRef, nodeByteOffset);
+                    miss.LeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref leafRef, 8));
+                    miss.FirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref leafRef, 20));
+                    miss.UniformVal = default;
+                    miss.Lod = 0;
+                    return;
+                }
                 continue;
             }
 
@@ -624,26 +685,34 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 ? Unsafe.Add(ref valBase, (nuint)(firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)))
                 : default;
 
+            miss.LeafMask = 0UL;
+            miss.UniformVal = result;
             miss.Lod = s;
-            if (s == 0)
-            {
-                miss.LeafMask = leafMask;
-                miss.FirstVal = firstVal;
-                miss.UniformVal = default;
-            }
-            else
-            {
-                miss.LeafMask = 0UL;
-                miss.UniformVal = result;
-                miss.CoarseShift = s;
-                miss.CoarseMask = ~((1u << s) - 1u);
-                miss.CoarseX = ux;
-                miss.CoarseY = uy;
-                miss.CoarseZ = uz;
-                miss.CoarseVal = result;
-            }
-            return result;
+            miss.CoarseShift = s;
+            miss.CoarseMask = ~((1u << s) - 1u);
+            miss.CoarseX = ux; miss.CoarseY = uy; miss.CoarseZ = uz;
+            miss.CoarseVal = result;
+            return;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T ResolveCoherentMissV1(
+        ref byte dataRef,
+        ref T valBase,
+        int rootShift,
+        uint ux,
+        uint uy,
+        uint uz,
+        ref CoherentBrickMissState miss)
+    {
+        ResolveCoherentBrickV1(ref dataRef, ref valBase, rootShift, ux, uy, uz, ref miss);
+        if (miss.LeafMask == 0UL)
+            return miss.UniformVal;
+        int lb = (int)(((ux & 3u) << 4) | ((uy & 3u) << 2) | (uz & 3u));
+        return (miss.LeafMask & (1UL << lb)) != 0UL
+            ? Unsafe.Add(ref valBase, (nuint)(miss.FirstVal + (uint)Tree64BitOps.PopCountPrefix(miss.LeafMask, lb)))
+            : default;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
