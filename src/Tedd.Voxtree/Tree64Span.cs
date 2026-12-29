@@ -165,6 +165,39 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         Tree64Codec<T>.CopyTo(_data, _levels, _kind, _valuesByteOffset, destination, layout);
     }
 
+    /// <summary>Reads a batch of voxel coordinates with a single validation pass, brick caching, and 4-way interleaved traversal.</summary>
+    public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
+            xs, ys, zs, destination, Span<int>.Empty, writeLod: false);
+    }
+
+    /// <summary>Reads a batch of voxel coordinates and their stored leaf LOD levels.</summary>
+    public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination, Span<int> lodLevels)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        Tree64Codec<T>.GetBatchTrusted(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset,
+            xs, ys, zs, destination, lodLevels, writeLod: true);
+    }
+
+    /// <summary>Extracts an axis-aligned sub-box in linear XYZ order directly from sparse nodes.</summary>
+    public void CopyRegion(int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ, Span<T> destination)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        Tree64Codec<T>.CopyRegionTrusted(_data, _levels, _kind, _valuesByteOffset,
+            minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
+    }
+
     /// <summary>
     /// Casts a ray in voxel coordinates (<c>[0, SideLength)^3</c>) through the sparse 64-tree using hierarchical DDA,
     /// skipping empty <c>4^k</c> regions in O(1) and stopping at the first non-zero fine or coarse-LOD leaf.
@@ -177,6 +210,38 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
             Tree64ThrowHelper.ThrowMalformed();
         return Tree64Codec<T>.Raycast(ref MemoryMarshal.GetReference(_data), _levels, _kind, _valuesByteOffset, origin, direction, maxDistance, out hit);
+    }
+
+    /// <summary>Casts a batch of rays through this 64-tree, returning the number of hits.</summary>
+    public int RaycastBatch(
+        ReadOnlySpan<Vector3> origins,
+        ReadOnlySpan<Vector3> directions,
+        float maxDistance,
+        Span<Tree64RayHit<T>> hits,
+        Span<bool> hitMask)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        return Tree64Codec<T>.RaycastBatchAosTrusted(_data, _levels, _kind, _valuesByteOffset,
+            origins, directions, maxDistance, hits, hitMask);
+    }
+
+    /// <summary>Casts an SoA batch of rays with AVX2 8-wide AABB pre-culling and multi-core partitioning, returning the number of hits.</summary>
+    public int RaycastBatch(
+        ReadOnlySpan<float> originX, ReadOnlySpan<float> originY, ReadOnlySpan<float> originZ,
+        ReadOnlySpan<float> dirX, ReadOnlySpan<float> dirY, ReadOnlySpan<float> dirZ,
+        float maxDistance,
+        Span<Tree64RayHit<T>> hits,
+        Span<bool> hitMask)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        return Tree64Codec<T>.RaycastBatchSoaTrusted(_data, _levels, _kind, _valuesByteOffset,
+            originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
     }
 }
 
@@ -231,7 +296,27 @@ public readonly ref struct Tree64Span
     public int GetLod(int x, int y, int z, out uint value) => _inner.GetLod(x, y, z, out value);
     /// <summary>Expands into a dense buffer.</summary>
     public void CopyTo(Span<uint> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear) => _inner.CopyTo(destination, layout);
+    /// <summary>Reads a batch of voxel coordinates.</summary>
+    public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<uint> destination) =>
+        _inner.GetBatch(xs, ys, zs, destination);
+    /// <summary>Reads a batch of voxel coordinates and their leaf LOD levels.</summary>
+    public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<uint> destination, Span<int> lodLevels) =>
+        _inner.GetBatch(xs, ys, zs, destination, lodLevels);
+    /// <summary>Extracts an axis-aligned sub-box in linear XYZ order directly from sparse nodes.</summary>
+    public void CopyRegion(int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ, Span<uint> destination) =>
+        _inner.CopyRegion(minX, minY, minZ, sizeX, sizeY, sizeZ, destination);
     /// <summary>Casts a ray through the sparse 64-tree.</summary>
     public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Tree64RayHit<uint> hit) =>
         _inner.Raycast(origin, direction, maxDistance, out hit);
+    /// <summary>Casts a batch of rays through the sparse 64-tree.</summary>
+    public int RaycastBatch(
+        ReadOnlySpan<Vector3> origins, ReadOnlySpan<Vector3> directions, float maxDistance,
+        Span<Tree64RayHit<uint>> hits, Span<bool> hitMask) =>
+        _inner.RaycastBatch(origins, directions, maxDistance, hits, hitMask);
+    /// <summary>Casts an SoA batch of rays through the sparse 64-tree.</summary>
+    public int RaycastBatch(
+        ReadOnlySpan<float> originX, ReadOnlySpan<float> originY, ReadOnlySpan<float> originZ,
+        ReadOnlySpan<float> dirX, ReadOnlySpan<float> dirY, ReadOnlySpan<float> dirZ,
+        float maxDistance, Span<Tree64RayHit<uint>> hits, Span<bool> hitMask) =>
+        _inner.RaycastBatch(originX, originY, originZ, dirX, dirY, dirZ, maxDistance, hits, hitMask);
 }
