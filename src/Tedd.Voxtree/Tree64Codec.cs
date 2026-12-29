@@ -1259,10 +1259,42 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float FastMin(float a, float b) => a < b ? a : b;
+    private static float FastMin(float a, float b)
+    {
+#if NET10_0_OR_GREATER
+        if (Sse.IsSupported)
+            return Sse.MinScalar(Vector128.CreateScalarUnsafe(a), Vector128.CreateScalarUnsafe(b)).ToScalar();
+#endif
+        return a < b ? a : b;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float FastMax(float a, float b) => a > b ? a : b;
+    private static float FastMax(float a, float b)
+    {
+#if NET10_0_OR_GREATER
+        if (Sse.IsSupported)
+            return Sse.MaxScalar(Vector128.CreateScalarUnsafe(a), Vector128.CreateScalarUnsafe(b)).ToScalar();
+#endif
+        return a > b ? a : b;
+    }
+
+    // Branchless floor+clamp for non-negative bounds (0 <= lower <= hi <= 1024):
+    // Sse.MaxScalar(val, lower) maps NaN/negative -> lower; Sse.MinScalar(..., hi) -> [lower, hi];
+    // since result >= 0, truncation (vcvttss2si) is exact floor in 3 instructions with 0 branches (SIMD-11).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampFloorNonNeg(float val, int lower, int hi)
+    {
+#if NET10_0_OR_GREATER
+        if (Sse2.IsSupported)
+        {
+            Vector128<float> v = Vector128.CreateScalarUnsafe(val);
+            v = Sse.MaxScalar(v, Vector128.CreateScalarUnsafe((float)lower));
+            v = Sse.MinScalar(v, Vector128.CreateScalarUnsafe((float)hi));
+            return Sse2.ConvertToInt32WithTruncation(v);
+        }
+#endif
+        return ClampInt((int)MathF.Floor(val), lower, hi);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ReadNodeMasksUnchecked(
@@ -1319,9 +1351,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         out Tree64RayHit<T> hit) =>
         Raycast(ref MemoryMarshal.GetReference(data), levels, kind, valuesOffset, origin, direction, maxDistance, out hit);
 
-#if NET10_0_OR_GREATER
-    [SkipLocalsInit]
-#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool Raycast(
         ref byte dataRef,
         int levels,
@@ -1332,150 +1362,112 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         float maxDistance,
         out Tree64RayHit<T> hit)
     {
+        if (kind == Tree64StorageKind.Tree)
+            return RaycastTree(ref dataRef, levels, valuesOffset, origin, direction, maxDistance, out hit);
+        return RaycastNonTree(ref dataRef, levels, kind, valuesOffset, origin, direction, maxDistance, out hit);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Tree64RayHit<T> MakeMirroredHit(
+        float t, int x, int y, int z, int lodLevel,
+        int hitAxis, int flipX, int flipY, int flipZ, T value, int steps)
+    {
+        sbyte nx = hitAxis == 1 ? (flipX != 0 ? (sbyte)1 : (sbyte)-1) : (sbyte)0;
+        sbyte ny = hitAxis == 2 ? (flipY != 0 ? (sbyte)1 : (sbyte)-1) : (sbyte)0;
+        sbyte nz = hitAxis == 3 ? (flipZ != 0 ? (sbyte)1 : (sbyte)-1) : (sbyte)0;
+        return new Tree64RayHit<T>(t, x, y, z, lodLevel, nx, ny, nz, value, steps);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool RaycastTree(
+        ref byte dataRef,
+        int levels,
+        uint valuesOffset,
+        Vector3 origin,
+        Vector3 direction,
+        float maxDistance,
+        out Tree64RayHit<T> hit)
+    {
         hit = default;
         float dx = direction.X, dy = direction.Y, dz = direction.Z;
-        if (maxDistance <= 0f || !(dx * dx + dy * dy + dz * dz > 0f) || kind == Tree64StorageKind.Empty)
+        if (maxDistance <= 0f || !(dx * dx + dy * dy + dz * dz > 0f))
             return false;
 
         int side = 1 << levels;
+        int sideM1 = side - 1;
         float sideF = side;
         float ox = origin.X, oy = origin.Y, oz = origin.Z;
 
-        // Compute 3-axis reciprocals & AABB slabs in parallel via Vector128<float> (1 vdivps instead of 6 vdivss!).
+        // Positive-octant ray mirroring (GPU 64-tree shader technique): all moving directions become > 0!
+        int flipX = 0, flipY = 0, flipZ = 0;
+        if (dx < -1e-20f) { dx = -dx; ox = sideF - ox; flipX = sideM1; }
+        else if (dx < 1e-20f) { dx = 0f; if (!(ox >= 0f && ox < sideF)) return false; }
+
+        if (dy < -1e-20f) { dy = -dy; oy = sideF - oy; flipY = sideM1; }
+        else if (dy < 1e-20f) { dy = 0f; if (!(oy >= 0f && oy < sideF)) return false; }
+
+        if (dz < -1e-20f) { dz = -dz; oz = sideF - oz; flipZ = sideM1; }
+        else if (dz < 1e-20f) { dz = 0f; if (!(oz >= 0f && oz < sideF)) return false; }
+
         float invX, invY, invZ;
-        float tEnter, tExit;
-        sbyte nx = 0, ny = 0, nz = 0;
-
-        bool moveX = MathF.Abs(dx) >= 1e-20f;
-        bool moveY = MathF.Abs(dy) >= 1e-20f;
-        bool moveZ = MathF.Abs(dz) >= 1e-20f;
-
 #if NET10_0_OR_GREATER
         if (Vector128.IsHardwareAccelerated)
         {
-            Vector128<float> vDir = Vector128.Create(
-                moveX ? dx : 1f,
-                moveY ? dy : 1f,
-                moveZ ? dz : 1f,
-                1f);
-            Vector128<float> vInv = Vector128.Create(1f) / vDir;
-            invX = moveX ? vInv.GetElement(0) : 0f;
-            invY = moveY ? vInv.GetElement(1) : 0f;
-            invZ = moveZ ? vInv.GetElement(2) : 0f;
+            Vector128<float> vInv = Vector128.Create(1f) / Vector128.Create(dx, dy, dz, 1f);
+            invX = vInv.GetElement(0);
+            invY = vInv.GetElement(1);
+            invZ = vInv.GetElement(2);
         }
         else
 #endif
         {
-            invX = moveX ? 1f / dx : 0f;
-            invY = moveY ? 1f / dy : 0f;
-            invZ = moveZ ? 1f / dz : 0f;
+            invX = dx > 0f ? 1f / dx : float.PositiveInfinity;
+            invY = dy > 0f ? 1f / dy : float.PositiveInfinity;
+            invZ = dz > 0f ? 1f / dz : float.PositiveInfinity;
         }
 
-        tEnter = -1e30f;
-        tExit = maxDistance;
+        float tEnter = -1e30f;
+        float tExit = maxDistance;
+        int hitAxis = 0;
 
-        if (moveX)
+        if (dx > 0f)
         {
-            float a = -ox * invX;
-            float b = (sideF - ox) * invX;
-            float nearT = dx > 0f ? a : b;
-            float farT = dx > 0f ? b : a;
-            if (nearT > tEnter) { tEnter = nearT; nx = dx > 0f ? (sbyte)-1 : (sbyte)1; }
-            if (farT < tExit) tExit = farT;
+            float nearT = -ox * invX;
+            float farT = (sideF - ox) * invX;
+            if (nearT > tEnter) { tEnter = nearT; hitAxis = 1; }
+            tExit = FastMin(tExit, farT);
         }
-        else if (!(ox >= 0f && ox < sideF)) return false;
-
-        if (moveY)
+        if (dy > 0f)
         {
-            float a = -oy * invY;
-            float b = (sideF - oy) * invY;
-            float nearT = dy > 0f ? a : b;
-            float farT = dy > 0f ? b : a;
-            if (nearT > tEnter) { tEnter = nearT; nx = 0; ny = dy > 0f ? (sbyte)-1 : (sbyte)1; }
-            if (farT < tExit) tExit = farT;
+            float nearT = -oy * invY;
+            float farT = (sideF - oy) * invY;
+            if (nearT > tEnter) { tEnter = nearT; hitAxis = 2; }
+            tExit = FastMin(tExit, farT);
         }
-        else if (!(oy >= 0f && oy < sideF)) return false;
-
-        if (moveZ)
+        if (dz > 0f)
         {
-            float a = -oz * invZ;
-            float b = (sideF - oz) * invZ;
-            float nearT = dz > 0f ? a : b;
-            float farT = dz > 0f ? b : a;
-            if (nearT > tEnter) { tEnter = nearT; nx = 0; ny = 0; nz = dz > 0f ? (sbyte)-1 : (sbyte)1; }
-            if (farT < tExit) tExit = farT;
+            float nearT = -oz * invZ;
+            float farT = (sideF - oz) * invZ;
+            if (nearT > tEnter) { tEnter = nearT; hitAxis = 3; }
+            tExit = FastMin(tExit, farT);
         }
-        else if (!(oz >= 0f && oz < sideF)) return false;
 
-        float t = tEnter > 0f ? tEnter : 0f;
+        float t = FastMax(tEnter, 0f);
         if (!(tExit > t))
             return false;
+        if (tEnter < 0f) hitAxis = 0;
 
-        if (tEnter < 0f) { nx = 0; ny = 0; nz = 0; }
+        int cx = hitAxis == 1 ? 0 : (dx > 0f ? ReconcilePos(0, sideM1, ox, dx, invX, t) : ClampFloorNonNeg(ox, 0, sideM1));
+        int cy = hitAxis == 2 ? 0 : (dy > 0f ? ReconcilePos(0, sideM1, oy, dy, invY, t) : ClampFloorNonNeg(oy, 0, sideM1));
+        int cz = hitAxis == 3 ? 0 : (dz > 0f ? ReconcilePos(0, sideM1, oz, dz, invZ, t) : ClampFloorNonNeg(oz, 0, sideM1));
 
-        if (kind == Tree64StorageKind.Uniform)
-        {
-            T uVal = ReadValueUnchecked(ref dataRef, valuesOffset, 0);
-            if (IsZero(in uVal)) return false;
-            hit = new Tree64RayHit<T>(t, 0, 0, 0, levels, nx, ny, nz, uVal, 1);
-            return true;
-        }
-
-        int sideM1 = side - 1;
-        int cx = nx != 0 ? (dx > 0f ? 0 : sideM1) : (moveX ? FastReconcile(0, sideM1, ox, dx, invX, t) : ClampInt((int)MathF.Floor(ox), 0, sideM1));
-        int cy = ny != 0 ? (dy > 0f ? 0 : sideM1) : (moveY ? FastReconcile(0, sideM1, oy, dy, invY, t) : ClampInt((int)MathF.Floor(oy), 0, sideM1));
-        int cz = nz != 0 ? (dz > 0f ? 0 : sideM1) : (moveZ ? FastReconcile(0, sideM1, oz, dz, invZ, t) : ClampInt((int)MathF.Floor(oz), 0, sideM1));
-
-        int stepX = dx > 0f ? 1 : -1;
-        int stepY = dy > 0f ? 1 : -1;
-        int stepZ = dz > 0f ? 1 : -1;
-        int posX = dx > 0f ? 1 : 0;
-        int posY = dy > 0f ? 1 : 0;
-        int posZ = dz > 0f ? 1 : 0;
-        sbyte nStepX = dx > 0f ? (sbyte)-1 : (sbyte)1;
-        sbyte nStepY = dy > 0f ? (sbyte)-1 : (sbyte)1;
-        sbyte nStepZ = dz > 0f ? (sbyte)-1 : (sbyte)1;
-        float tDeltaX = MathF.Abs(invX);
-        float tDeltaY = MathF.Abs(invY);
-        float tDeltaZ = MathF.Abs(invZ);
-        uint uSide = (uint)side;
-
-        if (kind == Tree64StorageKind.Dense)
-        {
-            float dtMaxX = moveX ? ((cx + posX) - ox) * invX : float.PositiveInfinity;
-            float dtMaxY = moveY ? ((cy + posY) - oy) * invY : float.PositiveInfinity;
-            float dtMaxZ = moveZ ? ((cz + posZ) - oz) * invZ : float.PositiveInfinity;
-            int planeStride = side * side;
-            int idx = (cx * side + cy) * side + cz;
-            int dIdxX = stepX * planeStride;
-            int dIdxY = stepY * side;
-            int steps = 0;
-            int maxSteps = 3 * side + 4;
-            while (steps < maxSteps)
-            {
-                steps++;
-                T val = ReadValueUnchecked(ref dataRef, valuesOffset, (uint)idx);
-                if (!IsZero(in val))
-                {
-                    hit = new Tree64RayHit<T>(t, cx, cy, cz, 0, nx, ny, nz, val, steps);
-                    return true;
-                }
-                float tNext = FastMin(dtMaxX, FastMin(dtMaxY, dtMaxZ));
-                if (tNext >= tExit) return false;
-                t = FastMax(t, tNext);
-                nx = 0; ny = 0; nz = 0;
-                if (dtMaxX <= tNext) { cx += stepX; idx += dIdxX; dtMaxX += tDeltaX; nx = nStepX; }
-                if (dtMaxY <= tNext) { cy += stepY; idx += dIdxY; dtMaxY += tDeltaY; if (nx == 0) ny = nStepY; }
-                if (dtMaxZ <= tNext) { cz += stepZ; idx += stepZ; dtMaxZ += tDeltaZ; if (nx == 0 && ny == 0) nz = nStepZ; }
-                if ((uint)(cx | cy | cz) >= uSide) return false;
-            }
-            return false;
-        }
-
-        // Hierarchical 64-tree traversal: 24-byte node stack + O(1) LZCNT LCA ascent + register-only 4x4x4 leaf DDA!
         Span<uint> stackNodes = stackalloc uint[6];
         ref uint stackRef = ref MemoryMarshal.GetReference(stackNodes);
+        uint uSide = (uint)side;
         uint leafLimit = uSide < 4u ? uSide : 4u;
+        int flipLeafSlot = ((flipX & 3) << 4) | ((flipY & 3) << 2) | (flipZ & 3);
         int curShift = Tree64Codec.RootShift(levels);
         uint curNodeIdx = 0;
         int depth = 0;
@@ -1495,21 +1487,22 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 int ly = cy & 3;
                 int lz = cz & 3;
 
-                float tMaxX = moveX ? ((cx + posX) - ox) * invX : float.PositiveInfinity;
-                float tMaxY = moveY ? ((cy + posY) - oy) * invY : float.PositiveInfinity;
-                float tMaxZ = moveZ ? ((cz + posZ) - oz) * invZ : float.PositiveInfinity;
+                // invX == +Inf when dx == 0, and (cx + 1) - ox > 0 strictly, so tMaxX is automatically +Inf!
+                float tMaxX = ((cx + 1) - ox) * invX;
+                float tMaxY = ((cy + 1) - oy) * invY;
+                float tMaxZ = ((cz + 1) - oz) * invZ;
 
                 while (stepCount < stepBudget)
                 {
-                    int b = (lx << 4) | (ly << 2) | lz;
+                    int b = ((lx << 4) | (ly << 2) | lz) ^ flipLeafSlot;
                     stepCount++;
 
                     if ((curLeafMask & (1UL << b)) != 0UL)
                     {
                         uint firstVal = ReadNodeFirstValueUnchecked(ref dataRef, curNodeIdx);
                         uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(curLeafMask, b);
-                        hit = new Tree64RayHit<T>(t, cx, cy, cz, 0, nx, ny, nz,
-                            ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
+                        hit = MakeMirroredHit(t, cx ^ flipX, cy ^ flipY, cz ^ flipZ, 0,
+                            hitAxis, flipX, flipY, flipZ, ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
                         return true;
                     }
 
@@ -1517,10 +1510,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     if (tNext >= tExit) return false;
                     t = FastMax(t, tNext);
 
-                    nx = 0; ny = 0; nz = 0;
-                    if (tMaxX <= tNext) { cx += stepX; lx += stepX; tMaxX += tDeltaX; nx = nStepX; }
-                    if (tMaxY <= tNext) { cy += stepY; ly += stepY; tMaxY += tDeltaY; if (nx == 0) ny = nStepY; }
-                    if (tMaxZ <= tNext) { cz += stepZ; lz += stepZ; tMaxZ += tDeltaZ; if (nx == 0 && ny == 0) nz = nStepZ; }
+                    // Reverse Z -> Y -> X overwrite preserves X > Y > Z tie priority with zero extra branches!
+                    if (tMaxZ <= tNext) { cz++; lz++; tMaxZ += invZ; hitAxis = 3; }
+                    if (tMaxY <= tNext) { cy++; ly++; tMaxY += invY; hitAxis = 2; }
+                    if (tMaxX <= tNext) { cx++; lx++; tMaxX += invX; hitAxis = 1; }
 
                     if ((uint)(lx | ly | lz) >= leafLimit)
                     {
@@ -1537,7 +1530,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 continue;
             }
 
-            int cb = (((cx >> curShift) & 3) << 4) | (((cy >> curShift) & 3) << 2) | ((cz >> curShift) & 3);
+            int cb = ((((cx ^ flipX) >> curShift) & 3) << 4) | ((((cy ^ flipY) >> curShift) & 3) << 2) | (((cz ^ flipZ) >> curShift) & 3);
             ulong cbit = 1UL << cb;
 
             if ((curChildMask & cbit) != 0UL)
@@ -1562,30 +1555,31 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             {
                 uint firstVal = ReadNodeFirstValueUnchecked(ref dataRef, curNodeIdx);
                 uint valIdx = firstVal + (uint)Tree64BitOps.PopCountPrefix(curLeafMask, cb);
-                hit = new Tree64RayHit<T>(t, bx, by, bz, curShift, nx, ny, nz,
-                    ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
+                hit = MakeMirroredHit(t, (cx ^ flipX) & alignMask, (cy ^ flipY) & alignMask, (cz ^ flipZ) & alignMask,
+                    curShift, hitAxis, flipX, flipY, flipZ, ReadValueUnchecked(ref dataRef, valuesOffset, valIdx), stepCount);
                 return true;
             }
 
-            float tx = moveX ? ((posX != 0 ? bx + blockSize : bx) - ox) * invX : float.PositiveInfinity;
-            float ty = moveY ? ((posY != 0 ? by + blockSize : by) - oy) * invY : float.PositiveInfinity;
-            float tz = moveZ ? ((posZ != 0 ? bz + blockSize : bz) - oz) * invZ : float.PositiveInfinity;
+            int nextX = bx + blockSize;
+            int nextY = by + blockSize;
+            int nextZ = bz + blockSize;
+            float tx = (nextX - ox) * invX;
+            float ty = (nextY - oy) * invY;
+            float tz = (nextZ - oz) * invZ;
 
             float tNextC = FastMin(tx, FastMin(ty, tz));
             if (tNextC >= tExit) return false;
             t = FastMax(t, tNextC);
 
             int oldX = cx, oldY = cy, oldZ = cz;
-            int hiX = bx + blockSize - 1, hiY = by + blockSize - 1, hiZ = bz + blockSize - 1;
-            nx = 0; ny = 0; nz = 0;
-            if (tx <= tNextC) { cx = posX != 0 ? bx + blockSize : bx - 1; nx = nStepX; }
-            else if (moveX) cx = FastReconcile(bx, hiX, ox, dx, invX, t);
+            if (tz <= tNextC) { cz = nextZ; hitAxis = 3; }
+            else if (dz > 0f) cz = ReconcilePos(bz, nextZ - 1, oz, dz, invZ, t);
 
-            if (ty <= tNextC) { cy = posY != 0 ? by + blockSize : by - 1; if (nx == 0) ny = nStepY; }
-            else if (moveY) cy = FastReconcile(by, hiY, oy, dy, invY, t);
+            if (ty <= tNextC) { cy = nextY; hitAxis = 2; }
+            else if (dy > 0f) cy = ReconcilePos(by, nextY - 1, oy, dy, invY, t);
 
-            if (tz <= tNextC) { cz = posZ != 0 ? bz + blockSize : bz - 1; if (nx == 0 && ny == 0) nz = nStepZ; }
-            else if (moveZ) cz = FastReconcile(bz, hiZ, oz, dz, invZ, t);
+            if (tx <= tNextC) { cx = nextX; hitAxis = 1; }
+            else if (dx > 0f) cx = ReconcilePos(bx, nextX - 1, ox, dx, invX, t);
 
             if ((uint)(cx | cy | cz) >= uSide) return false;
 
@@ -1603,49 +1597,123 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return false;
     }
 
-    // Inline 1-ULP slab reconciliation (no while-loops on hot path; cold loop only if >1 cell drift).
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FastReconcile(int lower, int hi, float origin, float dir, float invDir, float t)
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+#else
+    [MethodImpl(MethodImplOptions.NoInlining)]
+#endif
+    private static bool RaycastNonTree(
+        ref byte dataRef,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        Vector3 origin,
+        Vector3 direction,
+        float maxDistance,
+        out Tree64RayHit<T> hit)
     {
-        int c = ClampInt((int)MathF.Floor(origin + dir * t), lower, hi);
-        if (dir > 0f)
+        hit = default;
+        float dx = direction.X, dy = direction.Y, dz = direction.Z;
+        if (maxDistance <= 0f || !(dx * dx + dy * dy + dz * dz > 0f) || kind == Tree64StorageKind.Empty)
+            return false;
+
+        int side = 1 << levels;
+        int sideM1 = side - 1;
+        float sideF = side;
+        float ox = origin.X, oy = origin.Y, oz = origin.Z;
+
+        int flipX = 0, flipY = 0, flipZ = 0;
+        if (dx < -1e-20f) { dx = -dx; ox = sideF - ox; flipX = sideM1; }
+        else if (dx < 1e-20f) { dx = 0f; if (!(ox >= 0f && ox < sideF)) return false; }
+
+        if (dy < -1e-20f) { dy = -dy; oy = sideF - oy; flipY = sideM1; }
+        else if (dy < 1e-20f) { dy = 0f; if (!(oy >= 0f && oy < sideF)) return false; }
+
+        if (dz < -1e-20f) { dz = -dz; oz = sideF - oz; flipZ = sideM1; }
+        else if (dz < 1e-20f) { dz = 0f; if (!(oz >= 0f && oz < sideF)) return false; }
+
+        float invX, invY, invZ;
+#if NET10_0_OR_GREATER
+        if (Vector128.IsHardwareAccelerated)
         {
-            if (c < hi && ((c + 1) - origin) * invDir <= t) return ReconcileSlowPos(c + 1, hi, origin, invDir, t);
-            if (c > lower && (c - origin) * invDir > t) return ReconcileSlowNegBound(c - 1, lower, origin, invDir, t);
+            Vector128<float> vInv = Vector128.Create(1f) / Vector128.Create(dx, dy, dz, 1f);
+            invX = vInv.GetElement(0);
+            invY = vInv.GetElement(1);
+            invZ = vInv.GetElement(2);
         }
         else
+#endif
         {
-            if (c > lower && (c - origin) * invDir <= t) return ReconcileSlowNeg(c - 1, lower, origin, invDir, t);
-            if (c < hi && ((c + 1) - origin) * invDir > t) return ReconcileSlowPosBound(c + 1, hi, origin, invDir, t);
+            invX = dx > 0f ? 1f / dx : float.PositiveInfinity;
+            invY = dy > 0f ? 1f / dy : float.PositiveInfinity;
+            invZ = dz > 0f ? 1f / dz : float.PositiveInfinity;
         }
-        return c;
+
+        float tEnter = -1e30f;
+        float tExit = maxDistance;
+        int hitAxis = 0;
+        if (dx > 0f) { float n = -ox * invX, f = (sideF - ox) * invX; if (n > tEnter) { tEnter = n; hitAxis = 1; } tExit = FastMin(tExit, f); }
+        if (dy > 0f) { float n = -oy * invY, f = (sideF - oy) * invY; if (n > tEnter) { tEnter = n; hitAxis = 2; } tExit = FastMin(tExit, f); }
+        if (dz > 0f) { float n = -oz * invZ, f = (sideF - oz) * invZ; if (n > tEnter) { tEnter = n; hitAxis = 3; } tExit = FastMin(tExit, f); }
+
+        float t = FastMax(tEnter, 0f);
+        if (!(tExit > t)) return false;
+        if (tEnter < 0f) hitAxis = 0;
+
+        if (kind == Tree64StorageKind.Uniform)
+        {
+            T uVal = ReadValueUnchecked(ref dataRef, valuesOffset, 0);
+            if (IsZero(in uVal)) return false;
+            hit = MakeMirroredHit(t, 0, 0, 0, levels, hitAxis, flipX, flipY, flipZ, uVal, 1);
+            return true;
+        }
+
+        int cx = hitAxis == 1 ? 0 : (dx > 0f ? ReconcilePos(0, sideM1, ox, dx, invX, t) : ClampFloorNonNeg(ox, 0, sideM1));
+        int cy = hitAxis == 2 ? 0 : (dy > 0f ? ReconcilePos(0, sideM1, oy, dy, invY, t) : ClampFloorNonNeg(oy, 0, sideM1));
+        int cz = hitAxis == 3 ? 0 : (dz > 0f ? ReconcilePos(0, sideM1, oz, dz, invZ, t) : ClampFloorNonNeg(oz, 0, sideM1));
+
+        float tMaxX = ((cx + 1) - ox) * invX;
+        float tMaxY = ((cy + 1) - oy) * invY;
+        float tMaxZ = ((cz + 1) - oz) * invZ;
+
+        int planeStride = side * side;
+        int rx = cx ^ flipX, ry = cy ^ flipY, rz = cz ^ flipZ;
+        int idx = (rx * side + ry) * side + rz;
+        int dIdxX = flipX != 0 ? -planeStride : planeStride;
+        int dIdxY = flipY != 0 ? -side : side;
+        int dIdxZ = flipZ != 0 ? -1 : 1;
+        uint uSide = (uint)side;
+
+        int steps = 0;
+        int maxSteps = 3 * side + 4;
+        while (steps < maxSteps)
+        {
+            steps++;
+            T val = ReadValueUnchecked(ref dataRef, valuesOffset, (uint)idx);
+            if (!IsZero(in val))
+            {
+                hit = MakeMirroredHit(t, cx ^ flipX, cy ^ flipY, cz ^ flipZ, 0,
+                    hitAxis, flipX, flipY, flipZ, val, steps);
+                return true;
+            }
+            float tNext = FastMin(tMaxX, FastMin(tMaxY, tMaxZ));
+            if (tNext >= tExit) return false;
+            t = FastMax(t, tNext);
+            if (tMaxZ <= tNext) { cz++; idx += dIdxZ; tMaxZ += invZ; hitAxis = 3; }
+            if (tMaxY <= tNext) { cy++; idx += dIdxY; tMaxY += invY; hitAxis = 2; }
+            if (tMaxX <= tNext) { cx++; idx += dIdxX; tMaxX += invX; hitAxis = 1; }
+            if ((uint)(cx | cy | cz) >= uSide) return false;
+        }
+        return false;
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int ReconcileSlowPos(int c, int hi, float origin, float invDir, float t)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReconcilePos(int lower, int hi, float origin, float dir, float invDir, float t)
     {
+        int c = ClampFloorNonNeg(origin + dir * t, lower, hi);
         while (c < hi && ((c + 1) - origin) * invDir <= t) c++;
-        return c;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int ReconcileSlowNegBound(int c, int lower, float origin, float invDir, float t)
-    {
         while (c > lower && (c - origin) * invDir > t) c--;
-        return c;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int ReconcileSlowNeg(int c, int lower, float origin, float invDir, float t)
-    {
-        while (c > lower && (c - origin) * invDir <= t) c--;
-        return c;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int ReconcileSlowPosBound(int c, int hi, float origin, float invDir, float t)
-    {
-        while (c < hi && ((c + 1) - origin) * invDir > t) c++;
         return c;
     }
 
