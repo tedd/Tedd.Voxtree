@@ -122,6 +122,80 @@ public sealed class ChunkSerializationTests
         Assert.Equal(written, retained.Length);
     }
 
+    [Fact]
+    public void ParallelMultiChannelFromEncoded_LoadsValidPacketsAndRejectsCorruptedChannels()
+    {
+        const int levels = 5;
+        const int channels = 8;
+        int voxelsPerChannel = 1 << (levels * 3);
+        var dense = new uint[voxelsPerChannel * channels];
+        for (int c = 0; c < channels; c++)
+        for (int i = 0; i < voxelsPerChannel; i += 13 + c)
+            dense[c * voxelsPerChannel + i] = (uint)(1 + ((i + c) & 127));
+
+        var source = OctreeChunk.FromDense(levels, channels, dense);
+        var packet = new byte[source.SerializedLength];
+        source.CopyEncodedTo(packet);
+        Assert.True(packet.Length > 4096);
+
+        var loaded = OctreeChunk.FromEncoded(packet);
+        Assert.Equal(levels, loaded.Levels);
+        Assert.Equal(channels, loaded.ChannelCount);
+        Assert.False(loaded.IsEmpty);
+        for (int c = 0; c < channels; c++)
+            Assert.True(loaded.GetChannelData(c).Span.SequenceEqual(source.GetChannelData(c).Span));
+
+        // Extended v3 packet with side channels also exercises parallel validation.
+        source.CreateSideChannel(7, new byte[] { 1, 2, 3, 4 });
+        var extPacket = new byte[source.SerializedLength];
+        source.CopyEncodedTo(extPacket);
+        var loadedExt = OctreeChunk.FromEncoded(extPacket);
+        Assert.Equal(1, loadedExt.SideChannelCount);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, loadedExt.GetSideChannel(7).ToArray());
+
+        // Corrupt channel 0, middle channel 4, and last channel 7 inside v1 packet; every case must fail.
+        int[] offsets = new int[channels];
+        int[] lengths = new int[channels];
+        int cursor = 12;
+        for (int c = 0; c < channels; c++)
+        {
+            lengths[c] = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(packet.AsSpan(cursor));
+            cursor += 4;
+            offsets[c] = cursor;
+            cursor += lengths[c];
+        }
+        foreach (int targetCh in new[] { 0, 4, 7 })
+        {
+            var bad = (byte[])packet.Clone();
+            // Corrupt interior body byte near root (not header magic/root length) to exercise TryValidateNode rejection.
+            bad[offsets[targetCh] + lengths[targetCh] - 2] ^= 0xFF;
+            Assert.Throws<FormatException>(() => OctreeChunk.FromEncoded(bad));
+
+            var mems = Enumerable.Range(0, channels)
+                .Select(c => c == targetCh ? (ReadOnlyMemory<byte>)bad.AsMemory(offsets[c], lengths[c]) : source.GetChannelData(c))
+                .ToArray();
+            Assert.Throws<FormatException>(() => new OctreeChunk(levels, mems));
+        }
+
+        // Generic v2 and v4 multi-channel parallel validation parity.
+        var denseBytes = new byte[voxelsPerChannel * channels];
+        for (int c = 0; c < channels; c++)
+        for (int i = 0; i < voxelsPerChannel; i += 11 + c)
+            denseBytes[c * voxelsPerChannel + i] = (byte)(1 + ((i + c * 7) & 254));
+        var gSource = OctreeChunk<byte>.FromDense(levels, channels, denseBytes);
+        var gPacket = new byte[gSource.SerializedLength];
+        gSource.CopyEncodedTo(gPacket);
+        Assert.True(gPacket.Length > 4096);
+        var gLoaded = OctreeChunk<byte>.FromEncoded(gPacket);
+        Assert.False(gLoaded.IsEmpty);
+        for (int c = 0; c < channels; c++)
+            Assert.True(gLoaded.GetChannelData(c).Span.SequenceEqual(gSource.GetChannelData(c).Span));
+
+        var gBad = (byte[])gPacket.Clone();
+        gBad[^2] ^= 0xFF;
+        Assert.Throws<FormatException>(() => OctreeChunk<byte>.FromEncoded(gBad));
+    }
+
     private static int ParseRepeatedly(byte[] packet)
     {
         var checksum = 0;

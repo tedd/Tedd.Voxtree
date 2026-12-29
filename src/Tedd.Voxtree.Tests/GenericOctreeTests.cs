@@ -80,6 +80,84 @@ public class GenericOctreeTests
         Assert.Equal(0, allocated);
     }
 
+    [Fact]
+    public void ParallelDepth6GenericBuildDecodeAndCount_AreBitExactAcrossAllWidthsAndLayouts()
+    {
+        AssertDepth6Parity<byte>(v => (byte)(v == 0 ? 0 : (v % 3 == 0 ? 200 + (v & 31) : 1 + (v & 63))));
+        AssertDepth6Parity<ushort>(v => (ushort)(v == 0 ? 0 : (v % 5 == 0 ? 40_000 + (v & 1023) : 1 + (v & 63))));
+        AssertDepth6Parity<uint>(v => v == 0 ? 0u : (v % 7 == 0 ? 100_000u + (uint)(v & 255) : 1u + (uint)(v & 63)));
+        AssertDepth6Parity<ulong>(v => v == 0 ? 0ul : ((ulong)v << 24) | (uint)(v & 127));
+        AssertDepth6Parity<Struct128>(v => v == 0 ? default : new Struct128((ulong)v, (ulong)(v & 3)));
+    }
+
+    [Fact]
+    public void UntrustedGenericSpanCopyTo_RejectsMalformedDataWithoutModifyingDestination()
+    {
+        var values = new byte[64 * 64 * 64];
+        for (int i = 0; i < values.Length; i += 97) values[i] = (byte)(1 + (i & 127));
+        var valid = new Octree<byte>(6, values);
+        var corrupted = valid.Data.ToArray();
+        // Corrupt a body byte inside the tree payload so header stays valid but tree structure fails.
+        corrupted[corrupted.Length - 2] ^= 0xFF;
+
+        Assert.True(OctreeSpan<byte>.TryCreate(corrupted, out var untrusted));
+        Assert.False(untrusted.IsWellFormed());
+
+        var dst = Enumerable.Repeat((byte)0xA5, values.Length).ToArray();
+        Assert.False(untrusted.TryCopyTo(dst, DenseVoxelLayout.Linear));
+        Assert.All(dst, b => Assert.Equal((byte)0xA5, b));
+        Assert.False(untrusted.TryCopyTo(dst, DenseVoxelLayout.Morton));
+        Assert.All(dst, b => Assert.Equal((byte)0xA5, b));
+    }
+
+    private static void AssertDepth6Parity<T>(Func<int, T> map) where T : unmanaged, IEquatable<T>
+    {
+        const int levels = 6;
+        const int side = 1 << levels;
+        var linear = new T[side * side * side];
+        int nonZero = 0;
+        for (int x = 0; x < side; x++)
+        for (int y = 0; y < side; y++)
+        for (int z = 0; z < side; z++)
+        {
+            int h = 18 + (((x * 3 + z * 5) >> 2) & 11);
+            int raw = y < h - 3 ? 1 : y < h ? 2 + ((x + z) & 15) : 0;
+            T v = map(raw);
+            linear[(x * side + y) * side + z] = v;
+            if (!v.Equals(default)) nonZero++;
+        }
+
+        // Parallel BuildOwned must produce byte-for-byte identical version-2 output as sequential TryBuild.
+        var parallelTree = new Octree<T>(levels, linear, DenseVoxelLayout.Linear);
+        Assert.True(parallelTree.AsSpan().IsWellFormed());
+        var seqBuf = new byte[Octree<T>.GetMaximumSize(levels)];
+        Assert.True(Octree<T>.TryBuild(linear, levels, seqBuf, out int seqWritten, DenseVoxelLayout.Linear));
+        Assert.True(parallelTree.Data.Span.SequenceEqual(seqBuf.AsSpan(0, seqWritten)));
+
+        // Linear, LinearXZY, and Morton CopyTo must match exact source values.
+        var decoded = new T[linear.Length];
+        parallelTree.CopyTo(decoded, DenseVoxelLayout.Linear);
+        Assert.Equal(linear, decoded);
+
+        var xzy = new T[linear.Length];
+        parallelTree.CopyTo(xzy, DenseVoxelLayout.LinearXZY);
+        var xzyTree = new Octree<T>(levels, xzy, DenseVoxelLayout.LinearXZY);
+        Assert.True(parallelTree.Data.Span.SequenceEqual(xzyTree.Data.Span));
+
+        var morton = new T[linear.Length];
+        parallelTree.CopyTo(morton, DenseVoxelLayout.Morton);
+        var mortonTree = new Octree<T>(levels, morton, DenseVoxelLayout.Morton);
+        Assert.True(parallelTree.Data.Span.SequenceEqual(mortonTree.Data.Span));
+        Array.Clear(decoded);
+        mortonTree.CopyTo(decoded, DenseVoxelLayout.Linear);
+        Assert.Equal(linear, decoded);
+
+        // 64-way GenericOctreeQueries<T>.CountMatches must match exact ground truth.
+        var fullBox = new VoxelBox(0, 0, 0, side, side, side);
+        Assert.Equal(nonZero, parallelTree.CountMatches(fullBox, VoxelFilter<T>.NonZero));
+        Assert.Equal(linear.Length - nonZero, parallelTree.CountMatches(fullBox, VoxelFilter<T>.EqualTo(default)));
+    }
+
     private static T[] CreateValues<T>(Func<int, T> factory) where T : unmanaged =>
         Enumerable.Range(0, 8).Select(factory).ToArray();
 
