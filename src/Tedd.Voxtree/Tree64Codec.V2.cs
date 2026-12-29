@@ -1443,10 +1443,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-#else
-    [MethodImpl(MethodImplOptions.NoInlining)]
 #endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
     internal static bool RaycastTreeV2(
         ref byte dataRef,
         int levels,
@@ -1457,10 +1455,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         float maxDistance,
         out Tree64RayHit<T> hit)
     {
-        hit = default;
         float dx = direction.X, dy = direction.Y, dz = direction.Z;
         if (maxDistance <= 0f || !(dx * dx + dy * dy + dz * dz > 0f))
-            return false;
+            goto Miss;
 
         int side = 1 << levels;
         int sideM1 = side - 1;
@@ -1469,13 +1466,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         int flipX = 0, flipY = 0, flipZ = 0;
         if (dx < -1e-20f) { dx = -dx; ox = sideF - ox; flipX = sideM1; }
-        else if (dx < 1e-20f) { dx = 0f; if (!(ox >= 0f && ox < sideF)) return false; }
+        else if (dx < 1e-20f) { dx = 0f; if (!(ox >= 0f && ox < sideF)) goto Miss; }
 
         if (dy < -1e-20f) { dy = -dy; oy = sideF - oy; flipY = sideM1; }
-        else if (dy < 1e-20f) { dy = 0f; if (!(oy >= 0f && oy < sideF)) return false; }
+        else if (dy < 1e-20f) { dy = 0f; if (!(oy >= 0f && oy < sideF)) goto Miss; }
 
         if (dz < -1e-20f) { dz = -dz; oz = sideF - oz; flipZ = sideM1; }
-        else if (dz < 1e-20f) { dz = 0f; if (!(oz >= 0f && oz < sideF)) return false; }
+        else if (dz < 1e-20f) { dz = 0f; if (!(oz >= 0f && oz < sideF)) goto Miss; }
 
         float invX, invY, invZ;
 #if NET10_0_OR_GREATER
@@ -1503,15 +1500,20 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (dz > 0f) { float nearT = -oz * invZ, farT = (sideF - oz) * invZ; if (nearT > tEnter) { tEnter = nearT; hitAxis = 3; } tExit = FastMin(tExit, farT); }
 
         float t = FastMax(tEnter, 0f);
-        if (!(tExit > t)) return false;
+        if (!(tExit > t)) goto Miss;
         if (tEnter < 0f) hitAxis = 0;
 
         int cx = hitAxis == 1 ? 0 : (dx > 0f ? ReconcilePos(0, sideM1, ox, dx, invX, t) : ClampFloorNonNeg(ox, 0, sideM1));
         int cy = hitAxis == 2 ? 0 : (dy > 0f ? ReconcilePos(0, sideM1, oy, dy, invY, t) : ClampFloorNonNeg(oy, 0, sideM1));
         int cz = hitAxis == 3 ? 0 : (dz > 0f ? ReconcilePos(0, sideM1, oz, dz, invZ, t) : ClampFloorNonNeg(oz, 0, sideM1));
 
-        Span<uint> stackNodes = stackalloc uint[6];
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out Tree64NodeStack4 stackNodes);
+        ref uint stackRef = ref Unsafe.As<Tree64NodeStack4, uint>(ref stackNodes);
+#else
+        Span<uint> stackNodes = stackalloc uint[4];
         ref uint stackRef = ref MemoryMarshal.GetReference(stackNodes);
+#endif
         uint uSide = (uint)side;
         uint leafLimit = uSide < 4u ? uSide : 4u;
         int flipLeafSlot = ((flipX & 3) << 4) | ((flipY & 3) << 2) | (flipZ & 3);
@@ -1535,9 +1537,6 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             if (curShift == 0)
             {
-                int leafBaseX = cx & ~3;
-                int leafBaseY = cy & ~3;
-                int leafBaseZ = cz & ~3;
                 int lx = cx & 3, ly = cy & 3, lz = cz & 3;
                 float tMaxX = ((cx + 1) - ox) * invX;
                 float tMaxY = ((cy + 1) - oy) * invY;
@@ -1557,7 +1556,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     }
 
                     float tNext = FastMin(tMaxX, FastMin(tMaxY, tMaxZ));
-                    if (tNext >= tExit) return false;
+                    if (tNext >= tExit) goto Miss;
                     t = FastMax(t, tNext);
 
                     if (tMaxZ <= tNext) { cz++; lz++; tMaxZ += invZ; hitAxis = 3; }
@@ -1566,8 +1565,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
                     if ((uint)(lx | ly | lz) >= leafLimit)
                     {
-                        if ((uint)(cx | cy | cz) >= uSide) return false;
-                        uint diff = (uint)((leafBaseX ^ cx) | (leafBaseY ^ cy) | (leafBaseZ ^ cz));
+                        if ((uint)(cx | cy | cz) >= uSide) goto Miss;
+                        uint diff = (uint)(((cx - (lx >> 2)) ^ cx) | ((cy - (ly >> 2)) ^ cy) | ((cz - (lz >> 2)) ^ cz));
                         int ascend = (31 - Tree64BitOps.LeadingZeroCount(diff)) >> 1;
                         depth -= ascend;
                         curShift = ascend << 1;
@@ -1611,7 +1610,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int nextX = bx + blockSize, nextY = by + blockSize, nextZ = bz + blockSize;
             float tx = (nextX - ox) * invX, ty = (nextY - oy) * invY, tz = (nextZ - oz) * invZ;
             float tNextC = FastMin(tx, FastMin(ty, tz));
-            if (tNextC >= tExit) return false;
+            if (tNextC >= tExit) goto Miss;
             t = FastMax(t, tNextC);
 
             int oldX = cx, oldY = cy, oldZ = cz;
@@ -1622,7 +1621,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (tx <= tNextC) { cx = nextX; hitAxis = 1; }
             else if (dx > 0f) cx = ReconcilePos(bx, nextX - 1, ox, dx, invX, t);
 
-            if ((uint)(cx | cy | cz) >= uSide) return false;
+            if ((uint)(cx | cy | cz) >= uSide) goto Miss;
 
             uint cDiff = (uint)((oldX ^ cx) | (oldY ^ cy) | (oldZ ^ cz));
             if ((cDiff >> (curShift + 2)) != 0u)
@@ -1635,6 +1634,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
 
+    Miss:
+        hit = default;
         return false;
     }
 
