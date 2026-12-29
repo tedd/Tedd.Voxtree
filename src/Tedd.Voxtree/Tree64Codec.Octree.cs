@@ -1137,11 +1137,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         ulong[]? rentedOcc = null;
         ulong[]? rentedShell = null;
+        ulong[]? callerOcc = null;
+        ulong[]? callerShell = null;
+        if (totalWords > 256 && t_callerScratch is { } cs)
+            cs.EnsureOccupancyBitmaps(totalWords, out callerOcc, out callerShell);
         try
         {
             Span<ulong> occ = totalWords <= 256
                 ? stackalloc ulong[256].Slice(0, totalWords)
-                : (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+                : (callerOcc ?? (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords))).AsSpan(0, totalWords);
             occ.Clear();
 
             var body = data.Slice(0, data.Length - 1);
@@ -1152,7 +1156,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             Span<ulong> shell = totalWords <= 256
                 ? stackalloc ulong[256].Slice(0, totalWords)
-                : (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+                : (callerShell ?? (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords))).AsSpan(0, totalWords);
 
             ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
 

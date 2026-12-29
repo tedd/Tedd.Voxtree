@@ -4,6 +4,76 @@ using System.Runtime.InteropServices;
 
 namespace Tedd.Voxtree;
 
+/// <summary>Binary wire format version for <see cref="Tree64{T}"/> packets.</summary>
+public enum Tree64FormatVersion : byte
+{
+    /// <summary>Format v1 (default): 16-byte header + 24-byte uniform nodes + aligned values table.</summary>
+    V1 = 1,
+    /// <summary>Format v2: 32-byte header + 32-byte cache-line-aligned internal nodes + 16-byte cache-line-aligned leaf nodes + 16-byte aligned values table.</summary>
+    V2 = 2
+}
+
+/// <summary>
+/// Per-operation execution and encoding options for <see cref="Tree64{T}"/> builders, converters, and decoders.
+/// </summary>
+public readonly struct Tree64BuildOptions : IEquatable<Tree64BuildOptions>
+{
+    private readonly int _maxDegreeOfParallelism;
+    private readonly byte _formatVersion;
+
+    /// <summary>Default options: automatic hardware-adapted parallelism and Format v1 encoding.</summary>
+    public static Tree64BuildOptions Default => default;
+
+    /// <summary>Strictly single-threaded inline execution (zero inner worker dispatch or barrier overhead).</summary>
+    public static Tree64BuildOptions SingleThreaded => new(maxDegreeOfParallelism: 1, formatVersion: Tree64FormatVersion.V1);
+
+    /// <summary>Automatic hardware-adapted parallelism with Binary Format v2 encoding.</summary>
+    public static Tree64BuildOptions FormatV2 => new(maxDegreeOfParallelism: 0, formatVersion: Tree64FormatVersion.V2);
+
+    /// <summary>Creates build options with optional concurrency limit and binary format version.</summary>
+    /// <param name="maxDegreeOfParallelism"><c>0</c> for automatic hardware-adapted default, <c>1</c> for strictly single-threaded inline execution, or <c>&gt; 1</c> to cap concurrency.</param>
+    /// <param name="formatVersion">Target binary packet format version (<see cref="Tree64FormatVersion.V1"/> or <see cref="Tree64FormatVersion.V2"/>).</param>
+    public Tree64BuildOptions(int maxDegreeOfParallelism = 0, Tree64FormatVersion formatVersion = Tree64FormatVersion.V1)
+    {
+        if (maxDegreeOfParallelism < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxDegreeOfParallelism), "MaxDegreeOfParallelism must be >= 0.");
+        if (formatVersion != Tree64FormatVersion.V1 && formatVersion != Tree64FormatVersion.V2)
+            throw new ArgumentOutOfRangeException(nameof(formatVersion), "Unsupported Tree64 format version.");
+        _maxDegreeOfParallelism = maxDegreeOfParallelism;
+        _formatVersion = (byte)formatVersion;
+    }
+
+    /// <summary>Gets the maximum worker concurrency (<c>0</c> = automatic, <c>1</c> = single-threaded inline).</summary>
+    public int MaxDegreeOfParallelism => _maxDegreeOfParallelism;
+
+    /// <summary>Gets the target binary format version (defaults to <see cref="Tree64FormatVersion.V1"/>).</summary>
+    public Tree64FormatVersion FormatVersion => _formatVersion == 0 ? Tree64FormatVersion.V1 : (Tree64FormatVersion)_formatVersion;
+
+    /// <summary>Returns a copy with the specified <see cref="MaxDegreeOfParallelism"/>.</summary>
+    public Tree64BuildOptions WithMaxDegreeOfParallelism(int maxDegreeOfParallelism) =>
+        new(maxDegreeOfParallelism, FormatVersion);
+
+    /// <summary>Returns a copy with the specified <see cref="FormatVersion"/>.</summary>
+    public Tree64BuildOptions WithFormatVersion(Tree64FormatVersion formatVersion) =>
+        new(_maxDegreeOfParallelism, formatVersion);
+
+    /// <inheritdoc />
+    public bool Equals(Tree64BuildOptions other) =>
+        _maxDegreeOfParallelism == other._maxDegreeOfParallelism && FormatVersion == other.FormatVersion;
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is Tree64BuildOptions other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode() => HashCode.Combine(_maxDegreeOfParallelism, FormatVersion);
+
+    /// <summary>Equality operator.</summary>
+    public static bool operator ==(Tree64BuildOptions left, Tree64BuildOptions right) => left.Equals(right);
+
+    /// <summary>Inequality operator.</summary>
+    public static bool operator !=(Tree64BuildOptions left, Tree64BuildOptions right) => !left.Equals(right);
+}
+
 /// <summary>The top-level representation stored inside a <see cref="Tree64{T}"/> or <see cref="Tree64"/> packet.</summary>
 public enum Tree64StorageKind : byte
 {

@@ -550,6 +550,13 @@ public sealed class Tree64<T> where T : unmanaged
     public void CopyTo(Span<T> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear) =>
         AsSpan().CopyTo(destination, layout);
 
+    /// <summary>Expands this 64-tree into a dense buffer with explicit execution options (e.g. single-threaded when called inside an outer job system).</summary>
+    public void CopyTo(Span<T> destination, DenseVoxelLayout layout, Tree64BuildOptions options)
+    {
+        using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        AsSpan().CopyTo(destination, layout);
+    }
+
     /// <summary>Reads a batch of voxel coordinates with hoisted snapshot validation, brick caching, and 4-way interleaved traversal.</summary>
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination)
     {
@@ -626,7 +633,10 @@ public sealed class Tree64<T> where T : unmanaged
     }
 
     /// <summary>Converts this 64-tree into an 8-way <see cref="Octree{T}"/> (requires <c>Levels &lt;= 9</c>).</summary>
-    public Octree<T> ToOctree()
+    public Octree<T> ToOctree() => ToOctree(Tree64BuildOptions.Default);
+
+    /// <summary>Converts this 64-tree into an 8-way <see cref="Octree{T}"/> with explicit execution options.</summary>
+    public Octree<T> ToOctree(Tree64BuildOptions options)
     {
         if (_levels > Octree.MaxLevels)
             throw new NotSupportedException("Octree<T> supports levels up to 9.");
@@ -634,8 +644,23 @@ public sealed class Tree64<T> where T : unmanaged
         var data = snap.Data;
         if (data.Length == 0)
             Tree64ThrowHelper.ThrowNotBuilt();
+        using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
         return Octree<T>.CreateOwned(_levels,
             Tree64Codec<T>.ToOctreeV2Owned(data, _levels, snap.Kind, snap.ValuesByteOffset));
+    }
+
+    /// <summary>
+    /// Converts this 64-tree directly into caller-owned <see cref="Octree{T}"/> v2 bytes without allocating a result array.
+    /// Supplying a buffer of at least <c>3 + SideLength^3 * sizeof(T)</c> bytes enables zero-allocation single-pass encoding.
+    /// </summary>
+    public bool TryToOctree(Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        var data = snap.Data;
+        if (data.Length == 0)
+            Tree64ThrowHelper.ThrowNotBuilt();
+        using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        return Tree64Codec<T>.TryToOctreeV2(data, _levels, snap.Kind, snap.ValuesByteOffset, destination, out bytesWritten);
     }
 
     /// <summary>Casts a ray through this sparse 64-tree using hierarchical DDA.</summary>
@@ -944,6 +969,13 @@ public sealed class Tree64
     public uint Get(int x, int y, int z, out int lodLevel) => _inner.Get(x, y, z, out lodLevel);
     /// <summary>Expands into a dense buffer.</summary>
     public void CopyTo(Span<uint> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear) => _inner.CopyTo(destination, layout);
+    /// <summary>Expands into a dense buffer with explicit execution options.</summary>
+    public void CopyTo(Span<uint> destination, DenseVoxelLayout layout, Tree64BuildOptions options) => _inner.CopyTo(destination, layout, options);
+    /// <summary>Converts this 64-tree into an 8-way <see cref="Octree{T}"/>.</summary>
+    public Octree<uint> ToOctree(Tree64BuildOptions options = default) => _inner.ToOctree(options);
+    /// <summary>Converts this 64-tree directly into caller-owned <see cref="Octree{T}"/> v2 bytes without allocating a result array.</summary>
+    public bool TryToOctree(Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default) =>
+        _inner.TryToOctree(destination, out bytesWritten, options);
     /// <summary>Reads a batch of voxel coordinates.</summary>
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<uint> destination) =>
         _inner.GetBatch(xs, ys, zs, destination);

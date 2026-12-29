@@ -81,6 +81,41 @@ internal static unsafe class VoxelWorkScheduler
     [ThreadStatic]
     private static bool t_isPoolWorker;
 
+    [ThreadStatic]
+    private static int t_maxDopOverride;
+
+    internal readonly struct MaxDopScope : IDisposable
+    {
+        private readonly int _previous;
+        private readonly bool _active;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal MaxDopScope(int maxDop)
+        {
+            if (maxDop > 0)
+            {
+                _previous = t_maxDopOverride;
+                t_maxDopOverride = maxDop;
+                _active = true;
+            }
+            else
+            {
+                _previous = 0;
+                _active = false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Dispose()
+        {
+            if (_active)
+                t_maxDopOverride = _previous;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static MaxDopScope ScopeMaxDegreeOfParallelism(int maxDop) => new(maxDop);
+
     private static readonly VoxelHardwareTopology s_topology = VoxelHardwareTopology.Current;
     private static readonly int s_physicalCores = s_topology.PhysicalCoreCount;
     private static readonly int s_logicalCores = s_topology.LogicalProcessorCount;
@@ -144,9 +179,15 @@ internal static unsafe class VoxelWorkScheduler
         if (itemCount <= 1 || s_maxWorkers == 0 || t_isPoolWorker)
             return 1;
 
+        int scopeMax = t_maxDopOverride;
+        if (scopeMax == 1)
+            return 1;
+
         int configuredMax = VoxelParallelOptions.MaxDegreeOfParallelism;
         if (configuredMax == 1)
             return 1;
+        if (scopeMax > 0 && (configuredMax == 0 || scopeMax < configuredMax))
+            configuredMax = scopeMax;
 
         int maxByProfile = profile switch
         {

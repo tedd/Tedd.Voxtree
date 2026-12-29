@@ -678,6 +678,132 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryWriteOctreeV2Uniform(T value, int levels, Span<byte> destination, out int bytesWritten)
+    {
+        bytesWritten = 0;
+        if (destination.Length < OctreeV2HeaderSize + 1)
+            return false;
+        Span<byte> tmp = stackalloc byte[OctreeV2HeaderSize + 20];
+        WriteOctreeV2Header(tmp, levels, StorageKind.Uniform);
+        var w = new OctBytesWriter(tmp, OctreeV2HeaderSize, tmp.Length);
+        if (!w.WriteValue(value) || w.Position > destination.Length)
+            return false;
+        tmp.Slice(0, w.Position).CopyTo(destination);
+        bytesWritten = w.Position;
+        return true;
+    }
+
+    internal static unsafe bool TryToOctreeV2(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset,
+        Span<byte> destination,
+        out int bytesWritten)
+    {
+        bytesWritten = 0;
+        if (levels > Octree.MaxLevels)
+            throw new NotSupportedException("Octree<T> supports levels up to 9.");
+        if (data.Overlaps(destination))
+            throw new ArgumentException("Destination buffer must not overlap source Tree64 data.", nameof(destination));
+
+        if (kind == Tree64StorageKind.Empty)
+            return TryWriteOctreeV2Uniform(default, levels, destination, out bytesWritten);
+
+        if (kind == Tree64StorageKind.Uniform)
+            return TryWriteOctreeV2Uniform(ReadValueUnchecked(data, valuesOffset, 0), levels, destination, out bytesWritten);
+
+        if (kind == Tree64StorageKind.Dense)
+        {
+            if (levels == 0)
+                return TryWriteOctreeV2Uniform(ReadValueUnchecked(data, valuesOffset, 0), 0, destination, out bytesWritten);
+            var ownedDense = ToOctreeV2Owned(data, levels, kind, valuesOffset);
+            if (ownedDense.Length > destination.Length)
+                return false;
+            ownedDense.CopyTo(destination);
+            bytesWritten = ownedDense.Length;
+            return true;
+        }
+
+        if (!BitConverter.IsLittleEndian && ValueSize > 1)
+        {
+            var ownedBe = ToOctreeV2Owned(data, levels, kind, valuesOffset);
+            if (ownedBe.Length > destination.Length)
+                return false;
+            ownedBe.CopyTo(destination);
+            bytesWritten = ownedBe.Length;
+            return true;
+        }
+
+        int voxelCount = 1 << (levels * 3);
+        int denseLength = OctreeV2HeaderSize + voxelCount * ValueSize;
+
+        if (levels >= 6 && (levels & 1) == 0 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.CoherenceSensitive) > 1)
+        {
+            if (TryToOctreeV2ParallelEvenCore(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out _, allocateOwned: false, out bool handled))
+                return true;
+            if (handled)
+                return false;
+        }
+
+        // Fast zero-alloc, zero-copy path when caller supplies a buffer >= denseLength (guaranteed to fit any tree or dense fallback!).
+        bool direct = destination.Length >= denseLength;
+        byte[]? rented = direct ? null : ArrayPool<byte>.Shared.Rent(denseLength);
+        try
+        {
+            Span<byte> target = direct ? destination : rented!.AsSpan(0, denseLength);
+            ref byte dataRef = ref MemoryMarshal.GetReference(data);
+            ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+            var writer = new OctBytesWriter(target, OctreeV2HeaderSize, denseLength);
+
+            bool ok;
+            OctSubtree root;
+            if (levels == 1)
+                ok = EncodeLevel1Tree64ToOctree(ref dataRef, ref valBase, ref writer, out root);
+            else if ((levels & 1) == 0)
+                ok = EncodeTree64NodeToOctree(ref dataRef, ref valBase, 0u, levels, ref writer, out root);
+            else
+                ok = EncodeOddRootTree64ToOctree(ref dataRef, ref valBase, levels, ref writer, out root);
+
+            if (ok && root.IsUniform)
+                return TryWriteOctreeV2Uniform(root.Value, levels, destination, out bytesWritten);
+
+            if (ok)
+            {
+                int rootLen = writer.Position - root.NodeOffset;
+                if (rootLen >= OctreeMinNodeSize && rootLen <= OctreeMaxNodeSize && rootLen <= byte.MaxValue &&
+                    writer.WriteByte((byte)rootLen) && writer.Position < denseLength)
+                {
+                    int totalLen = writer.Position;
+                    WriteOctreeV2Header(target, levels, StorageKind.Tree);
+                    if (!direct)
+                    {
+                        if (totalLen > destination.Length)
+                            return false;
+                        target.Slice(0, totalLen).CopyTo(destination);
+                    }
+                    bytesWritten = totalLen;
+                    return true;
+                }
+            }
+
+            if (destination.Length < denseLength)
+                return false;
+            WriteOctreeV2Header(destination, levels, StorageKind.Dense);
+            CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
+                MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)),
+                DenseVoxelLayout.Linear);
+            bytesWritten = denseLength;
+            return true;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
@@ -736,9 +862,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (levels >= 6 && (levels & 1) == 0 &&
             VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.CoherenceSensitive) > 1)
         {
-            var par = TryToOctreeV2ParallelEven(data, levels, valuesOffset, denseLength);
-            if (par is not null)
-                return par;
+            if (TryToOctreeV2ParallelEvenCore(data, levels, valuesOffset, denseLength, Span<byte>.Empty, out _, out var par, allocateOwned: true, out _))
+                return par!;
         }
 
         // Sequential single-pass Tree64 -> Octree v2 fusion.
@@ -879,12 +1004,20 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static unsafe byte[]? TryToOctreeV2ParallelEven(
+    private static unsafe bool TryToOctreeV2ParallelEvenCore(
         ReadOnlySpan<byte> data,
         int levels,
         uint valuesOffset,
-        int denseLength)
+        int denseLength,
+        Span<byte> destination,
+        out int bytesWritten,
+        out byte[]? ownedResult,
+        bool allocateOwned,
+        out bool handled)
     {
+        bytesWritten = 0;
+        ownedResult = null;
+        handled = false;
         ref byte dataRef = ref MemoryMarshal.GetReference(data);
         ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
@@ -944,7 +1077,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         if (workCount <= 1)
-            return null; // Tiny tree -> fall back to single-pass sequential without thread dispatch.
+            return false; // Tiny tree -> fall back to single-pass sequential without thread dispatch.
 
         // Cap taskCount <= 16 so CoherenceSensitive stays strictly confined to the 8 physical cores on last-L3 CCD!
         int taskCount = Math.Min(workCount, 16);
@@ -1008,7 +1141,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     int idx = baseIdx + c1;
                     ref readonly var m = ref meta[idx];
                     if (!m.Completed)
-                        return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+                    {
+                        handled = true;
+                        return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+                    }
 
                     if (m.IsUniform)
                     {
@@ -1039,7 +1175,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 }
 
                 if (payloadEnd + OctreeMinNodeSize + 1 >= denseLength)
-                    return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+                {
+                    handled = true;
+                    return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+                }
 
                 int c0NodeOffset = (int)payloadEnd;
                 var hdrSlice = depth1Headers.Slice(c0 * OctreeMaxNodeSize, OctreeMaxNodeSize);
@@ -1061,12 +1200,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (d1UniformMask == 0xFF)
             {
                 T first = d1Vals[0];
-                if (AreEqual(in d1Vals[1], in first) && AreEqual(in d1Vals[2], in first) &&
-                    AreEqual(in d1Vals[3], in first) && AreEqual(in d1Vals[4], in first) &&
-                    AreEqual(in d1Vals[5], in first) && AreEqual(in d1Vals[6], in first) &&
-                    AreEqual(in d1Vals[7], in first))
+                if (allSameUniform(d1Vals, first))
                 {
-                    return VoxelCodec<T>.BuildUniformOwned(first, levels);
+                    handled = true;
+                    if (allocateOwned)
+                    {
+                        ownedResult = VoxelCodec<T>.BuildUniformOwned(first, levels);
+                        bytesWritten = ownedResult.Length;
+                        return true;
+                    }
+                    return TryWriteOctreeV2Uniform(first, levels, destination, out bytesWritten);
                 }
             }
 
@@ -1085,13 +1228,29 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int totalLength = rootNodeOffset + rootLen + 1;
             if (rootLen < OctreeMinNodeSize || rootLen > OctreeMaxNodeSize || rootLen > byte.MaxValue ||
                 totalLength >= denseLength)
-                return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+            {
+                handled = true;
+                return EmitDenseFallback(data, levels, valuesOffset, denseLength, destination, out bytesWritten, out ownedResult, allocateOwned);
+            }
 
+            handled = true;
+            Span<byte> encoded;
+            if (allocateOwned)
+            {
 #if NET10_0_OR_GREATER
-            var encoded = GC.AllocateUninitializedArray<byte>(totalLength);
+                ownedResult = GC.AllocateUninitializedArray<byte>(totalLength);
 #else
-            var encoded = new byte[totalLength];
+                ownedResult = new byte[totalLength];
 #endif
+                encoded = ownedResult;
+            }
+            else
+            {
+                if (destination.Length < totalLength)
+                    return false;
+                encoded = destination.Slice(0, totalLength);
+            }
+
             WriteOctreeV2Header(encoded, levels, StorageKind.Tree);
             int dstPos = OctreeV2HeaderSize;
             for (int c0 = 0; c0 < 8; c0++)
@@ -1107,18 +1266,19 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     {
                         int w = slotToWork[idx];
                         if (overflow[w] is { } extra)
-                            extra.AsSpan(0, len).CopyTo(encoded.AsSpan(dstPos, len));
+                            extra.AsSpan(0, len).CopyTo(encoded.Slice(dstPos, len));
                         else
-                            slab.AsSpan(w * slotCap, len).CopyTo(encoded.AsSpan(dstPos, len));
+                            slab.AsSpan(w * slotCap, len).CopyTo(encoded.Slice(dstPos, len));
                         dstPos += len;
                     }
                 }
-                depth1Headers.Slice(c0 * OctreeMaxNodeSize, hdrLen).CopyTo(encoded.AsSpan(dstPos, hdrLen));
+                depth1Headers.Slice(c0 * OctreeMaxNodeSize, hdrLen).CopyTo(encoded.Slice(dstPos, hdrLen));
                 dstPos += hdrLen;
             }
-            rootScratch.Slice(0, rootLen).CopyTo(encoded.AsSpan(dstPos, rootLen));
+            rootScratch.Slice(0, rootLen).CopyTo(encoded.Slice(dstPos, rootLen));
             encoded[totalLength - 1] = (byte)rootLen;
-            return encoded;
+            bytesWritten = totalLength;
+            return true;
         }
         finally
         {
@@ -1133,5 +1293,36 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             ArrayPool<byte[]?>.Shared.Return(overflow);
             ArrayPool<byte>.Shared.Return(slab);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool allSameUniform(ReadOnlySpan<T> d1Vals, in T first) =>
+        AreEqual(in d1Vals[1], in first) && AreEqual(in d1Vals[2], in first) &&
+        AreEqual(in d1Vals[3], in first) && AreEqual(in d1Vals[4], in first) &&
+        AreEqual(in d1Vals[5], in first) && AreEqual(in d1Vals[6], in first) &&
+        AreEqual(in d1Vals[7], in first);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool EmitDenseFallback(
+        ReadOnlySpan<byte> data, int levels, uint valuesOffset, int denseLength,
+        Span<byte> destination, out int bytesWritten, out byte[]? ownedResult, bool allocateOwned)
+    {
+        ownedResult = null;
+        bytesWritten = 0;
+        if (allocateOwned)
+        {
+            ownedResult = BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+            bytesWritten = ownedResult.Length;
+            return true;
+        }
+        if (destination.Length < denseLength)
+            return false;
+        int voxelCount = 1 << (levels * 3);
+        WriteOctreeV2Header(destination, levels, StorageKind.Dense);
+        CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
+            MemoryMarshal.Cast<byte, T>(destination.Slice(OctreeV2HeaderSize, voxelCount * ValueSize)),
+            DenseVoxelLayout.Linear);
+        bytesWritten = denseLength;
+        return true;
     }
 }

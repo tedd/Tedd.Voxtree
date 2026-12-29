@@ -486,4 +486,92 @@ public sealed class Tree64PublicApiTests
         Assert.Equal(scalarCount, soaCount);
         Assert.True(scalarCount > 50 && scalarCount < rCount - 20);
     }
+
+    [Fact]
+    public void Phase3_BuildOptionsScratchConvertBatchAndTryToOctreeWorkAndAllocateZeroSteadyState()
+    {
+        const int levels = 6;
+        const int side = 1 << levels;
+        int count = side * side * side;
+        var dense = CreateRichTerrain(levels);
+        var octV1 = new Octree(levels, dense);
+        var octV2 = new Octree<uint>(levels, dense);
+
+        // 1. Single-threaded Tree64BuildOptions + reusable Tree64ConverterScratch<uint>
+        using var scratch = new Tree64ConverterScratch<uint>(levels);
+        var buf = new byte[Tree64.GetMaximumSize(levels)];
+
+        Assert.True(Tree64FullConverter.TryConvert(octV1, buf, out int len1, scratch, Tree64BuildOptions.SingleThreaded));
+        var t1 = Tree64.FromEncoded(buf.AsSpan(0, len1));
+        var unpacked = new uint[count];
+        t1.CopyTo(unpacked, DenseVoxelLayout.Linear, Tree64BuildOptions.SingleThreaded);
+        Assert.Equal(dense, unpacked);
+
+        // Warmed scratch reuse should allocate 0 bytes!
+        Assert.True(Tree64FullConverter.TryConvert(octV2, buf, out int len2, scratch, Tree64BuildOptions.SingleThreaded));
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(Tree64FullConverter.TryConvert(octV2, buf, out int len2b, scratch, Tree64BuildOptions.SingleThreaded));
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(len2, len2b);
+        Assert.Equal(0L, allocAfter - allocBefore);
+
+        // Shell with scratch
+        Assert.True(Tree64ShellConverter.TryConvert(octV1, buf, out int shellLen, scratch, Tree64BuildOptions.SingleThreaded));
+        var tShell = Tree64.FromEncoded(buf.AsSpan(0, shellLen));
+        Assert.True(tShell.AsSpan().IsWellFormed());
+        Assert.Equal(0u, tShell.Get(10, 5, 10)); // occluded interior culled
+
+        // 2. ConvertBatch (Full & Shell, Octree v1 & Octree<T> v2)
+        var chunksV1 = new Octree[8];
+        var chunksV2 = new Octree<uint>[8];
+        for (int i = 0; i < 8; i++)
+        {
+            chunksV1[i] = octV1;
+            chunksV2[i] = octV2;
+        }
+        var batchFullV1 = Tree64FullConverter.ConvertBatch(chunksV1);
+        var batchFullV2 = Tree64FullConverter.ConvertBatch<uint>(chunksV2);
+        var batchShellV1 = Tree64ShellConverter.ConvertBatch(chunksV1);
+        var batchShellV2 = Tree64ShellConverter.ConvertBatch<uint>(chunksV2);
+
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.True(batchFullV1[i].AsSpan().IsWellFormed());
+            batchFullV1[i].CopyTo(unpacked);
+            Assert.Equal(dense, unpacked);
+
+            Assert.True(batchFullV2[i].AsSpan().IsWellFormed());
+            batchFullV2[i].CopyTo(unpacked);
+            Assert.Equal(dense, unpacked);
+
+            Assert.True(batchShellV1[i].AsSpan().IsWellFormed());
+            Assert.True(batchShellV2[i].AsSpan().IsWellFormed());
+        }
+
+        // 3. TryToOctree (zero-allocation direct Span<byte> + undersized rejection!)
+        var expectedOct = t1.ToOctree();
+        var octBuf = new byte[3 + count * sizeof(uint)];
+        Assert.True(t1.TryToOctree(octBuf, out int octWritten));
+        Assert.Equal(expectedOct.Data.ToArray(), octBuf.AsSpan(0, octWritten).ToArray());
+
+        // Single-threaded TryToOctree allocates 0 bytes when buffer >= denseLength!
+        Assert.True(t1.TryToOctree(octBuf, out int octWrittenSeq, Tree64BuildOptions.SingleThreaded));
+        long octAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(t1.TryToOctree(octBuf, out int octWrittenSeq2, Tree64BuildOptions.SingleThreaded));
+        long octAllocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(octWrittenSeq, octWrittenSeq2);
+        Assert.Equal(0L, octAllocAfter - octAllocBefore);
+
+        // Exact tight buffer and undersized rejection (must not corrupt sentinel)
+        var exactBuf = new byte[octWritten];
+        Assert.True(t1.AsSpan().TryToOctree(exactBuf, out int exactWritten));
+        Assert.Equal(octWritten, exactWritten);
+        Assert.Equal(expectedOct.Data.ToArray(), exactBuf);
+
+        var tinyBuf = new byte[octWritten - 1];
+        tinyBuf.AsSpan().Fill(0xAB);
+        Assert.False(t1.TryToOctree(tinyBuf, out int failWritten));
+        Assert.Equal(0, failWritten);
+        Assert.All(tinyBuf, b => Assert.Equal((byte)0xAB, b));
+    }
 }

@@ -165,6 +165,24 @@ public readonly ref struct Tree64Span<T> where T : unmanaged
         Tree64Codec<T>.CopyTo(_data, _levels, _kind, _valuesByteOffset, destination, layout);
     }
 
+    /// <summary>Expands the tree into a dense buffer with explicit execution options.</summary>
+    public void CopyTo(Span<T> destination, DenseVoxelLayout layout, Tree64BuildOptions options)
+    {
+        using var _ = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        CopyTo(destination, layout);
+    }
+
+    /// <summary>Converts this 64-tree directly into caller-owned <see cref="Octree{T}"/> v2 bytes without allocating a result array.</summary>
+    public bool TryToOctree(Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
+    {
+        if (_data.IsEmpty)
+            Tree64ThrowHelper.ThrowSpanUninitialized();
+        if (!_trusted && !Tree64Codec<T>.IsWellFormed(_data, out _, out _))
+            Tree64ThrowHelper.ThrowMalformed();
+        using var dopScope = VoxelWorkScheduler.ScopeMaxDegreeOfParallelism(options.MaxDegreeOfParallelism);
+        return Tree64Codec<T>.TryToOctreeV2(_data, _levels, _kind, _valuesByteOffset, destination, out bytesWritten);
+    }
+
     /// <summary>Reads a batch of voxel coordinates with a single validation pass, brick caching, and 4-way interleaved traversal.</summary>
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<T> destination)
     {
@@ -296,6 +314,11 @@ public readonly ref struct Tree64Span
     public int GetLod(int x, int y, int z, out uint value) => _inner.GetLod(x, y, z, out value);
     /// <summary>Expands into a dense buffer.</summary>
     public void CopyTo(Span<uint> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear) => _inner.CopyTo(destination, layout);
+    /// <summary>Expands into a dense buffer with explicit execution options.</summary>
+    public void CopyTo(Span<uint> destination, DenseVoxelLayout layout, Tree64BuildOptions options) => _inner.CopyTo(destination, layout, options);
+    /// <summary>Converts this 64-tree directly into caller-owned <see cref="Octree{T}"/> v2 bytes without allocating a result array.</summary>
+    public bool TryToOctree(Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default) =>
+        _inner.TryToOctree(destination, out bytesWritten, options);
     /// <summary>Reads a batch of voxel coordinates.</summary>
     public void GetBatch(ReadOnlySpan<int> xs, ReadOnlySpan<int> ys, ReadOnlySpan<int> zs, Span<uint> destination) =>
         _inner.GetBatch(xs, ys, zs, destination);

@@ -884,6 +884,48 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return ReadValueUnchecked(ref dataRef, valuesOffset, idx);
     }
 
+    [ThreadStatic]
+    private static Tree64ConverterScratch<T>? t_callerScratch;
+
+    internal readonly struct ScratchScope : IDisposable
+    {
+        private readonly Tree64ConverterScratch<T>? _previous;
+        private readonly bool _active;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ScratchScope(Tree64ConverterScratch<T>? scratch)
+        {
+            if (scratch is not null)
+            {
+                _previous = t_callerScratch;
+                t_callerScratch = scratch;
+                _active = true;
+            }
+            else
+            {
+                _previous = null;
+                _active = false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Dispose()
+        {
+            if (_active)
+                t_callerScratch = _previous;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ScratchScope ScopeScratch(Tree64ConverterScratch<T>? scratch) => new(scratch);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ValidateBuildOptionsV1Only(Tree64BuildOptions options)
+    {
+        if (options.FormatVersion != Tree64FormatVersion.V1)
+            throw new NotSupportedException("Format v2 encoding will be enabled in the Format v2 codec pass.");
+    }
+
     private struct TopDownScratch
     {
         public Tree64Node[] Nodes;
@@ -898,8 +940,30 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public int ValueCapacity;
         public bool OwnsValues;
 
+        private Tree64ConverterScratch<T>? _borrowedFrom;
+
         public TopDownScratch(int initialNodes, int initialValues)
         {
+            var caller = t_callerScratch;
+            if (caller is not null)
+            {
+                t_callerScratch = null; // Prevent reentrant aliasing while active
+                _borrowedFrom = caller;
+                Nodes = caller.EnsureNodes(initialNodes);
+                NodeStart = 0;
+                NodeCount = 1;
+                NodeCapacity = Nodes.Length;
+                OwnsNodes = false;
+
+                Values = caller.EnsureValues(initialValues);
+                ValueStart = 0;
+                ValueCount = 0;
+                ValueCapacity = Values.Length;
+                OwnsValues = false;
+                return;
+            }
+
+            _borrowedFrom = null;
             Nodes = ArrayPool<Tree64Node>.Shared.Rent(Math.Max(16, initialNodes));
             NodeStart = 0;
             NodeCount = 1; // Slot 0 is reserved for the root node!
@@ -915,6 +979,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         public TopDownScratch(Tree64Node[] nodeSlab, int nodeStart, int nodeCap, T[] valueSlab, int valueStart, int valueCap)
         {
+            _borrowedFrom = null;
             Nodes = nodeSlab;
             NodeStart = nodeStart;
             NodeCount = 0; // Parallel subtrees emit relative offsets starting at 0.
@@ -1025,6 +1090,19 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         public void Dispose()
         {
+            var borrowed = _borrowedFrom;
+            if (borrowed is not null)
+            {
+                if (OwnsNodes && Nodes is not null) borrowed.AdoptNodes(Nodes);
+                if (OwnsValues && Values is not null) borrowed.AdoptValues(Values);
+                Nodes = null!;
+                Values = null!;
+                OwnsNodes = false;
+                OwnsValues = false;
+                _borrowedFrom = null;
+                t_callerScratch = borrowed;
+                return;
+            }
             if (OwnsNodes && Nodes is not null)
             {
                 ArrayPool<Tree64Node>.Shared.Return(Nodes);
