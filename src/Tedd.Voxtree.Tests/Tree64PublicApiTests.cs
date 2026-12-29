@@ -695,4 +695,250 @@ public sealed class Tree64PublicApiTests
             Assert.Equal(brkS, unS);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Phase6A_WithVoxelDifferentialFuzzAcrossLevelsAndTransitions(int levels)
+    {
+        int side = 1 << levels;
+        int count = 1 << (levels * 3);
+        var rng = new Random(6000 + levels);
+
+        // 1. Empty -> single voxel -> restore to Empty
+        var empty = new Tree64(levels, 0u);
+        var one = empty.WithVoxel(side - 1, side / 2, 0, 77u);
+        Assert.Equal(0u, empty.Get(side - 1, side / 2, 0)); // original unchanged
+        Assert.True(one.AsSpan().IsWellFormed());
+        Assert.Equal(77u, one.Get(side - 1, side / 2, 0));
+        var backEmpty = one.WithVoxel(side - 1, side / 2, 0, 0u);
+        Assert.True(backEmpty.AsSpan().IsWellFormed());
+        Assert.Equal(Tree64StorageKind.Empty, backEmpty.AsSpan().StorageKind);
+
+        // 2. Uniform -> single voxel -> restore to Uniform
+        var unif = new Tree64(levels, 55u);
+        var poked = unif.WithVoxel(0, side - 1, side / 2, 99u);
+        Assert.True(poked.AsSpan().IsWellFormed());
+        Assert.Equal(99u, poked.Get(0, side - 1, side / 2));
+        if (count > 1) Assert.Equal(55u, poked.Get(side - 1, 0, 0));
+        var backUnif = poked.WithVoxel(0, side - 1, side / 2, 55u);
+        Assert.True(backUnif.AsSpan().IsWellFormed());
+        Assert.Equal(Tree64StorageKind.Uniform, backUnif.AsSpan().StorageKind);
+        Assert.Equal(55u, backUnif.Get(0, 0, 0));
+
+        // 3. Rich terrain random differential edits (overwrite, toggle 0<->nz, split, collapse, no-op)
+        var oracle = CreateRichTerrain(levels);
+        var tree = new Tree64(levels, oracle);
+        var actual = new uint[count];
+        for (int step = 0; step < 48; step++)
+        {
+            int x = rng.Next(side);
+            int y = rng.Next(side);
+            int z = rng.Next(side);
+            uint val = (step % 4) switch
+            {
+                0 => 0u,
+                1 => (uint)(1 + rng.Next(12)),
+                2 => oracle[(x * side + y) * side + z], // no-op
+                _ => 42u
+            };
+            oracle[(x * side + y) * side + z] = val;
+            tree = tree.WithVoxel(x, y, z, val);
+            Assert.True(tree.AsSpan().IsWellFormed());
+            Assert.Equal(val, tree.Get(x, y, z));
+        }
+
+        tree.CopyTo(actual);
+        Assert.Equal(oracle, actual);
+
+        var fresh = new Tree64(levels, oracle);
+        Assert.Equal(fresh.AsSpan().StorageKind, tree.AsSpan().StorageKind);
+        Assert.Equal(fresh.AsSpan().NodeCount, tree.AsSpan().NodeCount);
+        Assert.Equal(fresh.AsSpan().ValueCount, tree.AsSpan().ValueCount);
+    }
+
+    [Fact]
+    public void Phase6A_WithVoxelSparseLevel10AndGenericWidths()
+    {
+        // Level 10 (1024^3 = 1B voxels): O(depth) spine creation & collapse with zero dense allocation!
+        var t10 = new Tree64(10, 0u);
+        t10 = t10.WithVoxel(999, 513, 17, 12345u);
+        Assert.True(t10.AsSpan().IsWellFormed());
+        Assert.Equal(12345u, t10.Get(999, 513, 17));
+        Assert.Equal(0u, t10.Get(998, 513, 17));
+        t10 = t10.WithVoxel(999, 513, 17, 99999u);
+        Assert.Equal(99999u, t10.Get(999, 513, 17));
+        t10 = t10.WithVoxel(999, 513, 17, 0u);
+        Assert.Equal(Tree64StorageKind.Empty, t10.AsSpan().StorageKind);
+
+        // Byte & ulong widths
+        var tb = new Tree64<byte>(4, (byte)3);
+        tb = tb.WithVoxel(5, 6, 7, (byte)9).WithVoxel(0, 0, 0, (byte)0);
+        Assert.True(tb.AsSpan().IsWellFormed());
+        Assert.Equal((byte)9, tb.Get(5, 6, 7));
+        Assert.Equal((byte)0, tb.Get(0, 0, 0));
+        Assert.Equal((byte)3, tb.Get(1, 1, 1));
+
+        var tu = new Tree64<ulong>(4, 0UL);
+        tu = tu.WithVoxel(15, 14, 13, 0xDEAD_BEEF_CAFE_BABEUL);
+        Assert.True(tu.AsSpan().IsWellFormed());
+        Assert.Equal(0xDEAD_BEEF_CAFE_BABEUL, tu.Get(15, 14, 13));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Phase6A_WithBrick4x4x4DifferentialFuzz(int levels)
+    {
+        int side = 1 << levels;
+        int brickSide = side >> 2;
+        int count = 1 << (levels * 3);
+        var oracle = CreateRichTerrain(levels);
+        var tree = new Tree64(levels, oracle);
+        var rng = new Random(6100 + levels);
+        var brick = new uint[64];
+
+        for (int step = 0; step < 30; step++)
+        {
+            int bx = rng.Next(brickSide);
+            int by = rng.Next(brickSide);
+            int bz = rng.Next(brickSide);
+
+            switch (step % 4)
+            {
+                case 0:
+                    Array.Clear(brick);
+                    break;
+                case 1:
+                    Array.Fill(brick, (uint)(1 + (step % 7)));
+                    break;
+                case 2:
+                    for (int i = 0; i < 64; i++) brick[i] = (uint)(rng.Next(3) == 0 ? 0 : 1 + rng.Next(20));
+                    break;
+                default:
+                    for (int i = 0; i < 64; i++) brick[i] = (uint)(10 + (i % 5));
+                    break;
+            }
+
+            for (int lx = 0; lx < 4; lx++)
+            for (int ly = 0; ly < 4; ly++)
+            for (int lz = 0; lz < 4; lz++)
+                oracle[((bx * 4 + lx) * side + (by * 4 + ly)) * side + (bz * 4 + lz)] = brick[(lx << 4) | (ly << 2) | lz];
+
+            tree = tree.WithBrick4x4x4(bx, by, bz, brick);
+            Assert.True(tree.AsSpan().IsWellFormed());
+        }
+
+        var actual = new uint[count];
+        tree.CopyTo(actual);
+        Assert.Equal(oracle, actual);
+
+        // Collapse entire L2 tree to uniform and empty via WithBrick4x4x4
+        if (levels == 2)
+        {
+            Array.Fill(brick, 88u);
+            var u = tree.WithBrick4x4x4(0, 0, 0, brick);
+            Assert.Equal(Tree64StorageKind.Uniform, u.AsSpan().StorageKind);
+            Array.Clear(brick);
+            var e = u.WithBrick4x4x4(0, 0, 0, brick);
+            Assert.Equal(Tree64StorageKind.Empty, e.AsSpan().StorageKind);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Phase6A_MutableTree64IncrementalFlushAndZeroAllocTryFlush(int levels)
+    {
+        int side = 1 << levels;
+        int count = 1 << (levels * 3);
+        var oracle = CreateRichTerrain(levels);
+        var initial = new Tree64(levels, oracle);
+        var rng = new Random(6200 + levels);
+
+        using var mut = new MutableTree64(initial);
+        Assert.False(mut.HasPendingChanges);
+        Assert.Equal(0, mut.DirtyBrickCount);
+
+        // No-op Flush returns cached snapshot directly
+        var same = mut.Flush();
+        Assert.Equal(initial.Data.ToArray(), same.Data.ToArray());
+
+        // Apply incremental Set edits across multiple flush cycles
+        var dst = new byte[Tree64.GetMaximumSize(levels)];
+        var unpacked = new uint[count];
+        for (int round = 0; round < 5; round++)
+        {
+            for (int e = 0; e < 16; e++)
+            {
+                int x = rng.Next(side);
+                int y = rng.Next(side);
+                int z = rng.Next(side);
+                uint v = (e % 3 == 0) ? 0u : (uint)(1 + rng.Next(30));
+                oracle[(x * side + y) * side + z] = v;
+                mut.Set(x, y, z, v);
+                Assert.Equal(v, mut.Get(x, y, z));
+            }
+
+            if (levels >= 2 && round == 2)
+            {
+                var brick = new uint[64];
+                for (int i = 0; i < 64; i++) brick[i] = (i & 1) == 0 ? 77u : 0u;
+                mut.SetBrick4x4x4(0, 0, 0, brick);
+                for (int lx = 0; lx < 4; lx++)
+                for (int ly = 0; ly < 4; ly++)
+                for (int lz = 0; lz < 4; lz++)
+                    oracle[(lx * side + ly) * side + lz] = brick[(lx << 4) | (ly << 2) | lz];
+                Assert.Equal(brick, mut.GetBrick4x4x4Span(0, 0, 0).ToArray());
+            }
+
+            Assert.True(mut.TryFlush(dst, out int written));
+            Assert.False(mut.HasPendingChanges);
+            var span = Tree64Span.CreateTrusted(dst.AsSpan(0, written));
+            Assert.True(new Tree64Span(dst.AsSpan(0, written)).IsWellFormed());
+            span.CopyTo(unpacked);
+            Assert.Equal(oracle, unpacked);
+
+            var flushed = mut.Flush();
+            Assert.Equal(dst.AsSpan(0, written).ToArray(), flushed.Data.ToArray());
+        }
+
+        // Steady-state 0 B/op GC allocation check on levels == 6 TryFlush!
+        if (levels == 6)
+        {
+            // Warmup & grow slab first
+            for (int w = 0; w < 4; w++)
+            {
+                mut.Set(10 + w, 20, 30, (uint)(w + 10));
+                Assert.True(mut.TryFlush(dst, out _));
+            }
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 8; iter++)
+            {
+                mut.Set(10 + (iter & 3), 20, 30, (uint)(50 + iter));
+                Assert.True(mut.TryFlush(dst, out _));
+            }
+            long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(0L, alloc);
+        }
+
+        // Clear & Fill check
+        mut.Fill(33u);
+        Assert.Equal(Tree64StorageKind.Uniform, mut.Flush().AsSpan().StorageKind);
+        Assert.Equal(33u, mut.Flush().Get(0, 0, 0));
+        mut.Clear();
+        Assert.Equal(Tree64StorageKind.Empty, mut.Flush().AsSpan().StorageKind);
+    }
 }

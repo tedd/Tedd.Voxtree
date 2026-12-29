@@ -250,6 +250,42 @@ public sealed class Tree64<T> where T : unmanaged
         return tree;
     }
 
+    private Tree64(int levels, Snapshot snapshot)
+    {
+        _levels = levels;
+        _snapshot = snapshot;
+    }
+
+    /// <summary>
+    /// Returns a new immutable <see cref="Tree64{T}"/> with the single voxel at <c>(x, y, z)</c> replaced by
+    /// <paramref name="value"/> via O(depth) copy-on-write surgical patching (no full-volume decode or rebuild).
+    /// </summary>
+    public Tree64<T> WithVoxel(int x, int y, int z, T value)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        if (snap.Length == 0)
+            Tree64ThrowHelper.ThrowNotBuilt();
+        byte[]? updated = Tree64Codec<T>.WithVoxelOwnedV1(
+            snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
+            x, y, z, value, out bool unchanged);
+        return unchanged ? new Tree64<T>(_levels, snap) : CreateOwned(_levels, updated!);
+    }
+
+    /// <summary>
+    /// Returns a new immutable <see cref="Tree64{T}"/> with the 4x4x4 brick at <c>(brickX, brickY, brickZ)</c>
+    /// replaced by the 64 contiguous values in <paramref name="brick64"/> (in <see cref="DenseVoxelLayout.Brick4x4x4"/> order).
+    /// </summary>
+    public Tree64<T> WithBrick4x4x4(int brickX, int brickY, int brickZ, ReadOnlySpan<T> brick64)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        if (snap.Length == 0)
+            Tree64ThrowHelper.ThrowNotBuilt();
+        byte[]? updated = Tree64Codec<T>.WithBrick4x4x4OwnedV1(
+            snap.GetSpan(), _levels, snap.Kind, snap.NodeCount, snap.ValueCount, snap.ValuesByteOffset,
+            brickX, brickY, brickZ, brick64, out bool unchanged);
+        return unchanged ? new Tree64<T>(_levels, snap) : CreateOwned(_levels, updated!);
+    }
+
     /// <summary>Gets whether this instance contains a completed build.</summary>
     public bool IsBuilt => Volatile.Read(ref _snapshot).Length != 0;
 
@@ -1059,6 +1095,11 @@ public sealed class Tree64
     public uint Get(int x, int y, int z) => _inner.Get(x, y, z);
     /// <summary>Gets the voxel value and leaf LOD level at <c>(x, y, z)</c>.</summary>
     public uint Get(int x, int y, int z, out int lodLevel) => _inner.Get(x, y, z, out lodLevel);
+    /// <summary>Returns a new <see cref="Tree64"/> with one voxel patched via O(depth) copy-on-write.</summary>
+    public Tree64 WithVoxel(int x, int y, int z, uint value) => new(_inner.WithVoxel(x, y, z, value));
+    /// <summary>Returns a new <see cref="Tree64"/> with one 4x4x4 brick patched via O(depth) copy-on-write.</summary>
+    public Tree64 WithBrick4x4x4(int brickX, int brickY, int brickZ, ReadOnlySpan<uint> brick64) =>
+        new(_inner.WithBrick4x4x4(brickX, brickY, brickZ, brick64));
     /// <summary>Expands into a dense buffer.</summary>
     public void CopyTo(Span<uint> destination, DenseVoxelLayout layout = DenseVoxelLayout.Linear) => _inner.CopyTo(destination, layout);
     /// <summary>Expands into a dense buffer with explicit execution options.</summary>
