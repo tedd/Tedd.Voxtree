@@ -42,6 +42,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 ReadOnlySpan<T> src = MemoryMarshal.Cast<byte, T>(data.Slice((int)valuesOffset, count * ValueSize));
                 if (layout == DenseVoxelLayout.Linear)
                 {
+                    int byteCount = count * ValueSize;
+                    if (byteCount >= 262144 && VoxelWorkScheduler.ComputeTargetConcurrency(8, VoxelWorkProfile.CoherenceSensitive) > 1)
+                    {
+                        CopyDenseLinearParallel(src, dst);
+                        return;
+                    }
                     src.CopyTo(dst);
                     return;
                 }
@@ -104,6 +110,41 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             var strides = new LinearStrides(layout, side);
             ExpandNodeStrided(ref dataRef, ref valBase, 0u, ref dstRef, 0, strides.X, strides.Y, strides.Z, rootShift, rootMask);
+        }
+    }
+
+    private unsafe struct DenseCopyParallelState
+    {
+        public T* SrcPtr;
+        public T* DstPtr;
+        public int ChunkElems;
+    }
+
+    private static unsafe void DenseCopyChunkWorker(object? _, nint stateAddr, int chunk)
+    {
+        ref readonly var s = ref *(DenseCopyParallelState*)stateAddr;
+        int off = chunk * s.ChunkElems;
+        new ReadOnlySpan<T>(s.SrcPtr + off, s.ChunkElems).CopyTo(new Span<T>(s.DstPtr + off, s.ChunkElems));
+    }
+
+    private static unsafe void CopyDenseLinearParallel(ReadOnlySpan<T> src, Span<T> dst)
+    {
+        const int chunks = 8;
+        fixed (T* srcPtr = src)
+        fixed (T* dstPtr = dst)
+        {
+            var state = new DenseCopyParallelState
+            {
+                SrcPtr = srcPtr,
+                DstPtr = dstPtr,
+                ChunkElems = src.Length >> 3
+            };
+#if NET10_0_OR_GREATER
+            VoxelWorkScheduler.Execute(chunks, VoxelWorkProfile.CoherenceSensitive, &DenseCopyChunkWorker, null, (nint)(&state));
+#else
+            nint addr = (nint)(&state);
+            VoxelWorkScheduler.Execute(chunks, VoxelWorkProfile.CoherenceSensitive, i => DenseCopyChunkWorker(null, addr, i));
+#endif
         }
     }
 

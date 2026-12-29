@@ -1276,11 +1276,62 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return SubtreeOutcome.Empty;
 
         int count = Tree64BitOps.PopCount(leafMask);
-        ref T dstRef = ref scratch.ReserveValues(count, out uint fvIdx);
-        nuint outIdx = 0;
         nuint rStride = (nuint)(uint)side;
         nuint pStride = (nuint)(uint)planeStride;
         nuint px = (nuint)(uint)(bx * planeStride + by * side + bz);
+
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+        {
+            ref uint dstU = ref Unsafe.As<T, uint>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxU));
+            ref uint srcU = ref Unsafe.As<T, uint>(ref srcRef);
+            ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+            nuint rStride2 = rStride + rStride;
+            nuint rStride3 = rStride2 + rStride;
+            nuint outU = 0;
+            ulong m = leafMask;
+            for (int dx = 0; dx < 4 && m != 0UL; dx++, px += pStride)
+            {
+                uint mLo = (uint)m & 0xFFu;
+                if (mLo != 0u)
+                {
+                    Vector256<uint> v01 = Vector256.Create(
+                        Vector128.LoadUnsafe(ref srcU, px),
+                        Vector128.LoadUnsafe(ref srcU, px + rStride));
+                    Vector256<int> perm = Avx2.ConvertToVector256Int32(
+                        Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mLo)).AsByte());
+                    Avx2.PermuteVar8x32(v01, perm.AsUInt32()).StoreUnsafe(ref dstU, outU);
+                    outU += (nuint)BitOperations.PopCount(mLo);
+                }
+                m >>= 8;
+                uint mHi = (uint)m & 0xFFu;
+                if (mHi != 0u)
+                {
+                    Vector256<uint> v23 = Vector256.Create(
+                        Vector128.LoadUnsafe(ref srcU, px + rStride2),
+                        Vector128.LoadUnsafe(ref srcU, px + rStride3));
+                    Vector256<int> perm = Avx2.ConvertToVector256Int32(
+                        Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mHi)).AsByte());
+                    Avx2.PermuteVar8x32(v23, perm.AsUInt32()).StoreUnsafe(ref dstU, outU);
+                    outU += (nuint)BitOperations.PopCount(mHi);
+                }
+                m >>= 8;
+            }
+            if (leafMask == ulong.MaxValue)
+            {
+                T first = Unsafe.As<uint, T>(ref dstU);
+                if (IsUniformLeaf64(ref Unsafe.As<uint, T>(ref dstU), in first))
+                {
+                    scratch.ValueCount -= 64;
+                    return SubtreeOutcome.Uniform(first);
+                }
+            }
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxU));
+        }
+#endif
+
+        ref T dstRef = ref scratch.ReserveValues(count, out uint fvIdx);
+        nuint outIdx = 0;
 
         for (int dx = 0; dx < 4; dx++, px += pStride)
         {

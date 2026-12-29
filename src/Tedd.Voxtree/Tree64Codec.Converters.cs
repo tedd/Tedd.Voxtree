@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if NET10_0_OR_GREATER
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 
 namespace Tedd.Voxtree;
@@ -744,8 +745,45 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         int count = BitOperations.PopCount(leafMask);
-        ref uint dstRef = ref Unsafe.As<T, uint>(ref scratch.ReserveValues(count, out uint firstIdx));
-        nuint outIdx = 0;
+        if (Avx2.IsSupported)
+        {
+            ref uint dstRef = ref Unsafe.As<T, uint>(ref scratch.ReserveValuesWithSlack(count, 8, out uint firstIdx));
+            ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+            nuint outIdx = 0;
+            px = (nuint)(uint)baseOffset;
+            ulong m = leafMask;
+            for (int x = 0; x < 4 && m != 0UL; x++, px += pStride)
+            {
+                uint mLo = (uint)m & 0xFFu;
+                if (mLo != 0u)
+                {
+                    Vector256<uint> v01 = Vector256.Create(
+                        Vector128.LoadUnsafe(ref srcRef, px),
+                        Vector128.LoadUnsafe(ref srcRef, px + rStride));
+                    Vector256<int> perm = Avx2.ConvertToVector256Int32(
+                        Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mLo)).AsByte());
+                    Avx2.PermuteVar8x32(v01, perm.AsUInt32()).StoreUnsafe(ref dstRef, outIdx);
+                    outIdx += (nuint)BitOperations.PopCount(mLo);
+                }
+                m >>= 8;
+                uint mHi = (uint)m & 0xFFu;
+                if (mHi != 0u)
+                {
+                    Vector256<uint> v23 = Vector256.Create(
+                        Vector128.LoadUnsafe(ref srcRef, px + rStride2),
+                        Vector128.LoadUnsafe(ref srcRef, px + rStride3));
+                    Vector256<int> perm = Avx2.ConvertToVector256Int32(
+                        Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mHi)).AsByte());
+                    Avx2.PermuteVar8x32(v23, perm.AsUInt32()).StoreUnsafe(ref dstRef, outIdx);
+                    outIdx += (nuint)BitOperations.PopCount(mHi);
+                }
+                m >>= 8;
+            }
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdx));
+        }
+
+        ref uint dstRefScalar = ref Unsafe.As<T, uint>(ref scratch.ReserveValues(count, out uint firstIdxS));
+        nuint outIdxS = 0;
         px = (nuint)(uint)baseOffset;
         for (int x = 0; x < 4; x++, px += pStride)
         {
@@ -758,19 +796,19 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 if (nib == 0u) continue;
                 if (nib == 0xFu)
                 {
-                    Vector128.LoadUnsafe(ref srcRef, py).StoreUnsafe(ref dstRef, outIdx);
-                    outIdx += 4;
+                    Vector128.LoadUnsafe(ref srcRef, py).StoreUnsafe(ref dstRefScalar, outIdxS);
+                    outIdxS += 4;
                     continue;
                 }
                 while (nib != 0u)
                 {
                     int z = BitOperations.TrailingZeroCount(nib);
-                    Unsafe.Add(ref dstRef, outIdx++) = Unsafe.Add(ref srcRef, py + (nuint)(uint)z);
+                    Unsafe.Add(ref dstRefScalar, outIdxS++) = Unsafe.Add(ref srcRef, py + (nuint)(uint)z);
                     nib &= nib - 1u;
                 }
             }
         }
-        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdx));
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdxS));
     }
 
     [SkipLocalsInit]
@@ -823,8 +861,20 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         int count = BitOperations.PopCount(leafMask);
-        ref byte dstRef = ref Unsafe.As<T, byte>(ref scratch.ReserveValues(count, out uint firstIdx));
-        nuint outIdx = 0;
+        if (Ssse3.IsSupported)
+        {
+            ref byte dstRef = ref Unsafe.As<T, byte>(ref scratch.ReserveValuesWithSlack(count, 8, out uint firstIdx));
+            ref ulong permRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.CompressPerm8);
+            nuint outIdx = 0;
+            CompactPlane16Byte(p0, (uint)leafMask & 0xFFFFu, ref permRef, ref dstRef, ref outIdx);
+            CompactPlane16Byte(p1, (uint)(leafMask >> 16) & 0xFFFFu, ref permRef, ref dstRef, ref outIdx);
+            CompactPlane16Byte(p2, (uint)(leafMask >> 32) & 0xFFFFu, ref permRef, ref dstRef, ref outIdx);
+            CompactPlane16Byte(p3, (uint)(leafMask >> 48), ref permRef, ref dstRef, ref outIdx);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdx));
+        }
+
+        ref byte dstRefS = ref Unsafe.As<T, byte>(ref scratch.ReserveValues(count, out uint firstIdxS));
+        nuint outIdxS = 0;
         Span<byte> flat = stackalloc byte[64];
         ref byte flatRef = ref MemoryMarshal.GetReference(flat);
         p0.StoreUnsafe(ref flatRef, 0);
@@ -836,10 +886,33 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         while (rem != 0UL)
         {
             int b = BitOperations.TrailingZeroCount(rem);
-            Unsafe.Add(ref dstRef, outIdx++) = Unsafe.Add(ref flatRef, (nuint)(uint)b);
+            Unsafe.Add(ref dstRefS, outIdxS++) = Unsafe.Add(ref flatRef, (nuint)(uint)b);
             rem &= rem - 1UL;
         }
-        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdx));
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, firstIdxS));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompactPlane16Byte(Vector128<byte> plane, uint mask16, ref ulong permRef, ref byte dstRef, ref nuint outIdx)
+    {
+        if (mask16 == 0u) return;
+        uint mLo = mask16 & 0xFFu;
+        if (mLo != 0u)
+        {
+            Vector128<byte> perm = Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mLo)).AsByte();
+            Vector128<byte> c = Ssse3.Shuffle(plane, perm);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstRef, outIdx), c.AsUInt64().GetElement(0));
+            outIdx += (nuint)BitOperations.PopCount(mLo);
+        }
+        uint mHi = mask16 >> 8;
+        if (mHi != 0u)
+        {
+            Vector128<byte> hi = Vector128.CreateScalarUnsafe(plane.AsUInt64().GetElement(1)).AsByte();
+            Vector128<byte> perm = Vector128.CreateScalarUnsafe(Unsafe.Add(ref permRef, (nuint)mHi)).AsByte();
+            Vector128<byte> c = Ssse3.Shuffle(hi, perm);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstRef, outIdx), c.AsUInt64().GetElement(0));
+            outIdx += (nuint)BitOperations.PopCount(mHi);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1139,6 +1212,102 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
+    private static SubtreeOutcome BuildStridedLeaf4UnitXUInt32(
+        ref uint srcRef,
+        int baseOffset,
+        int sy,
+        int sz,
+        ref TopDownScratch scratch)
+    {
+        uint first = Unsafe.Add(ref srcRef, (nuint)(uint)baseOffset);
+        Vector128<uint> vFirst = Vector128.Create(first);
+        Vector128<uint> diff = Vector128<uint>.Zero;
+        nuint uSy = (nuint)(uint)sy;
+        nuint uSz = (nuint)(uint)sz;
+        nuint uSz2 = uSz + uSz;
+        nuint uSz3 = uSz2 + uSz;
+        nuint py = (nuint)(uint)baseOffset;
+
+        for (int y = 0; y < 4; y++, py += uSy)
+        {
+            diff |= (Vector128.LoadUnsafe(ref srcRef, py) ^ vFirst)
+                  | (Vector128.LoadUnsafe(ref srcRef, py + uSz) ^ vFirst)
+                  | (Vector128.LoadUnsafe(ref srcRef, py + uSz2) ^ vFirst)
+                  | (Vector128.LoadUnsafe(ref srcRef, py + uSz3) ^ vFirst);
+        }
+
+        if (diff == Vector128<uint>.Zero)
+            return first == 0u ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(Unsafe.As<uint, T>(ref first));
+
+        // 4x4 SSE2 transpose of (z=0..3, x=0..3) -> (x=0..3, z=0..3) per y in 0..3 into L1D buf[64]!
+        Span<uint> buf = stackalloc uint[64];
+        ref uint bufRef = ref MemoryMarshal.GetReference(buf);
+        Vector128<uint> vZero = Vector128<uint>.Zero;
+        ulong zeroMask = 0UL;
+        py = (nuint)(uint)baseOffset;
+
+        for (int y = 0; y < 4; y++, py += uSy)
+        {
+            Vector128<uint> r0 = Vector128.LoadUnsafe(ref srcRef, py);
+            Vector128<uint> r1 = Vector128.LoadUnsafe(ref srcRef, py + uSz);
+            Vector128<uint> r2 = Vector128.LoadUnsafe(ref srcRef, py + uSz2);
+            Vector128<uint> r3 = Vector128.LoadUnsafe(ref srcRef, py + uSz3);
+
+            Vector128<uint> t0 = Sse2.UnpackLow(r0, r1);
+            Vector128<uint> t1 = Sse2.UnpackHigh(r0, r1);
+            Vector128<uint> t2 = Sse2.UnpackLow(r2, r3);
+            Vector128<uint> t3 = Sse2.UnpackHigh(r2, r3);
+
+            Vector128<uint> x0 = Sse2.UnpackLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            Vector128<uint> x1 = Sse2.UnpackHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            Vector128<uint> x2 = Sse2.UnpackLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+            Vector128<uint> x3 = Sse2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+
+            nuint yOff = (nuint)(uint)(y << 2);
+            x0.StoreUnsafe(ref bufRef, yOff);
+            x1.StoreUnsafe(ref bufRef, 16 + yOff);
+            x2.StoreUnsafe(ref bufRef, 32 + yOff);
+            x3.StoreUnsafe(ref bufRef, 48 + yOff);
+
+            int yShift = y << 2;
+            ulong z0 = Vector128.Equals(x0, vZero).ExtractMostSignificantBits();
+            ulong z1 = Vector128.Equals(x1, vZero).ExtractMostSignificantBits();
+            ulong z2 = Vector128.Equals(x2, vZero).ExtractMostSignificantBits();
+            ulong z3 = Vector128.Equals(x3, vZero).ExtractMostSignificantBits();
+            zeroMask |= (z0 << yShift) | (z1 << (16 + yShift)) | (z2 << (32 + yShift)) | (z3 << (48 + yShift));
+        }
+
+        ulong leafMask = ~zeroMask;
+        if (leafMask == ulong.MaxValue)
+        {
+            ref uint fullDst = ref Unsafe.As<T, uint>(ref scratch.ReserveValues(64, out uint fvFull));
+            buf.CopyTo(MemoryMarshal.CreateSpan(ref fullDst, 64));
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvFull));
+        }
+
+        int count = BitOperations.PopCount(leafMask);
+        if (Avx2.IsSupported)
+        {
+            ref uint dstU = ref Unsafe.As<T, uint>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxU));
+            CompactLeaf64UInt32(leafMask, ref bufRef, ref dstU);
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxU));
+        }
+
+        ref uint dstS = ref Unsafe.As<T, uint>(ref scratch.ReserveValues(count, out uint fvIdxS));
+        nuint outIdx = 0;
+        ulong rem = leafMask;
+        while (rem != 0UL)
+        {
+            int b = BitOperations.TrailingZeroCount(rem);
+            Unsafe.Add(ref dstS, outIdx++) = Unsafe.Add(ref bufRef, (nuint)(uint)b);
+            rem &= rem - 1UL;
+        }
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxS));
+    }
+#endif
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
 #endif
     private static SubtreeOutcome BuildStridedLeaf4(
         ref T srcRef,
@@ -1146,6 +1315,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         in LinearStrides strides,
         ref TopDownScratch scratch)
     {
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && strides.X == 1 && Sse2.IsSupported)
+            return BuildStridedLeaf4UnitXUInt32(ref Unsafe.As<T, uint>(ref srcRef), baseOffset, strides.Y, strides.Z, ref scratch);
+#endif
         Span<T> buf = stackalloc T[64];
         T first = Unsafe.Add(ref srcRef, (nuint)(uint)baseOffset);
         bool allSame = true;
@@ -1251,6 +1424,100 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
+    private static SubtreeOutcome BuildMortonLeaf4UInt32Avx2(
+        ref uint uRef,
+        ref TopDownScratch scratch)
+    {
+        uint f = uRef;
+        Vector256<uint> vF = Vector256.Create(f);
+        Vector256<uint> diff =
+            (Vector256.LoadUnsafe(ref uRef, 0) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 8) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 16) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 24) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 32) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 40) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 48) ^ vF) |
+            (Vector256.LoadUnsafe(ref uRef, 56) ^ vF);
+        if (diff == Vector256<uint>.Zero)
+            return f == 0u ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(Unsafe.As<uint, T>(ref f));
+
+        // In-register AVX2 4x4x4 Morton -> Tree64 transpose (SIMD-08):
+        // Permute [0,4,2,6, 1,5,3,7] + UnpackLow/High 64-bit + Permute2x128!
+        Span<uint> buf = stackalloc uint[64];
+        ref uint bufRef = ref MemoryMarshal.GetReference(buf);
+        Vector256<uint> pIdx = Vector256.Create(0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u);
+        Vector256<uint> vZero = Vector256<uint>.Zero;
+
+        // Pair (m0, m4) -> slots 0..7 (t0) and 16..23 (t2)
+        Vector256<uint> a = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 0), pIdx);
+        Vector256<uint> b = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 32), pIdx);
+        Vector256<uint> y0 = Avx2.UnpackLow(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        Vector256<uint> y1 = Avx2.UnpackHigh(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        Vector256<uint> t0 = Avx2.Permute2x128(y0, y1, 0x20);
+        Vector256<uint> t2 = Avx2.Permute2x128(y0, y1, 0x31);
+        t0.StoreUnsafe(ref bufRef, 0);
+        t2.StoreUnsafe(ref bufRef, 16);
+        ulong zeroMask =
+            (ulong)Vector256.Equals(t0, vZero).ExtractMostSignificantBits() |
+            ((ulong)Vector256.Equals(t2, vZero).ExtractMostSignificantBits() << 16);
+
+        // Pair (m2, m6) -> slots 8..15 (t1) and 24..31 (t3)
+        a = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 16), pIdx);
+        b = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 48), pIdx);
+        y0 = Avx2.UnpackLow(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        y1 = Avx2.UnpackHigh(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        Vector256<uint> t1 = Avx2.Permute2x128(y0, y1, 0x20);
+        Vector256<uint> t3 = Avx2.Permute2x128(y0, y1, 0x31);
+        t1.StoreUnsafe(ref bufRef, 8);
+        t3.StoreUnsafe(ref bufRef, 24);
+        zeroMask |=
+            ((ulong)Vector256.Equals(t1, vZero).ExtractMostSignificantBits() << 8) |
+            ((ulong)Vector256.Equals(t3, vZero).ExtractMostSignificantBits() << 24);
+
+        // Pair (m1, m5) -> slots 32..39 (t4) and 48..55 (t6)
+        a = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 8), pIdx);
+        b = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 40), pIdx);
+        y0 = Avx2.UnpackLow(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        y1 = Avx2.UnpackHigh(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        Vector256<uint> t4 = Avx2.Permute2x128(y0, y1, 0x20);
+        Vector256<uint> t6 = Avx2.Permute2x128(y0, y1, 0x31);
+        t4.StoreUnsafe(ref bufRef, 32);
+        t6.StoreUnsafe(ref bufRef, 48);
+        zeroMask |=
+            ((ulong)Vector256.Equals(t4, vZero).ExtractMostSignificantBits() << 32) |
+            ((ulong)Vector256.Equals(t6, vZero).ExtractMostSignificantBits() << 48);
+
+        // Pair (m3, m7) -> slots 40..47 (t5) and 56..63 (t7)
+        a = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 24), pIdx);
+        b = Avx2.PermuteVar8x32(Vector256.LoadUnsafe(ref uRef, 56), pIdx);
+        y0 = Avx2.UnpackLow(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        y1 = Avx2.UnpackHigh(a.AsUInt64(), b.AsUInt64()).AsUInt32();
+        Vector256<uint> t5 = Avx2.Permute2x128(y0, y1, 0x20);
+        Vector256<uint> t7 = Avx2.Permute2x128(y0, y1, 0x31);
+        t5.StoreUnsafe(ref bufRef, 40);
+        t7.StoreUnsafe(ref bufRef, 56);
+        zeroMask |=
+            ((ulong)Vector256.Equals(t5, vZero).ExtractMostSignificantBits() << 40) |
+            ((ulong)Vector256.Equals(t7, vZero).ExtractMostSignificantBits() << 56);
+
+        ulong leafMask = ~zeroMask;
+        if (leafMask == ulong.MaxValue)
+        {
+            ref uint fullDst = ref Unsafe.As<T, uint>(ref scratch.ReserveValues(64, out uint fvFull));
+            buf.CopyTo(MemoryMarshal.CreateSpan(ref fullDst, 64));
+            return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvFull));
+        }
+
+        int count = BitOperations.PopCount(leafMask);
+        ref uint dstU = ref Unsafe.As<T, uint>(ref scratch.ReserveValuesWithSlack(count, 8, out uint fvIdxU));
+        CompactLeaf64UInt32(leafMask, ref bufRef, ref dstU);
+        return SubtreeOutcome.FromNode(new Tree64Node(0UL, leafMask, 0u, fvIdxU));
+    }
+#endif
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
 #endif
     private static SubtreeOutcome BuildMortonLeaf4(
         ref T srcRef,
@@ -1261,6 +1528,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         T first = blockRef;
 
 #if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+            return BuildMortonLeaf4UInt32Avx2(ref Unsafe.As<T, uint>(ref blockRef), ref scratch);
+
         if (Vector256.IsHardwareAccelerated)
         {
             if (Unsafe.SizeOf<T>() == 4)
