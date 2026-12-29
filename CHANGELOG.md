@@ -2,6 +2,37 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.5.0
+
+### Added
+
+- **Zero-copy in-place GPU staging buffer patching (`MutableTree64<T>.TryFlushInPlace`, `MutableTree64.TryFlushInPlace`):**
+  Added `TryFlushInPlace(Span<byte> buffer, ref int bytesWritten, Tree64BuildOptions options = default)` and `TryFlushInPlace(Span<uint> bufferWords, ref int wordsWritten, Tree64BuildOptions options = default)` on both `MutableTree64<T>` and `MutableTree64`. Tracks the previously emitted brick layout lazily in pooled scratch arrays and patches only modified 4×4×4 bricks in place when their value count and topology are preserved (falling back seamlessly to full `TryFlush` on structural splits, collapses, or first flush). Delivers **12.13×** (`9.39 µs → 774 ns`, `p = 6.47e-11`, **0 B/op**) over direct Format v2 `TryFlush` (**81.2×** vs v3.5.0 V2 `TryBuild`, **126.2×** vs v3.4.0 V2 `TryBuild`) and **11.65×** (`9.40 µs → 806 ns`, `p = 2.85e-10`, **0 B/op**) over Format v1 `TryFlush`.
+
+### Performance
+
+- **Format v2 full parity across decode, `ToOctree`, `MutableTree64`, `WithVoxel`, and parallel build (`cb7c808`, `f23c776`, `197efa0`):**
+  Unified Format v1 and v2 `ToOctree`/`TryToOctree` under a zero-cost `ITree64OctreeReader` generic struct policy with direct single-pass + parallel L3 fusion (eliminating a 1 MiB dense Morton array rent and scalar rebuild), added full SIMD/Morton/Strided (`ExpandLeaf4StridedUnitXUInt32` 4×4 SSE2 transpose) and parallel `CopyToFastV2`/`CopyToParallelV2`, parallelized Format v2 Pass 3 value-slab copy (`FinalizePass3V2ValuesWorker`), fixed `PAR-01` false sharing in `RaycastBatchAosTrustedV2`/`SoaTrustedV2` via 128 B padded `Tree64ParallelFlag*`, added a direct single-pass Format v2 emitter to `MutableTree64` (eliminating `EmitState` + BFS double-copy), and added direct single-copy splice fast paths (`ApplyLeafMixedDirectV2`, `ApplyCoarseSplitDirectV2`, and V1 `ApplyCoarseSplitToTreeV1`) eliminating 4× `V2 → V1 → patch → V1 → V2` transcodes. Across 10-block confirmatory benchmarks vs `3.4.0` (6/6 improved, `p ≤ 0.00023`):
+  - Format v2 `CopyTo(LinearZYX)` (`64³`): **6.50×** (`249.9 → 38.5 µs`, 0 B — now **1.38× faster than Format v1**).
+  - Format v2 `CopyTo(Morton)` (`64³`): **5.74×** (`151.0 → 26.3 µs`, 0 B — now **1.06× faster than Format v1**).
+  - Format v2 `ToOctree` (`64³`): **5.66×** (`554.5 → 97.9 µs`, 0 B — now **1.05× faster than Format v1**).
+  - Format v2 `MutableTree64.TryFlush` (16 edits, `64³`): **5.46×** (`61.2 → 11.2 µs`, 0 B; **5.71×** vs V2 `TryBuild`).
+  - Format v2 `WithVoxel` / `WithBrick4x4x4` (`64³`): **2.87×** (`142.9 → 49.8 µs`, **-491.8 KB/op** — now **1.14× faster and 14.8 KB smaller than Format v1**).
+  - Format v2 `Tree64.Build` (`64³`): **1.43×** (`97.7 → 68.4 µs`, 0 B).
+- **Zero-spill 4-wide SIMD + `shift==2` parent-node cache `GetBatch` (`8cf666b`, `9ec04ba`, `f97ef9e`):**
+  Added AVX2 overlapped-tail `ValidateCoordsBatch`, `ILodWritePolicy` unswitching, unified 24-bit brick keys with direct `ref T` cache pointers, 4-wide `Vector128<uint>` `Sse41.TestZ` coherent brick fast paths (`GetTreeBatchCoherentSimd4V1`/`V2`) with 16 B SIMD copies and branchless `WritePartialNibble4`, plus a `shift == 2` (`16³`) parent-node cache in `CoherentBrickMissState` (**2.12×** faster coherent `GetBatch` `31.9 → 15.1 µs`, `p = 5.17e-10`, `zero_overlap: true`, **0 B**; **1.24×** faster random `GetBatch` `34.0 → 27.5 µs`, `p = 2.00e-05`, **1.65×** faster than scalar `Get`).
+- **Last-L3 CCD confinement on `64³` 2-pass parallel converters (`21925f5`):**
+  Added `VoxelWorkProfile.LastL3` in `VoxelWorkScheduler` and confined `levels == 6` (`64³`, L3-resident) 2-pass slab converters in `Tree64Codec.Parallel` to the last L3 domain, eliminating cross-CCD Infinity Fabric bouncing (**1.66×** `Dense Morton → Tree64` `65.0 → 39.0 µs`, **1.61×** `Dense ZYX → Tree64` `92.7 → 57.5 µs`, **1.39×** `Octree v1 → Tree64` `79.2 → 57.0 µs` vs `3.4.0`; **2.11×–2.79×** cumulative vs `3.3.0`).
+- **Dynamic PGO + `[InlineArray(4)]` stack in `RaycastTree` / `RaycastTreeV2` (`9d521f6`):**
+  Removed `[AggressiveOptimization]` so Tier 1 Dynamic PGO optimizes hot DDA branches, replaced `stackalloc uint[6]` with `[InlineArray(4)] Tree64NodeStack4` (dropping GS stack cookies), eliminated 3 GPRs in the leaf loop, and outlined cold miss paths (**1.17×–1.18×** faster `RaycastBatch` AoS/SoA `9.7–9.8 → 8.2–8.4 µs` vs `3.4.0`; **2.37×–2.85×** cumulative single-ray vs `3.3.0`).
+- **Cumulative `3.3.0 → 3.5.0` core `Tree64` gains (8/8 confirmatory improved, `p ≤ 0.00124`):**
+  `Tree64.CopyTo` Dense **54.28×** (`470.1 → 8.66 µs`, ~121 GB/s), `Tree64.Build` coarse LOD **27.06×** (`1.350 ms → 49.9 µs`), `Tree64.ToOctree` **6.82×** wall / **8.39×** cycles (`894.6 → 131.1 µs`), `Raycast` Dense **2.85×**, `Dense Morton → Tree64` **2.79×**, `Raycast` Tree **2.37×**, `Dense Linear → Tree64` **2.12×**, and `Octree v1 → Tree64` **2.11×**.
+
+### Compatibility
+
+- 100% backward compatible with all existing `Octree`, `OctreeChunk`, `OctreeWorld`, `WorldEntity`, and `Tree64` Format v1/v2 APIs and serialized formats.
+- Verified with **1,581 / 1,581** passing tests across `net11.0` (528), `net10.0` (527), and `net8.0` / `netstandard2.1` (526) with 0 warnings and 0 errors in `Tedd.Voxtree`.
+
 ## 3.4.0
 
 ### Added

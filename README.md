@@ -33,10 +33,10 @@ performance must be measured on the deployment hardware.
 dotnet add package Tedd.Voxtree
 ```
 
-To reference version 3.4.0, add this entry to your project.
+To reference version 3.5.0, add this entry to your project.
 
 ```xml
-<PackageReference Include="Tedd.Voxtree" Version="3.4.0" />
+<PackageReference Include="Tedd.Voxtree" Version="3.5.0" />
 ```
 
 ## Supported capabilities
@@ -45,7 +45,7 @@ To reference version 3.4.0, add this entry to your project.
 | --- | --- |
 | Dense buffers | Six linear axis orders, Morton order, and brick-native `Brick4x4x4` order, checked and typed indexing, conversion, channel-major views, and aligned or rectangular extraction |
 | Single channel | Owned `Octree`/`Octree<T>` and zero-copy `OctreeSpan`/`OctreeSpan<T>`; owned, caller-buffer, and dense builds; validation and versioned serialization |
-| GPU ray-tracing (`Tree64`) | Word-aligned Format v1 and cache-line-aligned Format v2 (32 B internal + 16 B leaf) 64-trees (`Tree64`/`Tree64<T>`, `Tree64Span`/`Tree64Span<T>`), trusted zero-copy wrappers (`CreateTrusted`, `FromTrustedBuffer`/`FromTrustedMemory`), parallel top-down & `ITree64FastSampler<T>` builders, batched queries (`GetBatch`, `CopyRegion`, AVX2 `RaycastBatch` AoS/SoA), O(depth) `WithVoxel`/`WithBrick4x4x4`, dirty-brick `MutableTree64<T>`, zero-alloc `TryToOctree`, reusable `Tree64ConverterScratch<T>`, and outer-parallel `ConvertBatch` full/shell converters |
+| GPU ray-tracing (`Tree64`) | Word-aligned Format v1 and full-parity cache-line-aligned Format v2 (32 B internal + 16 B leaf) 64-trees (`Tree64`/`Tree64<T>`, `Tree64Span`/`Tree64Span<T>`), trusted zero-copy wrappers (`CreateTrusted`, `FromTrustedBuffer`/`FromTrustedMemory`), parallel top-down & `ITree64FastSampler<T>` builders, SIMD batched queries (`GetBatch`, `CopyRegion`, AVX2 `RaycastBatch` AoS/SoA), O(depth) direct-splice `WithVoxel`/`WithBrick4x4x4`, dirty-brick `MutableTree64<T>` with zero-copy `TryFlushInPlace`, zero-alloc `TryToOctree`, reusable `Tree64ConverterScratch<T>`, and outer-parallel `ConvertBatch` full/shell converters |
 | Spatial queries | Point lookup, filters, `Any`, match counts, bounded hit enumeration, rectangular decode, aligned block decode, and nearest-match search |
 | Multi-channel chunks | Immutable `OctreeChunk`/`OctreeChunk<T>` snapshots, selective channel rebuilds, full chunk packets, and borrowed channel encodings |
 | Intensive editing | `HotOctreeChunk`/`HotOctreeChunk<T>` retain channel-major dense Morton data and re-encode once on commit |
@@ -892,22 +892,33 @@ var brickBuf = new uint[trustedSpan.Count];
 trustedSpan.CopyTo(brickBuf, DenseVoxelLayout.Brick4x4x4);
 ```
 
-### Incremental edits (`WithVoxel`, `WithBrick4x4x4`, `MutableTree64<T>`)
+### Incremental edits (`WithVoxel`, `WithBrick4x4x4`, `MutableTree64<T>`, `TryFlushInPlace`)
 
 - **Immutable surgical edits:** `tree.WithVoxel(x, y, z, value)` and
   `tree.WithBrick4x4x4(bx, by, bz, brick64)` update only the root-to-leaf path
-  (using a single-copy direct splice for in-place mixed leaves) without
+  using direct single-copy splices across both Format v1 and Format v2 without
   rebuilding untouched subtrees.
-- **Dirty-brick mutable staging:** `MutableTree64<T>` / `MutableTree64` keeps a
-  `Brick4x4x4` grid with a `ulong[]` dirty-brick bitmap so `Set` /
-  `SetBrick4x4x4` run in O(1) and `Flush()` / `TryFlush(...)` re-encode only
-  modified bricks with zero steady-state allocations across all TFMs:
+- **Dirty-brick mutable staging & in-place GPU buffer patching:**
+  `MutableTree64<T>` / `MutableTree64` keeps a `Brick4x4x4` grid with a
+  `ulong[]` dirty-brick bitmap so `Set` / `SetBrick4x4x4` run in O(1),
+  `TryFlush(...)` re-encodes only modified bricks with zero steady-state
+  allocations across all TFMs (both Format v1 and Format v2), and
+  `TryFlushInPlace(buffer, ref written, options)` patches only modified bricks
+  directly inside an existing GPU staging buffer in ~774 ns (`0 B/op`) when the
+  brick value layout is unchanged (falling back seamlessly to full `TryFlush` on
+  structural splits/collapses):
 
 ```csharp
 using var editable = new MutableTree64(sourceTree);
+int wordsWritten = 0;
+
+// Initial flush populates the caller-owned GPU staging buffer (Format v2):
+editable.TryFlushInPlace(gpuWords, ref wordsWritten, Tree64BuildOptions.FormatV2);
+
+// Subsequent value-only edits patch modified bricks in place (~774 ns, 0 B/op):
 editable[12, 24, 36] = 7u;
 editable.SetBrick4x4x4(bx: 1, by: 2, bz: 3, brick64);
-editable.TryFlush(gpuWords, out int updatedWords);
+editable.TryFlushInPlace(gpuWords, ref wordsWritten, Tree64BuildOptions.FormatV2);
 ```
 
 ### Binary Format v2 (`Tree64FormatVersion.V2`)
@@ -917,8 +928,12 @@ Selecting `Tree64BuildOptions.FormatV2` emits a 32-byte header, 32-byte
 cache-line-aligned internal nodes (2 per 64 B line, zero splits), 16-byte
 cache-line-aligned leaf nodes (4 per 64 B line, **~31% smaller node buffer**),
 and 16-byte-aligned values. Every `Tree64` / `Tree64Span` query, validator,
-converter, and `MutableTree64` auto-dispatches transparently on both v1 and v2
-headers (`EncodingVersion`, `InternalNodeCount`, `LeafNodeCount`).
+converter, `WithVoxel`, and `MutableTree64` auto-dispatches transparently on
+both v1 and v2 headers (`EncodingVersion`, `InternalNodeCount`,
+`LeafNodeCount`) — and as of `3.5.0`, Format v2 is **faster than Format v1**
+across `IsWellFormed` (**1.83×**), `CopyTo(LinearZYX)` (**1.38×**), `WithVoxel`
+(**1.14×** and 14.8 KB smaller), `CopyTo(Morton)` (**1.06×**), `ToOctree`
+(**1.05×**), and `TryFlushInPlace` (`774 ns` vs `806 ns`).
 
 ## Validation and errors
 
@@ -1056,54 +1071,69 @@ VoxelParallelOptions.PlacementMode = VoxelThreadPlacementMode.Adaptive;
 VoxelParallelOptions.DynamicLoadAdaptation = true;
 ```
 
-## 3.4.0 Tree64 performance benchmarks
+## 3.5.0 Tree64 performance benchmarks
 
 Measured with DotNetLab across **10 independent fresh-process randomized blocks**
 on an AMD Ryzen 9 5950X (16 physical cores / 32 logical threads, 2× 32 MiB L3
 CCDs, Windows x64, `.NET 11.0.1` Release, `affinity_mode: "none"`, independent
 oracle validation on every scenario).
 
-### Core Tree64 GPU-tree & converter optimizations (`3.3.0` → `3.4.0`, 29/29 faster, 0 regressions)
+### Round 2 (`3.4.0 → 3.5.0`) `TryFlushInPlace`, Format v2 parity & SIMD/L3 gains (0 regressions)
 
-| Workload | 3.3.0 (mean) | 3.4.0 (mean) | Speedup | Alloc Δ / op |
+| Workload | Baseline (`3.4.0` / `TryFlush`) | `3.5.0` (mean) | Speedup | Alloc Δ / op |
 | --- | ---: | ---: | ---: | ---: |
-| `Tree64.CopyTo` Dense (`64³`, ~95 GB/s) | 491.4 µs | **11.0 µs** | **44.53×** | 0 B |
-| `Tree64.Build` coarse LOD (`64³`) | 1.761 ms | **88.1 µs** | **19.99×** | 0 B |
-| `Tree64.CopyTo` `LinearZYX` (`64³`, SSE2 4×4 transpose) | 779.1 µs | **40.1 µs** | **19.45×** | 0 B |
-| `Tree64.CopyTo` `Morton` (`64³`, AVX2 4×4×4 transpose) | 697.8 µs | **37.9 µs** | **18.41×** | 0 B |
-| `Tree64.CopyTo` `Linear` (`64³`) | 658.8 µs | **36.0 µs** | **18.28×** | 0 B |
+| `MutableTree64.TryFlushInPlace` V2 vs V2 `TryFlush` (16 edits, `64³`) | 9.39 µs | **774.2 ns** | **12.13×** (**81×** vs V2 `TryBuild`, **126×** vs `3.4.0` V2 `TryBuild`) | **0 B** |
+| `MutableTree64.TryFlushInPlace` V1 vs V1 `TryFlush` (16 edits, `64³`) | 9.40 µs | **806.3 ns** | **11.65×** (**>128×** vs `3.3.0` Dense build) | **0 B** |
+| Format v2 `CopyTo(LinearZYX)` (`64³`, SSE2 4×4 transpose + parallel) | 249.9 µs | **38.5 µs** | **6.50×** (**1.38×** faster than Format v1) | 0 B |
+| Format v2 `CopyTo(Morton)` (`64³`, AVX2 4×4×4 transpose + parallel) | 151.0 µs | **26.3 µs** | **5.74×** (**1.06×** faster than Format v1) | 0 B |
+| Format v2 `ToOctree` (`64³`, direct `ITree64OctreeReader` + L3 fusion) | 554.5 µs | **97.9 µs** | **5.66×** (**1.05×** faster than Format v1) | 0 B |
+| Format v2 `MutableTree64.TryFlush` (16 edits, `64³`, direct emitter) | 61.2 µs | **11.2 µs** | **5.46×** (**5.71×** vs V2 `TryBuild`) | **0 B** |
+| Format v2 `WithVoxel` (`64³`, direct single-copy splice) | 142.9 µs | **49.8 µs** | **2.87×** (**1.14×** faster than Format v1) | **-491.8 KB** |
+| `GetBatch` coherent (`64³`, 4-wide SIMD + `shift==2` parent cache) | 31.9 µs | **15.1 µs** | **2.12×** (**~3.2×** vs scalar `Get`) | 0 B |
+| `Dense Morton → Tree64` Full `uint` (`64³`, Last-L3 CCD confinement) | 65.0 µs | **39.0 µs** | **1.66×** (**2.79×** vs `3.3.0`) | 0 B |
+| `Dense ZYX → Tree64` Full `uint` (`64³`, Last-L3 CCD confinement) | 92.7 µs | **57.5 µs** | **1.61×** | 0 B |
+| Format v2 `Tree64.Build` (`64³`, parallel Pass 3 value slab) | 97.7 µs | **68.4 µs** | **1.43×** | 0 B |
+| `Octree v1 → Tree64` Full `uint` (`64³`, Last-L3 CCD confinement) | 79.2 µs | **57.0 µs** | **1.39×** (**2.11×** vs `3.3.0`) | 0 B |
+| `GetBatch` random (`64³`, AVX2 bounds + unswitched 4-way MLP) | 34.0 µs | **27.5 µs** | **1.24×** (**1.65×** vs scalar `Get`) | 0 B |
+| `RaycastBatch` SoA / AoS (512 rays, Dynamic PGO + `InlineArray(4)`) | 9.7–9.8 µs | **8.2–8.4 µs** | **1.17–1.18×** (**~4.5×** vs scalar `Raycast`) | 0 B |
+
+### Cumulative core Tree64 GPU-tree & converter optimizations (`3.3.0` → `3.5.0`, 0 regressions)
+
+| Workload | 3.3.0 (mean) | 3.5.0 (mean) | Speedup | Alloc Δ / op |
+| --- | ---: | ---: | ---: | ---: |
+| `Tree64.CopyTo` Dense (`64³`, ~121 GB/s) | 470.1 µs | **8.66 µs** | **54.28×** | 0 B |
+| `Tree64.Build` coarse LOD (`64³`) | 1.350 ms | **49.9 µs** | **27.06×** | 0 B |
+| `Tree64.CopyTo` `LinearZYX` / `Morton` / `Linear` (`64³`, AVX2/SSE2) | 658.8–779.1 µs | **36.0–40.1 µs** | **18.28–19.45×** | 0 B |
 | `Tree64Span.IsWellFormed` (`64³`, iterative 64-bit bitset) | 247.7 µs | **16.9 µs** | **14.64×** | 0 B |
-| `Tree64.ToOctree` (`64³`, direct v2 fusion + L3 parallel) | 1.154 ms | **145.8 µs** | **7.91×** (9.60× cycles) | 0 B |
-| `Tree64.Raycast` Dense (`32³`, mirrored SSE + incremental DDA) | 8.0 µs | **2.6 µs** | **3.02×** | 0 B |
-| `Tree64.Raycast` Tree (`64³`, LZCNT LCA + mirrored DDA) | 18.8 µs | **7.4 µs** | **2.53×** | 0 B |
+| `Tree64.ToOctree` (`64³`, direct v2 fusion + L3 parallel) | 894.6 µs | **131.1 µs** | **6.82×** (**8.39×** cycles) | 0 B |
+| `Tree64.Raycast` Dense (`32³`, mirrored SSE + Dynamic PGO) | 5.54 µs | **1.94 µs** | **2.85×** | 0 B |
+| `Dense Morton → Tree64` Full `uint` (`64³`) | 106.3 µs | **38.1 µs** | **2.79×** | 0 B |
 | `Octree v1 → Tree64` Shell6 wide `uint` (`64³`) | 351.2 µs | **145.0 µs** | **2.42×** | 0 B |
-| `Dense Morton → Tree64` Full `uint` (`64³`) | 161.8 µs | **81.1 µs** | **2.00×** | 0 B |
-| `Dense Linear → Tree64` Full `uint` (`64³`) | 135.0 µs | **70.6 µs** | **1.91×** | 0 B |
-| `Octree v2 → Tree64` Full `byte` (`128³`) | 957.3 µs | **572.6 µs** | **1.67×** | 0 B |
-| `Octree v1 → Tree64` Full `uint` (`64³`) | 107.8 µs | **68.2 µs** | **1.58×** | 0 B |
+| `Tree64.Raycast` Tree (`64³`, LZCNT LCA + `InlineArray(4)` + PGO) | 14.05 µs | **5.92 µs** | **2.37×** | 0 B |
+| `Dense Linear → Tree64` Full `uint` (`64³`) | 103.5 µs | **48.8 µs** | **2.12×** | 0 B |
+| `Octree v1 → Tree64` Full `uint` (`64³`) | 112.9 µs | **53.6 µs** | **2.11×** | 0 B |
 
-### New 3.4.0 high-throughput public APIs & Format v2 (16/21 improved, 0 regressions)
+### High-throughput Tree64 public APIs & Format v2 (`3.4.0`–`3.5.0`)
 
-| API / Feature | Baseline API | 3.4.0 API | Speedup | Alloc Δ / op |
+| API / Feature | Baseline API | `3.5.0` API | Speedup | Alloc Δ / op |
 | --- | ---: | ---: | ---: | ---: |
 | `Tree64.FromTrustedBuffer` vs `FromEncoded` (`64³`) | 88.8 µs | **288.3 ns** | **308.02×** | **-561.4 KB** |
+| `MutableTree64.TryFlushInPlace` V2 vs `3.4.0` V2 `TryBuild` (`64³`) | 97.7 µs | **774.2 ns** | **126.2×** (**12.13×** vs V2 `TryFlush`) | **0 B** |
 | `Tree64Span.CreateTrusted` + `Get` vs `new Tree64Span` (`64³`) | 13.0 µs | **195.6 ns** | **66.63×** | 0 B |
-| `BuildTopDownFastParallel` vs `BuildTopDown` (`64³`) | 364.5 µs | **49.1 µs** | **7.42×** | 0 B |
-| `BuildTopDownParallel` vs `BuildTopDown` (`64³`) | 376.7 µs | **56.5 µs** | **6.66×** | 0 B |
+| `BuildTopDownFastParallel` / `BuildTopDownParallel` (`64³`) | 364.5–376.7 µs | **49.1–56.5 µs** | **6.66–7.42×** | 0 B |
 | `CopyRegion` (`16³` sub-box in `64³`) vs full `CopyTo` | 42.1 µs | **7.0 µs** | **6.01×** | 0 B |
-| `MutableTree64.TryFlush` (16 edits, `64³`) vs parallel `TryBuild` | 57.0 µs | **13.6 µs** | **4.19×** | **0 B** |
-| `Tree64.WithVoxel` (`64³`, direct-splice) vs decode+rebuild | 233.7 µs | **60.0 µs** | **3.90×** | **-139.7 KB** |
-| `RaycastBatch` AoS (512 rays, AVX2 AABB cull + parallel) | 37.7 µs | **9.8 µs** | **3.86×** | 0 B |
-| `RaycastBatch` SoA (512 rays, AVX2 AABB cull + parallel) | 37.6 µs | **13.1 µs** | **2.88×** | 0 B |
+| `MutableTree64.TryFlush` V2 (16 edits, `64³`) vs V2 `TryBuild` | 62.9 µs | **11.0 µs** | **5.71×** | **0 B** |
+| `Tree64.WithVoxel` (`64³`, direct-splice) vs decode+rebuild | 233.7 µs | **46.7–52.5 µs** | **4.45–5.00×** | **-139.7–154.5 KB** |
+| `RaycastBatch` AoS / SoA (512 rays, AVX2 AABB cull + parallel + PGO) | 37.6–37.7 µs | **8.2–8.4 µs** | **~4.5×** | 0 B |
+| `GetBatch` coherent (`64³`, SIMD4 + `shift==2` cache) vs scalar `Get` | 48.9 µs | **15.1 µs** | **~3.2×** | 0 B |
 | `Tree64FullConverter.ConvertBatch` (16 × `64³`) | 3.162 ms | **1.151 ms** | **2.75×** | **-8.42 MB** |
 | `Tree64ShellConverter.ConvertBatch` (16 × `64³`) | 1.713 ms | **820.6 µs** | **2.09×** | **-2.89 MB** |
 | Format v2 `IsWellFormed` vs Format v1 (`64³`, ~31% smaller nodes) | 13.4 µs | **7.3 µs** | **1.83×** | 0 B |
+| `GetBatch` random (`64³`, AVX2 bounds + unswitched) vs scalar `Get` | 44.0 µs | **26.7 µs** | **1.65×** | 0 B |
 | `Tree64.CopyTo` `Brick4x4x4` vs `Linear` (`64³`) | 28.8 µs | **17.9 µs** | **1.61×** | 0 B |
-| `GetBatch` coherent (`64³`, brick cache) vs scalar `Get` | 44.4 µs | **32.1 µs** | **1.38×** | 0 B |
 | `Tree64.TryToOctree` vs `ToOctree` (`64³`) | 100.0 µs | **82.6 µs** | **1.21×** | **-194 KB → 0 B** |
-| `Tree64.Build` `Brick4x4x4` vs `Linear` (`64³`) | 57.4 µs | **48.2 µs** | **1.19×** | 0 B |
 
-Full 50-scenario confirmatory dataset: [`site/benchmarks/voxtree-3.4.0.csv`](site/benchmarks/voxtree-3.4.0.csv).
+Full confirmatory datasets: [`site/benchmarks/voxtree-3.5.0.csv`](site/benchmarks/voxtree-3.5.0.csv) ([3.4.0 archive](site/benchmarks/voxtree-3.4.0.csv)).
 
 ## 3.2.0 performance benchmarks
 
