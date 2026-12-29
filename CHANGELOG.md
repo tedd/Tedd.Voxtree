@@ -13,9 +13,10 @@ All notable changes to Tedd.Voxtree are documented here.
   added `PopCount` channel selection in `SparseVoxelEdits`, and replaced the
   sharded dictionary lookup path in `DeferredChunkStore` / `DeferredChunkStore<T>`
   with a lock-free open-addressed flat table of 128-byte-padded per-chunk slots
-  plus a `[ThreadStatic]` last-slot L0 cache (**54.90×** confirmatory / **117.3×**
+  plus a `[ThreadStatic]` last-slot L0 cache (**78.09×** confirmatory / **117.3×**
   quiet-host faster 64-chunk `Repackage` with **-98.1%** fewer allocations;
-  **17.46×** faster 16-thread concurrent `Set`/`Get`, >10× faster than `3.1.0`).
+  **62.61×** faster single-chunk `Repackage(1)`; **17.46×** faster 16-thread
+  concurrent `Set`/`Get`, >10× faster than `3.1.0`).
 - **Single-load SeqLock, direct-mapped `OctreeWorld` cache, zero-spill `GetTreeTrusted` & `Spread3` `OctreeLookup`:**
   Collapsed `ScalableWorldLock` optimistic reads to a single sequence load,
   added a constructor-allocated direct-mapped `_chunkCache` with inline
@@ -47,6 +48,30 @@ All notable changes to Tedd.Voxtree are documented here.
   allocations; **12.51×** zero-allocation cross-chunk `OctreeWorld.CopyBlockTo`;
   **2.16×** faster 128³ Morton build and **1.71×** faster `OctreeWorld.TryCountMatches`
   head-to-head vs `3.1.0`).
+- **Generic `Octree<T>` / `OctreeChunk<T>` full parity (64-way build, trusted parallel decode & 64-way queries):**
+  Upgraded `GenericOctreeCodec<TStorage>` with 64-way depth-2 parallel
+  `TryBuildOwnedParallel64` (64B-padded `GenericParallelSubOctantMeta` + pooled
+  slab), `[InlineArray(8)]` + `[SkipLocalsInit]` Tier-1 Dynamic PGO, inline
+  level-1 SWAR/SIMD leaf packing and decoding (including a 5-op self-inverse
+  `PermuteMorton8Bytes` involution for 1-load/1-store byte Morton leaves and
+  `Sse41`/`Avx2` widening for `ushort`/`uint`), SIMD `IsUniformRegion` and
+  `FillRegion`, trusted `CopyTo` propagation from `OctreeSpan<T>` (eliminating
+  redundant `IsWellFormed` scans on trusted views while keeping untrusted
+  validation intact), cache-line-aligned 64/32/16-way parallel decode, and
+  64-way `GenericOctreeQueries<T>.CountWholeParallel64` + parallel `CountDense`
+  (**13.84×** faster 8-channel `OctreeChunk<byte>.FromDense` with **-87.2%**
+  fewer allocations; **9.71×** faster `Octree<byte>.Build` 128³; **6.79×**
+  confirmatory / **~20×** quiet-host faster `Octree<byte>.CopyTo` 128³ Morton,
+  0 B allocations).
+- **Tier-1 PGO SWAR `TryValidateNode` & parallel `OctreeChunk` / `OctreeChunk<T>` `FromEncoded`:**
+  Eliminated `stackalloc` and GS stack cookies from `OctreeCodec.TryValidateNode`
+  and `GenericOctreeCodec<TStorage>.TryValidateNode` (promoting to Tier-1 Dynamic
+  PGO with 0 bounds checks and 8-byte SWAR validation for both uniform and mixed
+  internal nodes), parallelized per-channel `IsWellFormed` + `IsEmpty` validation
+  in `OctreeChunk` and `OctreeChunk<T>` (`FromEncoded`, `FromExtendedEncoded`,
+  and channel-array constructors), and pooled `bool[]` in `WorldEntity<T>.SaveAllChunks`
+  (**10.70×** confirmatory / **23.9×** quiet-host `24.8 µs` faster 8-channel
+  `OctreeChunk.FromEncoded` vs `3.0.1`, **13.50×** faster head-to-head vs Round 2).
 - **Hardware-accelerated `ChunkStorage`, static Morton LUT & L0 MRU `WorldEntity`:**
   Replaced dynamic Morton LUT allocation with a static 256-entry `s_mortonAxis2`
   table (`DenseVoxelLayout`), added a zero-write-barrier `_lastSlot` L0 MRU
@@ -61,7 +86,7 @@ All notable changes to Tedd.Voxtree are documented here.
 
 - All existing public APIs, lock recursion semantics, and serialized formats
   (v1/v2 octrees, chunk packets, and disk files) remain 100% compatible. Verified
-  with 1,323/1,323 passing tests across `net11.0`, `net10.0`, and `net8.0`.
+  with 1,332/1,332 passing tests across `net11.0`, `net10.0`, and `net8.0`.
 
 ## 3.1.0
 

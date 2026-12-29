@@ -963,23 +963,27 @@ VoxelParallelOptions.DynamicLoadAdaptation = true;
 ## 3.2.0 performance benchmarks
 
 Measured with DotNetLab across **10 independent fresh-process randomized blocks**
-comparing clean baseline `3.0.1` (`e353bd2`) against `3.2.0` (`9d827a4`) on an
+comparing clean baseline `3.0.1` (`e353bd2`) against `3.2.0` on an
 AMD Ryzen 9 5950X (16 physical cores / 32 logical threads, 2× 32 MiB L3 CCDs,
 Windows x64, `.NET 11.0.1` Release, `affinity_mode: "none"`, independent oracle
-validation on every scenario). All **21/21** scenarios improved with **zero
+validation on every scenario). All **26/26** scenarios improved with **zero
 regressions** (`p ≤ 0.0037` across every workload):
 
 | Workload | 3.0.1 (mean) | 3.2.0 (mean) | Speedup | Alloc Δ / op |
 | --- | ---: | ---: | ---: | ---: |
-| `DeferredChunkStore.Repackage` (64 dirty 32³ 4-ch chunks) | 85.330 ms | 1.554 ms | **54.90×** (117.3× quiet¹) | **-98.1%** (-3.16 MB) |
+| `DeferredChunkStore.Repackage` (64 dirty 32³ 4-ch chunks) | 101.436 ms | 1.299 ms | **78.09×** (117.3× quiet¹) | **-98.1%** (-3.21 MB) |
+| `DeferredChunkStore.Repackage` (1 dirty 32³ 4-ch chunk) | 2.165 ms | 34.6 µs | **62.61×** | -152 B |
 | `OctreeWorld.Get` 16-thread concurrent reads (32,768 reads) | 6.104 ms | 0.154 ms | **39.73×** (42.2× geom / ~65× quiet¹) | 0 B |
 | `OctreeWorld.Get` 8-thread concurrent reads (32,768 reads) | 4.621 ms | 0.238 ms | **19.41×** | 0 B |
 | `OctreeChunk.FromDense` 8 channels × 32³ | 4.609 ms | 0.253 ms | **18.25×** (22.2× geom / ~81× quiet¹) | **-87.2%** (-87.0 KB) |
 | `DeferredChunkStore` 16-thread concurrent `Set` + `Get` | 1.775 ms | 0.102 ms | **17.46×** | 0 B |
 | `DenseVoxel.Convert` 128³ Linear XYZ → Linear XZY | 3.302 ms | 0.198 ms | **16.64×** (84.5 GB/s; 187 GB/s L3¹) | 0 B |
+| `OctreeChunk<byte>.FromDense` 8 channels × 32³ | 5.579 ms | 0.403 ms | **13.84×** | **-87.2%** (-84.9 KB) |
 | `OctreeWorld.CopyBlockTo` 64³ × 4 channels (cross-chunk) | 9.927 ms | 0.794 ms | **12.51×** | 0 B |
 | `DeferredChunkStore` 8-thread concurrent `Set` + `Get` | 1.524 ms | 0.126 ms | **12.06×** | 0 B |
 | `OctreeChunk.CopyBlockTo` 8 channels × 32³ | 2.655 ms | 0.225 ms | **11.81×** (15.0× geom) | 0 B |
+| `OctreeChunk.FromEncoded` 8 channels × 32³ (parallel SWAR validation) | 592.8 µs | 55.4 µs | **10.70×** (11.9× geom / 23.9× quiet¹) | **-28.2%** (-88 B) |
+| `Octree<byte>.Build` 128³ Linear (`levels = 7`) | 11.211 ms | 1.155 ms | **9.71×** (10.3× geom / 14.4× cycles) | 0 B |
 | `Octree` build 128³ Morton (`levels = 7`) | 6.482 ms | 0.688 ms | **9.42×** (10.0× geom / 2.16× vs 3.1²) | 0 B |
 | `Octree` build 128³ Linear (`levels = 7`) | 19.543 ms | 2.296 ms | **8.51×** (10.8× geom / 1.39× vs 3.1²) | 0 B |
 | `Octree.CopyTo` 128³ Linear (`levels = 7`) | 2.867 ms | 0.360 ms | **7.97×** | 0 B |
@@ -987,14 +991,15 @@ regressions** (`p ≤ 0.0037` across every workload):
 | `WorldEntity.SaveAllChunks` 16 dirty 32³ 4-ch chunks (Zstd) | 33.230 ms | 4.347 ms | **7.65×** | **-96.6%** (-1.94 MB) |
 | `DenseVoxel.Convert` 128³ Linear XYZ → Morton | 1.371 ms | 0.181 ms | **7.56×** (92.5 GB/s) | 0 B |
 | `Octree.CopyTo` 128³ Morton (`levels = 7`) | 3.813 ms | 0.558 ms | **6.84×** | 0 B |
+| `Octree<byte>.CopyTo` 128³ Morton (`levels = 7`, trusted 64-way) | 3.552 ms | 0.523 ms | **6.79×** (7.2× geom / ~20× quiet¹) | 0 B |
 | `WorldEntity.Get` 4,096 lookups across 12 chunks | 165.3 µs | 46.1 µs | **3.59×** | 0 B |
 | `Octree.CountMatches` 128³ masked filter | 534.6 µs | 209.7 µs | **2.55×** (3.57× geom / ~14.6× quiet¹) | 0 B |
 | `OctreeWorld.TryCountMatches` 128³ (64 chunks) | 1.540 ms | 0.611 ms | **2.52×** (1.71× vs 3.1²) | 0 B |
 | `Octree.Get` 8,192 random point reads (32³ tree) | 576.0 µs | 336.4 µs | **1.71×** | 0 B |
 | `OctreeLookup.Get` 8,192 random reads (32³ lookup) | 133.7 µs | 105.2 µs | **1.27×** (`p = 1.27e-05`) | 0 B |
 
-¹ *Host-load context:* The 10-block confirmatory batches ran while external background processes held ~30–50% host CPU (`host_quietness_score: 40/100`), throttling multi-core candidate runs more than single-threaded `3.0.1` baselines. On quieter DotNetLab screening runs of the same optimizations, `DeferredChunkStore.Repackage` reached **117.3×** (`715.3 µs`), `OctreeChunk.FromDense` reached `52.4 µs` (**~81×**), `OctreeWorld.Get` 16T reached `97.8 µs` (**~65×**), `Octree` 128³ Linear build reached `366.2 µs` (**~50×**), `Octree` 128³ Morton build reached `219.0 µs` (**~30×**), and `Octree.CountMatches` 128³ masked reached `33.6 µs` (**~14.6×**).
-² *Head-to-head `3.1.0` vs `3.2.0`:* In matched DotNetLab comparisons against `3.1.0` under identical host conditions, `3.2.0` improved `Octree` 128³ Morton build by **2.16×** (`478 µs → 221 µs`, `p = 0.00036`), `OctreeWorld.TryCountMatches` by **1.71×**, `Octree` 128³ Linear build by **1.39×**, `DeferredChunkStore` 16T by **>10×**, and `DeferredChunkStore.Repackage` by **~1.8×–3.9×**. Full CSV datasets: [`site/benchmarks/voxtree-3.2.0.csv`](site/benchmarks/voxtree-3.2.0.csv) ([3.1.0 archive](site/benchmarks/voxtree-3.1.0.csv)).
+¹ *Host-load context:* The 10-block confirmatory batches ran while external background processes held ~20–50% host CPU (`host_quietness_score: 40–55/100`), throttling multi-core candidate runs more than single-threaded `3.0.1` baselines. On quieter DotNetLab runs of the same optimizations, `DeferredChunkStore.Repackage(64)` reached **117.3×** (`715.3 µs`), `OctreeChunk.FromDense` reached `52.4 µs` (**~81×**), `OctreeWorld.Get` 16T reached `97.8 µs` (**~65×**), `Octree` 128³ Linear build reached `366.2 µs` (**~50×**), `Octree` 128³ Morton build reached `219.0 µs` (**~30×**), `OctreeChunk.FromEncoded` reached `24.8 µs` (**23.9×**), `Octree<byte>.CopyTo` reached `175.8 µs` (**~20.2×**), and `Octree.CountMatches` 128³ masked reached `33.6 µs` (**~14.6×**).
+² *Head-to-head `3.1.0` vs `3.2.0`:* In matched DotNetLab comparisons against `3.1.0` under identical host conditions, `3.2.0` improved `OctreeChunk.FromEncoded` by **13.50×** (`624 µs → 46.3 µs`, `p = 1.66e-10`), `Octree<byte>.CopyTo` by **5.62×–12.52×**, `Octree<byte>.Build` by **4.05×–12.65×**, `Octree` 128³ Morton build by **2.16×** (`478 µs → 221 µs`, `p = 0.00036`), `OctreeWorld.TryCountMatches` by **1.71×**, `Octree` 128³ Linear build by **1.39×**, `DeferredChunkStore` 16T by **>10×**, and `DeferredChunkStore.Repackage` by **~1.8×–3.9×**. Full CSV datasets: [`site/benchmarks/voxtree-3.2.0.csv`](site/benchmarks/voxtree-3.2.0.csv) ([3.1.0 archive](site/benchmarks/voxtree-3.1.0.csv)).
 
 **L3 placement, tail latency, and dynamic load adaptation (Ryzen 9 5950X, 2× 32 MiB L3):**
 - **8-shard `OctreeChunk.FromDense` tail latency (`N = 150`):** `LastL3Confined` (CCD1 `0xFFFF0000`) achieved mean `343.0 µs` (**-21.1%** vs `Unpinned` `434.6 µs`), p95 `422.4 µs` (**-28.3%** vs `589.2 µs`), and p99 `936.9 µs` (**-29.5%** vs `1,329.7 µs`). `Adaptive` (default) achieved p50 `316.5 µs` and **p95 `353.1 µs` (-40.1% vs `Unpinned`, -22.0% vs `FirstL3Confined`/Core 0 `452.6 µs`)**.
