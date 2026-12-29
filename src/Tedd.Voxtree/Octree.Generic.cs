@@ -29,6 +29,13 @@ public sealed partial class Octree<T> where T : unmanaged
         _levels = levels;
     }
 
+    internal static Octree<T> CreateOwned(int levels, byte[] encoded)
+    {
+        var result = new Octree<T>(levels);
+        Volatile.Write(ref result._data, encoded);
+        return result;
+    }
+
     /// <summary>Creates and builds an owned tree.</summary>
     public Octree(int levels, ReadOnlySpan<T> values) : this(levels) => Build(values);
 

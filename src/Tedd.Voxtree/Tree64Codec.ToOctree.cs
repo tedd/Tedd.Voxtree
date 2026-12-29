@@ -1,0 +1,1137 @@
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
+
+namespace Tedd.Voxtree;
+
+// 64-byte padded per-slot parallel result for zero false sharing (PAR-01).
+[StructLayout(LayoutKind.Explicit, Size = 64)]
+internal struct Tree64ToOctreeSlotMeta
+{
+    [FieldOffset(0)] public bool Completed;
+    [FieldOffset(1)] public bool IsUniform;
+    [FieldOffset(4)] public int Length;
+    [FieldOffset(8)] public int RootOffset;
+}
+
+internal static partial class Tree64Codec<T> where T : unmanaged
+{
+    private const byte OctreeMagic = 0x4F; // 'O'
+    private const int OctreeV2HeaderSize = 3;
+    private const int OctreeMinNodeSize = 9;
+    private static readonly int OctreeMaxVarIntBytes = ValueSize switch
+    {
+        1 => 2,
+        2 => 3,
+        4 => 5,
+        8 => 10,
+        _ => 19
+    };
+    private static readonly int OctreeMaxNodeSize = 1 + 8 * Math.Max(OctreeMaxVarIntBytes, 5);
+
+    private readonly struct OctSubtree
+    {
+        public readonly bool IsUniform;
+        public readonly T Value;
+        public readonly int NodeOffset;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private OctSubtree(bool isUniform, T value, int nodeOffset)
+        {
+            IsUniform = isUniform;
+            Value = value;
+            NodeOffset = nodeOffset;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static OctSubtree Uniform(T value) => new(true, value, 0);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static OctSubtree Node(int offset) => new(false, default, offset);
+    }
+
+    private ref struct OctBytesWriter
+    {
+        private readonly Span<byte> _dst;
+        private readonly int _limit;
+        public int Position;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public OctBytesWriter(Span<byte> dst, int startPos, int limit)
+        {
+            _dst = dst;
+            _limit = limit;
+            Position = startPos;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteByte(byte b)
+        {
+            int pos = Position;
+            if ((uint)pos >= (uint)_limit) return false;
+            Unsafe.Add(ref MemoryMarshal.GetReference(_dst), (nuint)(uint)pos) = b;
+            Position = pos + 1;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteSingleByteNode(byte uniformMask, ulong packed)
+        {
+            int pos = Position;
+            if ((uint)pos + 9u > (uint)_limit) return false;
+            ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_dst), (nuint)(uint)pos);
+            dst = uniformMask;
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 1), packed);
+            Position = pos + 9;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteVarUInt(uint value)
+        {
+            int pos = Position;
+            if (value < 0x80u)
+            {
+                if ((uint)pos >= (uint)_limit) return false;
+                Unsafe.Add(ref MemoryMarshal.GetReference(_dst), (nuint)(uint)pos) = (byte)value;
+                Position = pos + 1;
+                return true;
+            }
+            if (value < 0x4000u)
+            {
+                if ((long)pos + 2L > _limit) return false;
+                ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_dst), (nuint)(uint)pos);
+                dst = (byte)(value | 0x80u);
+                Unsafe.Add(ref dst, 1) = (byte)(value >> 7);
+                Position = pos + 2;
+                return true;
+            }
+            return WriteVarUIntWide(value);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool WriteVarUIntWide(uint value)
+        {
+            while (value >= 0x80u)
+            {
+                if (!WriteByte((byte)(value | 0x80u))) return false;
+                value >>= 7;
+            }
+            return WriteByte((byte)value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteValue(T value)
+        {
+            if (ValueSize == 1)
+            {
+                byte b = Unsafe.As<T, byte>(ref value);
+                if (b < 0x80) return WriteByte(b);
+                int pos = Position;
+                if ((long)pos + 2L > _limit) return false;
+                ref byte dst = ref Unsafe.Add(ref MemoryMarshal.GetReference(_dst), (nuint)(uint)pos);
+                dst = (byte)(b | 0x80);
+                Unsafe.Add(ref dst, 1) = 1;
+                Position = pos + 2;
+                return true;
+            }
+            if (ValueSize == 2)
+                return WriteVarUInt(Unsafe.As<T, ushort>(ref value));
+            if (ValueSize == 4)
+                return WriteVarUInt(Unsafe.As<T, uint>(ref value));
+            if (ValueSize == 8)
+            {
+                ulong v = Unsafe.As<T, ulong>(ref value);
+                if (v < 0x80UL) return WriteByte((byte)v);
+                if (v < 0x4000UL) return WriteVarUInt((uint)v);
+                return WriteVarUInt64Wide(v);
+            }
+            var w = Unsafe.As<T, VoxelUInt128>(ref value);
+            if (w.High == 0 && w.Low < 0x80UL) return WriteByte((byte)w.Low);
+            return WriteVarUInt128Wide(w);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool WriteVarUInt64Wide(ulong v)
+        {
+            while (v >= 0x80UL)
+            {
+                if (!WriteByte((byte)(v | 0x80UL))) return false;
+                v >>= 7;
+            }
+            return WriteByte((byte)v);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool WriteVarUInt128Wide(VoxelUInt128 w)
+        {
+            while (w.High != 0 || w.Low >= 0x80UL)
+            {
+                if (!WriteByte((byte)(w.Low | 0x80UL))) return false;
+                w.Low = (w.Low >> 7) | (w.High << 57);
+                w.High >>= 7;
+            }
+            return WriteByte((byte)w.Low);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteOctreeV2Header(Span<byte> destination, int levels, StorageKind kind)
+    {
+        destination[0] = OctreeMagic;
+        destination[1] = (byte)((2 << 6) | ((levels & 0x0F) << 2) | ((byte)kind & 0x03));
+        destination[2] = VoxelType<T>.SizeCode;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ToUInt32Fast(in T value)
+    {
+        if (ValueSize == 1) return Unsafe.As<T, byte>(ref Unsafe.AsRef(in value));
+        if (ValueSize == 2) return Unsafe.As<T, ushort>(ref Unsafe.AsRef(in value));
+        return Unsafe.As<T, uint>(ref Unsafe.AsRef(in value));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryGetSingleByteOctreeToken(in T value, out uint tok)
+    {
+        if (ValueSize <= 4)
+        {
+            uint v = ToUInt32Fast(in value);
+            tok = v;
+            return v < 0x80u;
+        }
+        if (ValueSize == 8)
+        {
+            ulong v = Unsafe.As<T, ulong>(ref Unsafe.AsRef(in value));
+            tok = (uint)v;
+            return v < 0x80UL;
+        }
+        var w = Unsafe.As<T, VoxelUInt128>(ref Unsafe.AsRef(in value));
+        tok = (uint)w.Low;
+        return w.High == 0 && w.Low < 0x80UL;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool EmitOctreeUniformLeaf8(
+        in T v0, in T v1, in T v2, in T v3,
+        in T v4, in T v5, in T v6, in T v7,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        if (BitConverter.IsLittleEndian && ValueSize <= 4)
+        {
+            uint t0 = ToUInt32Fast(in v0), t1 = ToUInt32Fast(in v1), t2 = ToUInt32Fast(in v2), t3 = ToUInt32Fast(in v3);
+            uint t4 = ToUInt32Fast(in v4), t5 = ToUInt32Fast(in v5), t6 = ToUInt32Fast(in v6), t7 = ToUInt32Fast(in v7);
+            if (((t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & ~0x7Fu) == 0u)
+            {
+                int nodeOffset = writer.Position;
+                ulong packed = (ulong)t0 | ((ulong)t1 << 8) | ((ulong)t2 << 16) | ((ulong)t3 << 24) |
+                               ((ulong)t4 << 32) | ((ulong)t5 << 40) | ((ulong)t6 << 48) | ((ulong)t7 << 56);
+                if (!writer.WriteSingleByteNode(0xFF, packed))
+                {
+                    result = default;
+                    return false;
+                }
+                result = OctSubtree.Node(nodeOffset);
+                return true;
+            }
+        }
+        return EmitOctreeUniformLeaf8Slow(in v0, in v1, in v2, in v3, in v4, in v5, in v6, in v7, ref writer, out result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool EmitOctreeUniformLeaf8Slow(
+        in T v0, in T v1, in T v2, in T v3,
+        in T v4, in T v5, in T v6, in T v7,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        int nodeOffset = writer.Position;
+        if (!writer.WriteByte(0xFF) ||
+            !writer.WriteValue(v0) || !writer.WriteValue(v1) || !writer.WriteValue(v2) || !writer.WriteValue(v3) ||
+            !writer.WriteValue(v4) || !writer.WriteValue(v5) || !writer.WriteValue(v6) || !writer.WriteValue(v7))
+        {
+            result = default;
+            return false;
+        }
+        result = OctSubtree.Node(nodeOffset);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool EmitOctreeParentNode(
+        byte uniformMask,
+        scoped ReadOnlySpan<T> vals,
+        scoped ReadOnlySpan<int> childOffsets,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        if (uniformMask == 0xFF)
+        {
+            ref T vRef = ref MemoryMarshal.GetReference(vals);
+            T first = vRef;
+            if (AreEqual(in Unsafe.Add(ref vRef, 1), in first) && AreEqual(in Unsafe.Add(ref vRef, 2), in first) &&
+                AreEqual(in Unsafe.Add(ref vRef, 3), in first) && AreEqual(in Unsafe.Add(ref vRef, 4), in first) &&
+                AreEqual(in Unsafe.Add(ref vRef, 5), in first) && AreEqual(in Unsafe.Add(ref vRef, 6), in first) &&
+                AreEqual(in Unsafe.Add(ref vRef, 7), in first))
+            {
+                result = OctSubtree.Uniform(first);
+                return true;
+            }
+            return EmitOctreeUniformLeaf8(
+                in vRef, in Unsafe.Add(ref vRef, 1), in Unsafe.Add(ref vRef, 2), in Unsafe.Add(ref vRef, 3),
+                in Unsafe.Add(ref vRef, 4), in Unsafe.Add(ref vRef, 5), in Unsafe.Add(ref vRef, 6), in Unsafe.Add(ref vRef, 7),
+                ref writer, out result);
+        }
+
+        int nodeOffset = writer.Position;
+        if (BitConverter.IsLittleEndian)
+        {
+            ref T vRef = ref MemoryMarshal.GetReference(vals);
+            ref int oRef = ref MemoryMarshal.GetReference(childOffsets);
+            ulong packed = 0UL;
+            uint orAll = 0u;
+            bool okSingle = true;
+            for (int c = 0; c < 8; c++)
+            {
+                uint tok;
+                if ((uniformMask & (1 << c)) != 0)
+                {
+                    if (ValueSize <= 4) tok = ToUInt32Fast(in Unsafe.Add(ref vRef, (nuint)(uint)c));
+                    else if (!TryGetSingleByteOctreeToken(in Unsafe.Add(ref vRef, (nuint)(uint)c), out tok)) { okSingle = false; break; }
+                }
+                else
+                {
+                    tok = (uint)(nodeOffset - Unsafe.Add(ref oRef, (nuint)(uint)c));
+                }
+                orAll |= tok;
+                packed |= (ulong)(byte)tok << (c << 3);
+            }
+            if (okSingle && (orAll & ~0x7Fu) == 0u)
+            {
+                if (!writer.WriteSingleByteNode(uniformMask, packed))
+                {
+                    result = default;
+                    return false;
+                }
+                result = OctSubtree.Node(nodeOffset);
+                return true;
+            }
+        }
+
+        return EmitOctreeParentNodeSlow(uniformMask, vals, childOffsets, nodeOffset, ref writer, out result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool EmitOctreeParentNodeSlow(
+        byte uniformMask,
+        scoped ReadOnlySpan<T> vals,
+        scoped ReadOnlySpan<int> childOffsets,
+        int nodeOffset,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        if (!writer.WriteByte(uniformMask)) { result = default; return false; }
+        for (int c = 0; c < 8; c++)
+        {
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                if (!writer.WriteValue(vals[c])) { result = default; return false; }
+            }
+            else
+            {
+                if (!writer.WriteVarUInt((uint)(nodeOffset - childOffsets[c]))) { result = default; return false; }
+            }
+        }
+        result = OctSubtree.Node(nodeOffset);
+        return true;
+    }
+
+    // Encodes a dense 64-element Tree64 4x4x4 leaf directly from a contiguous 64-element source
+    // (either directly from valBase[firstVal..] when leafMask==~0, or from an L1D-hot zeroed scratch buffer).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool EncodeFlat64ToOctree(
+        ref T flatRef,
+        ulong leafMask,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        Span<T> pVals = stackalloc T[8];
+        Span<int> pOffs = stackalloc int[8];
+        ref T pvRef = ref MemoryMarshal.GetReference(pVals);
+        ref int poRef = ref MemoryMarshal.GetReference(pOffs);
+        byte pUniformMask = 0;
+
+        ref byte baseSlotsRef = ref MemoryMarshal.GetReference(Tree64OctreeTables.OctantBaseSlot);
+        var octMasks = Tree64OctreeTables.OctantMask64;
+
+        for (int o = 0; o < 8; o++)
+        {
+            ulong om = octMasks[o];
+            ulong ol = leafMask & om;
+            if (ol == 0UL)
+            {
+                pUniformMask |= (byte)(1 << o);
+                Unsafe.Add(ref pvRef, (nuint)(uint)o) = default;
+                continue;
+            }
+
+            nuint b = Unsafe.Add(ref baseSlotsRef, (nuint)(uint)o);
+            ref T s = ref Unsafe.Add(ref flatRef, b);
+            T v0 = s;
+            T v1 = Unsafe.Add(ref s, 1);
+            T v2 = Unsafe.Add(ref s, 4);
+            T v3 = Unsafe.Add(ref s, 5);
+            T v4 = Unsafe.Add(ref s, 16);
+            T v5 = Unsafe.Add(ref s, 17);
+            T v6 = Unsafe.Add(ref s, 20);
+            T v7 = Unsafe.Add(ref s, 21);
+
+            if (ol == om &&
+                AreEqual(in v1, in v0) && AreEqual(in v2, in v0) && AreEqual(in v3, in v0) &&
+                AreEqual(in v4, in v0) && AreEqual(in v5, in v0) && AreEqual(in v6, in v0) && AreEqual(in v7, in v0))
+            {
+                pUniformMask |= (byte)(1 << o);
+                Unsafe.Add(ref pvRef, (nuint)(uint)o) = v0;
+                continue;
+            }
+
+            if (!EmitOctreeUniformLeaf8(in v0, in v1, in v2, in v3, in v4, in v5, in v6, in v7, ref writer, out var octSub))
+            {
+                result = default;
+                return false;
+            }
+            Unsafe.Add(ref poRef, (nuint)(uint)o) = octSub.NodeOffset;
+        }
+
+        return EmitOctreeParentNode(pUniformMask, pVals, pOffs, ref writer, out result);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool EncodeTree64Leaf4ToOctree(
+        ref byte dataRef,
+        ref T valBase,
+        uint nodeIndex,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
+        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+        if (leafMask == 0UL)
+        {
+            result = OctSubtree.Uniform(default);
+            return true;
+        }
+
+        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        if (leafMask == ulong.MaxValue)
+        {
+            // All 64 voxels present sequentially in valBase[vc..vc+64): zero scratch copy, zero PopCountPrefix!
+            return EncodeFlat64ToOctree(ref Unsafe.Add(ref valBase, vc), ulong.MaxValue, ref writer, out result);
+        }
+
+        // Unpack set bits into a tiny L1D-hot zeroed 64-element buffer in one tzcnt loop (zero PopCountPrefix!).
+        Span<T> flat = stackalloc T[64];
+        flat.Clear();
+        ref T flatRef = ref MemoryMarshal.GetReference(flat);
+        ulong rem = leafMask;
+        do
+        {
+            int b = Tree64BitOps.TrailingZeroCount(rem);
+            Unsafe.Add(ref flatRef, (nuint)(uint)b) = Unsafe.Add(ref valBase, vc++);
+            rem &= rem - 1UL;
+        } while (rem != 0UL);
+
+        return EncodeFlat64ToOctree(ref flatRef, leafMask, ref writer, out result);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool EncodeTree64NodeToOctree(
+        ref byte dataRef,
+        ref T valBase,
+        uint nodeIndex,
+        int octLevel,
+        ref OctBytesWriter writer,
+        out OctSubtree result)
+    {
+        if (octLevel == 2)
+            return EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, nodeIndex, ref writer, out result);
+
+        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
+        ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+        if ((childMask | leafMask) == 0UL)
+        {
+            result = OctSubtree.Uniform(default);
+            return true;
+        }
+
+        uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+        nuint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+
+        // Unpack child indices and leaf values once in sequential slot order (eliminates repeated PopCountPrefix).
+        Span<uint> childSlotIdx = stackalloc uint[64];
+        Span<T> leafSlotVal = stackalloc T[64];
+        ref uint cIdxRef = ref MemoryMarshal.GetReference(childSlotIdx);
+        ref T lValRef = ref MemoryMarshal.GetReference(leafSlotVal);
+
+        if (childMask != 0UL)
+        {
+            uint cc = firstChild;
+            ulong rc = childMask;
+            do
+            {
+                int b = Tree64BitOps.TrailingZeroCount(rc);
+                Unsafe.Add(ref cIdxRef, (nuint)(uint)b) = cc++;
+                rc &= rc - 1UL;
+            } while (rc != 0UL);
+        }
+        if (leafMask != 0UL)
+        {
+            if (leafMask != ulong.MaxValue) leafSlotVal.Clear();
+            nuint vc = firstVal;
+            ulong rl = leafMask;
+            do
+            {
+                int b = Tree64BitOps.TrailingZeroCount(rl);
+                Unsafe.Add(ref lValRef, (nuint)(uint)b) = Unsafe.Add(ref valBase, vc++);
+                rl &= rl - 1UL;
+            } while (rl != 0UL);
+        }
+
+        if (childMask == 0UL)
+            return EncodeFlat64ToOctree(ref lValRef, leafMask, ref writer, out result);
+
+        Span<T> pVals = stackalloc T[8];
+        Span<int> pOffs = stackalloc int[8];
+        byte pUniformMask = 0;
+        Span<T> gVals = stackalloc T[8];
+        Span<int> gOffs = stackalloc int[8];
+
+        ref byte baseSlotsRef = ref MemoryMarshal.GetReference(Tree64OctreeTables.OctantBaseSlot);
+        ref byte gOffsetsRef = ref MemoryMarshal.GetReference(Tree64OctreeTables.GrandchildSlotOffset);
+        var octMasks = Tree64OctreeTables.OctantMask64;
+        int nextOctLevel = octLevel - 2;
+
+        for (int o = 0; o < 8; o++)
+        {
+            ulong om = octMasks[o];
+            ulong oc = childMask & om;
+            ulong ol = leafMask & om;
+
+            if ((oc | ol) == 0UL)
+            {
+                pUniformMask |= (byte)(1 << o);
+                pVals[o] = default;
+                continue;
+            }
+
+            int bBase = Unsafe.Add(ref baseSlotsRef, (nuint)(uint)o);
+            if (oc == 0UL)
+            {
+                ref T s = ref Unsafe.Add(ref lValRef, (nuint)(uint)bBase);
+                T v0 = s, v1 = Unsafe.Add(ref s, 1), v2 = Unsafe.Add(ref s, 4), v3 = Unsafe.Add(ref s, 5);
+                T v4 = Unsafe.Add(ref s, 16), v5 = Unsafe.Add(ref s, 17), v6 = Unsafe.Add(ref s, 20), v7 = Unsafe.Add(ref s, 21);
+
+                if (ol == om &&
+                    AreEqual(in v1, in v0) && AreEqual(in v2, in v0) && AreEqual(in v3, in v0) &&
+                    AreEqual(in v4, in v0) && AreEqual(in v5, in v0) && AreEqual(in v6, in v0) && AreEqual(in v7, in v0))
+                {
+                    pUniformMask |= (byte)(1 << o);
+                    pVals[o] = v0;
+                    continue;
+                }
+                if (!EmitOctreeUniformLeaf8(in v0, in v1, in v2, in v3, in v4, in v5, in v6, in v7, ref writer, out var leafOct))
+                {
+                    result = default;
+                    return false;
+                }
+                pOffs[o] = leafOct.NodeOffset;
+                continue;
+            }
+
+            byte gUniformMask = 0;
+            for (int g = 0; g < 8; g++)
+            {
+                int b = bBase + Unsafe.Add(ref gOffsetsRef, (nuint)(uint)g);
+                ulong bit = 1UL << b;
+                if ((oc & bit) != 0UL)
+                {
+                    uint childIdx = Unsafe.Add(ref cIdxRef, (nuint)(uint)b);
+                    bool ok = nextOctLevel == 2
+                        ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref writer, out var sub)
+                        : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, nextOctLevel, ref writer, out sub);
+                    if (!ok) { result = default; return false; }
+                    if (sub.IsUniform) { gUniformMask |= (byte)(1 << g); gVals[g] = sub.Value; }
+                    else { gOffs[g] = sub.NodeOffset; }
+                }
+                else
+                {
+                    gUniformMask |= (byte)(1 << g);
+                    gVals[g] = (ol & bit) != 0UL ? Unsafe.Add(ref lValRef, (nuint)(uint)b) : default;
+                }
+            }
+
+            if (!EmitOctreeParentNode(gUniformMask, gVals, gOffs, ref writer, out var octSub))
+            {
+                result = default;
+                return false;
+            }
+            if (octSub.IsUniform) { pUniformMask |= (byte)(1 << o); pVals[o] = octSub.Value; }
+            else { pOffs[o] = octSub.NodeOffset; }
+        }
+
+        return EmitOctreeParentNode(pUniformMask, pVals, pOffs, ref writer, out result);
+    }
+
+    // -------------------------------------------------------------------------
+    // Parallel Balanced Depth-2 Sub-Octant Fusion (levels >= 6 even, last-L3 CCD!)
+    // Packs ONLY active (non-empty, non-uniform) child slots into up to 16 balanced
+    // tasks so terrain (half empty air) still saturates all 8 physical cores on last L3!
+    // -------------------------------------------------------------------------
+
+    private unsafe struct ToOctreeParallelState
+    {
+        public byte* DataPtr;
+        public T* ValPtr;
+        public int ChildOctLevel;
+        public int WorkCount;
+        public int TaskCount;
+        public int* WorkSlotIdx;   // Maps work item w -> depth-2 index idx in 0..63 (or 0..7 for odd)
+        public uint* WorkChildIdx; // Tree64 child node index for work item w
+        public byte* SlabPtr;
+        public int SlotCap;
+        public int ExactSubCap;
+        public Tree64ToOctreeSlotMeta* Meta;
+        public byte* UniformBuf;
+    }
+
+    private static unsafe void ToOctreeBalancedWorker(object? overflowObj, nint stateAddr, int task)
+    {
+        ref readonly var s = ref *(ToOctreeParallelState*)stateAddr;
+        ref byte dataRef = ref Unsafe.AsRef<byte>(s.DataPtr);
+        ref T valBase = ref Unsafe.AsRef<T>(s.ValPtr);
+
+        // Strided distribution balances heavy/light active slots evenly across all workers.
+        for (int w = task; w < s.WorkCount; w += s.TaskCount)
+        {
+            int idx = s.WorkSlotIdx[w];
+            uint childIdx = s.WorkChildIdx[w];
+            Span<byte> slot = new Span<byte>(s.SlabPtr + (long)w * s.SlotCap, s.SlotCap);
+            var writer = new OctBytesWriter(slot, startPos: 0, limit: s.SlotCap);
+
+            bool ok = s.ChildOctLevel == 2
+                ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref writer, out var sub)
+                : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, s.ChildOctLevel, ref writer, out sub);
+
+            if (!ok && s.ExactSubCap > s.SlotCap)
+            {
+                var overflow = (byte[]?[])overflowObj!;
+                var extra = ArrayPool<byte>.Shared.Rent(s.ExactSubCap);
+                var extraWriter = new OctBytesWriter(extra.AsSpan(0, s.ExactSubCap), startPos: 0, limit: s.ExactSubCap);
+                ok = s.ChildOctLevel == 2
+                    ? EncodeTree64Leaf4ToOctree(ref dataRef, ref valBase, childIdx, ref extraWriter, out sub)
+                    : EncodeTree64NodeToOctree(ref dataRef, ref valBase, childIdx, s.ChildOctLevel, ref extraWriter, out sub);
+
+                if (!ok || sub.IsUniform)
+                {
+                    ArrayPool<byte>.Shared.Return(extra);
+                    if (ok && sub.IsUniform)
+                        Unsafe.WriteUnaligned(s.UniformBuf + idx * 64, sub.Value);
+                    s.Meta[idx] = new Tree64ToOctreeSlotMeta
+                    {
+                        Completed = ok,
+                        IsUniform = ok && sub.IsUniform,
+                        Length = 0,
+                        RootOffset = 0
+                    };
+                    continue;
+                }
+                overflow[w] = extra;
+                s.Meta[idx] = new Tree64ToOctreeSlotMeta
+                {
+                    Completed = true,
+                    IsUniform = false,
+                    Length = extraWriter.Position,
+                    RootOffset = sub.NodeOffset
+                };
+                continue;
+            }
+
+            if (ok && sub.IsUniform)
+                Unsafe.WriteUnaligned(s.UniformBuf + idx * 64, sub.Value);
+            s.Meta[idx] = new Tree64ToOctreeSlotMeta
+            {
+                Completed = ok,
+                IsUniform = ok && sub.IsUniform,
+                Length = ok && !sub.IsUniform ? writer.Position : 0,
+                RootOffset = ok && !sub.IsUniform ? sub.NodeOffset : 0
+            };
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    internal static unsafe byte[] ToOctreeV2Owned(
+        ReadOnlySpan<byte> data,
+        int levels,
+        Tree64StorageKind kind,
+        uint valuesOffset)
+    {
+        if (kind == Tree64StorageKind.Empty)
+            return VoxelCodec<T>.BuildUniformOwned(default, levels);
+
+        if (kind == Tree64StorageKind.Uniform)
+            return VoxelCodec<T>.BuildUniformOwned(ReadValueUnchecked(data, valuesOffset, 0), levels);
+
+        if (kind == Tree64StorageKind.Dense)
+        {
+            if (levels == 0)
+                return VoxelCodec<T>.BuildUniformOwned(ReadValueUnchecked(data, valuesOffset, 0), 0);
+            int denseVoxels = 1 << (levels * 3);
+            if (BitConverter.IsLittleEndian || ValueSize == 1)
+                return VoxelCodec<T>.BuildOwned(
+                    MemoryMarshal.Cast<byte, T>(data.Slice((int)valuesOffset, denseVoxels * ValueSize)),
+                    levels, DenseVoxelLayout.Linear);
+            var temp = ArrayPool<T>.Shared.Rent(denseVoxels);
+            try
+            {
+                for (int i = 0; i < denseVoxels; i++)
+                    temp[i] = ReadValueUnchecked(data, valuesOffset, (uint)i);
+                return VoxelCodec<T>.BuildOwned(temp.AsSpan(0, denseVoxels), levels, DenseVoxelLayout.Linear);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(temp);
+            }
+        }
+
+        if (!BitConverter.IsLittleEndian && ValueSize > 1)
+        {
+            int count = 1 << (levels * 3);
+            var temp = ArrayPool<T>.Shared.Rent(count);
+            try
+            {
+                CopyToFast(data, levels, kind, valuesOffset, temp.AsSpan(0, count), DenseVoxelLayout.Morton);
+                return VoxelCodec<T>.BuildOwned(temp.AsSpan(0, count), levels, DenseVoxelLayout.Morton);
+            }
+            finally
+            {
+                ArrayPool<T>.Shared.Return(temp);
+            }
+        }
+
+        int voxelCount = 1 << (levels * 3);
+        int denseLength = OctreeV2HeaderSize + voxelCount * ValueSize;
+
+        if (levels >= 6 && (levels & 1) == 0 &&
+            VoxelWorkScheduler.ComputeTargetConcurrency(16, VoxelWorkProfile.CoherenceSensitive) > 1)
+        {
+            var par = TryToOctreeV2ParallelEven(data, levels, valuesOffset, denseLength);
+            if (par is not null)
+                return par;
+        }
+
+        // Sequential single-pass Tree64 -> Octree v2 fusion.
+        var scratch = ArrayPool<byte>.Shared.Rent(denseLength);
+        try
+        {
+            ref byte dataRef = ref MemoryMarshal.GetReference(data);
+            ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+            var writer = new OctBytesWriter(scratch.AsSpan(0, denseLength), OctreeV2HeaderSize, denseLength);
+
+            bool ok;
+            OctSubtree root;
+            if (levels == 1)
+            {
+                ok = EncodeLevel1Tree64ToOctree(ref dataRef, ref valBase, ref writer, out root);
+            }
+            else if ((levels & 1) == 0)
+            {
+                ok = EncodeTree64NodeToOctree(ref dataRef, ref valBase, 0u, levels, ref writer, out root);
+            }
+            else
+            {
+                ok = EncodeOddRootTree64ToOctree(ref dataRef, ref valBase, levels, ref writer, out root);
+            }
+
+            if (ok && root.IsUniform)
+                return VoxelCodec<T>.BuildUniformOwned(root.Value, levels);
+
+            if (ok)
+            {
+                int rootLen = writer.Position - root.NodeOffset;
+                if (rootLen >= OctreeMinNodeSize && rootLen <= OctreeMaxNodeSize && rootLen <= byte.MaxValue &&
+                    writer.WriteByte((byte)rootLen) && writer.Position < denseLength)
+                {
+                    int totalLen = writer.Position;
+                    WriteOctreeV2Header(scratch, levels, StorageKind.Tree);
+#if NET10_0_OR_GREATER
+                    var encoded = GC.AllocateUninitializedArray<byte>(totalLen);
+#else
+                    var encoded = new byte[totalLen];
+#endif
+                    scratch.AsSpan(0, totalLen).CopyTo(encoded);
+                    return encoded;
+                }
+            }
+
+            return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool EncodeOddRootTree64ToOctree(
+        ref byte dataRef, ref T valBase, int levels, ref OctBytesWriter writer, out OctSubtree root)
+    {
+        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
+        ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr) & Tree64Codec.OddRootActiveMask;
+        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8)) & Tree64Codec.OddRootActiveMask;
+        uint cc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+
+        Span<T> rVals = stackalloc T[8];
+        Span<int> rOffs = stackalloc int[8];
+        byte rMask = 0;
+        var oddSlots = Tree64LookupTables.OddRootSlots;
+        int childOctLevel = levels - 1;
+
+        for (int c0 = 0; c0 < 8; c0++)
+        {
+            ulong bit = 1UL << oddSlots[c0];
+            if ((childMask & bit) != 0UL)
+            {
+                if (!EncodeTree64NodeToOctree(ref dataRef, ref valBase, cc++, childOctLevel, ref writer, out var sub))
+                {
+                    root = default;
+                    return false;
+                }
+                if (sub.IsUniform) { rMask |= (byte)(1 << c0); rVals[c0] = sub.Value; }
+                else { rOffs[c0] = sub.NodeOffset; }
+            }
+            else if ((leafMask & bit) != 0UL)
+            {
+                rMask |= (byte)(1 << c0);
+                rVals[c0] = Unsafe.Add(ref valBase, vc++);
+            }
+            else
+            {
+                rMask |= (byte)(1 << c0);
+                rVals[c0] = default;
+            }
+        }
+        return EmitOctreeParentNode(rMask, rVals, rOffs, ref writer, out root);
+    }
+
+    private static bool EncodeLevel1Tree64ToOctree(
+        ref byte dataRef, ref T valBase, ref OctBytesWriter writer, out OctSubtree result)
+    {
+        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
+        ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8)) & Tree64Codec.OddRootActiveMask;
+        if (leafMask == 0UL) { result = OctSubtree.Uniform(default); return true; }
+        nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+        Span<T> vals = stackalloc T[8];
+        var oddSlots = Tree64LookupTables.OddRootSlots;
+        for (int i = 0; i < 8; i++)
+            vals[i] = (leafMask & (1UL << oddSlots[i])) != 0UL ? Unsafe.Add(ref valBase, vc++) : default;
+
+        T v0 = vals[0];
+        if (leafMask == Tree64Codec.OddRootActiveMask &&
+            AreEqual(in vals[1], in v0) && AreEqual(in vals[2], in v0) && AreEqual(in vals[3], in v0) &&
+            AreEqual(in vals[4], in v0) && AreEqual(in vals[5], in v0) && AreEqual(in vals[6], in v0) && AreEqual(in vals[7], in v0))
+        {
+            result = OctSubtree.Uniform(v0);
+            return true;
+        }
+        return EmitOctreeUniformLeaf8(in vals[0], in vals[1], in vals[2], in vals[3],
+            in vals[4], in vals[5], in vals[6], in vals[7], ref writer, out result);
+    }
+
+    private static byte[] BuildDenseOctreeV2FromTree64(
+        ReadOnlySpan<byte> data, int levels, uint valuesOffset, int denseLength)
+    {
+#if NET10_0_OR_GREATER
+        var encoded = GC.AllocateUninitializedArray<byte>(denseLength);
+#else
+        var encoded = new byte[denseLength];
+#endif
+        WriteOctreeV2Header(encoded, levels, StorageKind.Dense);
+        CopyToFast(data, levels, Tree64StorageKind.Tree, valuesOffset,
+            MemoryMarshal.Cast<byte, T>(encoded.AsSpan(OctreeV2HeaderSize)), DenseVoxelLayout.Linear);
+        return encoded;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe byte[]? TryToOctreeV2ParallelEven(
+        ReadOnlySpan<byte> data,
+        int levels,
+        uint valuesOffset,
+        int denseLength)
+    {
+        ref byte dataRef = ref MemoryMarshal.GetReference(data);
+        ref T valBase = ref Unsafe.As<byte, T>(ref Unsafe.Add(ref dataRef, (nuint)valuesOffset));
+        ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
+        ulong rChildMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+        ulong rLeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+        uint rFirstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+        nuint rFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+
+        // Pre-unpack root 64 slots once in sequential order.
+        Span<uint> slotChildIdx = stackalloc uint[64];
+        Span<T> slotLeafVal = stackalloc T[64];
+        if (rChildMask != 0UL)
+        {
+            uint cc = rFirstChild;
+            ulong rc = rChildMask;
+            do { int b = Tree64BitOps.TrailingZeroCount(rc); slotChildIdx[b] = cc++; rc &= rc - 1UL; } while (rc != 0UL);
+        }
+        if (rLeafMask != 0UL)
+        {
+            nuint vc = rFirstVal;
+            ulong rl = rLeafMask;
+            do { int b = Tree64BitOps.TrailingZeroCount(rl); slotLeafVal[b] = Unsafe.Add(ref valBase, vc++); rl &= rl - 1UL; } while (rl != 0UL);
+        }
+
+        Tree64ToOctreeSlotMeta* meta = stackalloc Tree64ToOctreeSlotMeta[64];
+        byte* uniformBuf = stackalloc byte[64 * 64];
+        int* workSlotIdx = stackalloc int[64];
+        uint* workChildIdx = stackalloc uint[64];
+        int* slotToWork = stackalloc int[64];
+        int workCount = 0;
+
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        for (int c0 = 0; c0 < 8; c0++)
+        {
+            int bBase = baseSlots[c0];
+            for (int c1 = 0; c1 < 8; c1++)
+            {
+                int idx = (c0 << 3) | c1;
+                int b = bBase + gOffsets[c1];
+                ulong bit = 1UL << b;
+                if ((rChildMask & bit) != 0UL)
+                {
+                    slotToWork[idx] = workCount;
+                    workSlotIdx[workCount] = idx;
+                    workChildIdx[workCount] = slotChildIdx[b];
+                    workCount++;
+                }
+                else
+                {
+                    slotToWork[idx] = -1;
+                    T v = (rLeafMask & bit) != 0UL ? slotLeafVal[b] : default;
+                    Unsafe.WriteUnaligned(uniformBuf + idx * 64, v);
+                    meta[idx] = new Tree64ToOctreeSlotMeta { Completed = true, IsUniform = true, Length = 0, RootOffset = 0 };
+                }
+            }
+        }
+
+        if (workCount <= 1)
+            return null; // Tiny tree -> fall back to single-pass sequential without thread dispatch.
+
+        // Cap taskCount <= 16 so CoherenceSensitive stays strictly confined to the 8 physical cores on last-L3 CCD!
+        int taskCount = Math.Min(workCount, 16);
+        int subVoxels = 1 << ((levels - 2) * 3);
+        int exactSubCap = levels <= 7
+            ? Math.Min(denseLength, checked((int)(((long)(subVoxels - 1) / 7L) * OctreeMaxNodeSize + 64L)))
+            : (denseLength >> 6) + 4096;
+        int slotCap = levels == 6
+            ? Math.Min(exactSubCap, 16384)
+            : Math.Min(exactSubCap, 32768);
+
+        var slab = ArrayPool<byte>.Shared.Rent(workCount * slotCap);
+        var overflow = ArrayPool<byte[]?>.Shared.Rent(workCount);
+        Array.Clear(overflow, 0, workCount);
+
+        try
+        {
+            fixed (byte* dataPtr = data)
+            fixed (byte* slabPtr = slab)
+            {
+                var state = new ToOctreeParallelState
+                {
+                    DataPtr = dataPtr,
+                    ValPtr = (T*)(dataPtr + valuesOffset),
+                    ChildOctLevel = levels - 2,
+                    WorkCount = workCount,
+                    TaskCount = taskCount,
+                    WorkSlotIdx = workSlotIdx,
+                    WorkChildIdx = workChildIdx,
+                    SlabPtr = slabPtr,
+                    SlotCap = slotCap,
+                    ExactSubCap = exactSubCap,
+                    Meta = meta,
+                    UniformBuf = uniformBuf
+                };
+#if NET10_0_OR_GREATER
+                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, &ToOctreeBalancedWorker, overflow, (nint)(&state));
+#else
+                nint addr = (nint)(&state);
+                VoxelWorkScheduler.Execute(taskCount, VoxelWorkProfile.CoherenceSensitive, t => ToOctreeBalancedWorker(overflow, addr, t));
+#endif
+            }
+
+            long payloadEnd = OctreeV2HeaderSize;
+            Span<T> d1Vals = stackalloc T[8];
+            Span<int> d1Offs = stackalloc int[8];
+            byte d1UniformMask = 0;
+            Span<byte> depth1Headers = stackalloc byte[8 * OctreeMaxNodeSize];
+            Span<int> depth1HeaderLens = stackalloc int[8];
+            Span<T> d2Vals = stackalloc T[8];
+            Span<int> d2Offs = stackalloc int[8];
+
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                int baseIdx = c0 << 3;
+                byte d2Mask = 0;
+                long c0Start = payloadEnd;
+
+                for (int c1 = 0; c1 < 8; c1++)
+                {
+                    int idx = baseIdx + c1;
+                    ref readonly var m = ref meta[idx];
+                    if (!m.Completed)
+                        return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+
+                    if (m.IsUniform)
+                    {
+                        d2Mask |= (byte)(1 << c1);
+                        d2Vals[c1] = Unsafe.ReadUnaligned<T>(uniformBuf + idx * 64);
+                    }
+                    else
+                    {
+                        d2Offs[c1] = (int)payloadEnd + m.RootOffset;
+                        payloadEnd += m.Length;
+                    }
+                }
+
+                if (d2Mask == 0xFF)
+                {
+                    T first = d2Vals[0];
+                    if (AreEqual(in d2Vals[1], in first) && AreEqual(in d2Vals[2], in first) &&
+                        AreEqual(in d2Vals[3], in first) && AreEqual(in d2Vals[4], in first) &&
+                        AreEqual(in d2Vals[5], in first) && AreEqual(in d2Vals[6], in first) &&
+                        AreEqual(in d2Vals[7], in first))
+                    {
+                        payloadEnd = c0Start;
+                        depth1HeaderLens[c0] = 0;
+                        d1UniformMask |= (byte)(1 << c0);
+                        d1Vals[c0] = first;
+                        continue;
+                    }
+                }
+
+                if (payloadEnd + OctreeMinNodeSize + 1 >= denseLength)
+                    return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+
+                int c0NodeOffset = (int)payloadEnd;
+                var hdrSlice = depth1Headers.Slice(c0 * OctreeMaxNodeSize, OctreeMaxNodeSize);
+                var hdrWriter = new OctBytesWriter(hdrSlice, startPos: 0, limit: OctreeMaxNodeSize);
+                hdrWriter.WriteByte(d2Mask);
+                for (int c1 = 0; c1 < 8; c1++)
+                {
+                    if ((d2Mask & (1 << c1)) != 0)
+                        hdrWriter.WriteValue(d2Vals[c1]);
+                    else
+                        hdrWriter.WriteVarUInt((uint)(c0NodeOffset - d2Offs[c1]));
+                }
+                int hdrLen = hdrWriter.Position;
+                depth1HeaderLens[c0] = hdrLen;
+                d1Offs[c0] = c0NodeOffset;
+                payloadEnd += hdrLen;
+            }
+
+            if (d1UniformMask == 0xFF)
+            {
+                T first = d1Vals[0];
+                if (AreEqual(in d1Vals[1], in first) && AreEqual(in d1Vals[2], in first) &&
+                    AreEqual(in d1Vals[3], in first) && AreEqual(in d1Vals[4], in first) &&
+                    AreEqual(in d1Vals[5], in first) && AreEqual(in d1Vals[6], in first) &&
+                    AreEqual(in d1Vals[7], in first))
+                {
+                    return VoxelCodec<T>.BuildUniformOwned(first, levels);
+                }
+            }
+
+            Span<byte> rootScratch = stackalloc byte[OctreeMaxNodeSize];
+            var rootWriter = new OctBytesWriter(rootScratch, startPos: 0, limit: OctreeMaxNodeSize);
+            int rootNodeOffset = (int)payloadEnd;
+            rootWriter.WriteByte(d1UniformMask);
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                if ((d1UniformMask & (1 << c0)) != 0)
+                    rootWriter.WriteValue(d1Vals[c0]);
+                else
+                    rootWriter.WriteVarUInt((uint)(rootNodeOffset - d1Offs[c0]));
+            }
+            int rootLen = rootWriter.Position;
+            int totalLength = rootNodeOffset + rootLen + 1;
+            if (rootLen < OctreeMinNodeSize || rootLen > OctreeMaxNodeSize || rootLen > byte.MaxValue ||
+                totalLength >= denseLength)
+                return BuildDenseOctreeV2FromTree64(data, levels, valuesOffset, denseLength);
+
+#if NET10_0_OR_GREATER
+            var encoded = GC.AllocateUninitializedArray<byte>(totalLength);
+#else
+            var encoded = new byte[totalLength];
+#endif
+            WriteOctreeV2Header(encoded, levels, StorageKind.Tree);
+            int dstPos = OctreeV2HeaderSize;
+            for (int c0 = 0; c0 < 8; c0++)
+            {
+                int hdrLen = depth1HeaderLens[c0];
+                if (hdrLen == 0) continue;
+                int baseIdx = c0 << 3;
+                for (int c1 = 0; c1 < 8; c1++)
+                {
+                    int idx = baseIdx + c1;
+                    int len = meta[idx].Length;
+                    if (len > 0)
+                    {
+                        int w = slotToWork[idx];
+                        if (overflow[w] is { } extra)
+                            extra.AsSpan(0, len).CopyTo(encoded.AsSpan(dstPos, len));
+                        else
+                            slab.AsSpan(w * slotCap, len).CopyTo(encoded.AsSpan(dstPos, len));
+                        dstPos += len;
+                    }
+                }
+                depth1Headers.Slice(c0 * OctreeMaxNodeSize, hdrLen).CopyTo(encoded.AsSpan(dstPos, hdrLen));
+                dstPos += hdrLen;
+            }
+            rootScratch.Slice(0, rootLen).CopyTo(encoded.AsSpan(dstPos, rootLen));
+            encoded[totalLength - 1] = (byte)rootLen;
+            return encoded;
+        }
+        finally
+        {
+            for (int i = 0; i < workCount; i++)
+            {
+                if (overflow[i] is { } b)
+                {
+                    ArrayPool<byte>.Shared.Return(b);
+                    overflow[i] = null;
+                }
+            }
+            ArrayPool<byte[]?>.Shared.Return(overflow);
+            ArrayPool<byte>.Shared.Return(slab);
+        }
+    }
+}

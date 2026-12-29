@@ -391,23 +391,12 @@ public sealed class Tree64<T> where T : unmanaged
     {
         if (_levels > Octree.MaxLevels)
             throw new NotSupportedException("Octree<T> supports levels up to 9.");
-        var span = AsSpan();
-        if (span.StorageKind == Tree64StorageKind.Empty)
-            return new Octree<T>(_levels, default(T));
-        if (span.StorageKind == Tree64StorageKind.Uniform)
-            return new Octree<T>(_levels, span.Get(0, 0, 0));
-
-        int count = 1 << (_levels * 3);
-        var dense = System.Buffers.ArrayPool<T>.Shared.Rent(count);
-        try
-        {
-            span.CopyTo(dense.AsSpan(0, count), DenseVoxelLayout.Morton);
-            return new Octree<T>(_levels, dense.AsSpan(0, count), DenseVoxelLayout.Morton);
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<T>.Shared.Return(dense);
-        }
+        var snap = Volatile.Read(ref _snapshot);
+        var data = snap.Data;
+        if (data.Length == 0)
+            Tree64ThrowHelper.ThrowNotBuilt();
+        return Octree<T>.CreateOwned(_levels,
+            Tree64Codec<T>.ToOctreeV2Owned(data, _levels, snap.Kind, snap.ValuesByteOffset));
     }
 
     /// <summary>Casts a ray through this sparse 64-tree using hierarchical DDA.</summary>
