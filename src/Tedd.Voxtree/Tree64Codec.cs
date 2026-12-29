@@ -986,6 +986,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #endif
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void EnsureValueCapacity(int needed)
+        {
+            if (needed > ValueCapacity)
+                GrowValues(needed);
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void GrowNodes(int needed)
         {

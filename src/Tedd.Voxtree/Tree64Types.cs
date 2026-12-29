@@ -213,3 +213,46 @@ public interface ITree64Sampler<T> where T : unmanaged
         out ulong leafMask,
         Span<T> slotValues);
 }
+
+/// <summary>
+/// Classification returned by <see cref="ITree64FastSampler{T}.TryClassifySubcube"/> for O(1) subtree pruning.
+/// </summary>
+public enum Tree64SubcubeClassification : byte
+{
+    /// <summary>The entire sub-cube is empty (<c>default(T)</c>) and requires zero payload bytes.</summary>
+    Empty = 0,
+    /// <summary>The entire sub-cube shares one non-zero uniform value.</summary>
+    Uniform = 1,
+    /// <summary>The sub-cube contains mixed voxels and must be classified at its 4x4x4 children.</summary>
+    Mixed = 2
+}
+
+/// <summary>
+/// High-throughput procedural classifier for <see cref="Tree64{T}"/> that supports O(1) sub-cube pruning
+/// and writes leaf values already compacted in ascending bit order (<c>0..PopCount(leafMask)-1</c>),
+/// eliminating 64-slot scatter and compaction overhead.
+/// </summary>
+/// <typeparam name="T">Unmanaged voxel value type of size 1, 2, 4, 8, or 16 bytes.</typeparam>
+public interface ITree64FastSampler<T> where T : unmanaged
+{
+    /// <summary>
+    /// Attempts to classify an entire <c>(1 &lt;&lt; shift)^3</c> sub-cube rooted at <c>(x, y, z)</c>
+    /// before inspecting its 4x4x4 child grid.
+    /// </summary>
+    Tree64SubcubeClassification TryClassifySubcube(int x, int y, int z, int shift, out T uniformValue);
+
+    /// <summary>
+    /// Classifies the active <c>4x4x4</c> (or <c>2x2x2</c> at an odd-depth root) child sub-cubes of a parent node
+    /// rooted at <c>(parentX, parentY, parentZ)</c>, writing non-zero leaf values already compacted in ascending
+    /// bit order of <paramref name="leafMask"/> into <paramref name="compactedLeafValues"/> (<c>0..PopCount(leafMask)-1</c>).
+    /// </summary>
+    void ClassifyNodeCompact(
+        int parentX,
+        int parentY,
+        int parentZ,
+        int childShift,
+        ulong activeSlotsMask,
+        out ulong subdivideMask,
+        out ulong leafMask,
+        Span<T> compactedLeafValues);
+}
