@@ -3034,6 +3034,354 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static byte[] ApplyLeafMixedDirectV2(
+        ReadOnlySpan<byte> srcData, int levels,
+        uint internalCount, uint leafCount, uint leafNodesOffset, uint valueCount, uint valuesOffset,
+        uint leafIdx, ulong oldLeafMask, uint oldFirstVal,
+        ulong newLeafMask, ReadOnlySpan<T> newLeafVals)
+    {
+        int oldCnt = Tree64BitOps.PopCount(oldLeafMask);
+        int newCnt = newLeafVals.Length;
+        int delta = newCnt - oldCnt;
+        int newValCount = (int)valueCount + delta;
+
+        int totalBytes = ComputeTreeV2ByteLength((int)internalCount, (int)leafCount, newValCount, out int newLeafOff, out int newValOff);
+        byte[] encoded = AllocatePacketBytes(totalBytes);
+        Tree64Codec.WriteHeaderV2(encoded, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
+            internalCount, leafCount, (uint)newLeafOff, (uint)newValCount, (uint)newValOff);
+
+        int rawLeafEnd = newLeafOff + (int)leafCount * Tree64LeafNodeV2.ByteSize;
+        if (newValOff > rawLeafEnd)
+            encoded.AsSpan(rawLeafEnd, newValOff - rawLeafEnd).Clear();
+        int rawValEnd = newValOff + newValCount * ValueSize;
+        if (totalBytes > rawValEnd)
+            encoded.AsSpan(rawValEnd, totalBytes - rawValEnd).Clear();
+
+        // Copy internals + leaves directly (100% same counts/offsets).
+        if (internalCount > 0u)
+            srcData.Slice(Tree64Codec.HeaderSizeV2, (int)internalCount * Tree64InternalNodeV2.ByteSize)
+                .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSizeV2, (int)internalCount * Tree64InternalNodeV2.ByteSize));
+        srcData.Slice((int)leafNodesOffset, (int)leafCount * Tree64LeafNodeV2.ByteSize)
+            .CopyTo(encoded.AsSpan(newLeafOff, (int)leafCount * Tree64LeafNodeV2.ByteSize));
+
+        Span<Tree64LeafNodeV2> dstLeaves = MemoryMarshal.Cast<byte, Tree64LeafNodeV2>(
+            encoded.AsSpan(newLeafOff, (int)leafCount * Tree64LeafNodeV2.ByteSize));
+        dstLeaves[(int)leafIdx] = new Tree64LeafNodeV2(newLeafMask, oldFirstVal, (uint)newCnt);
+
+        if (delta != 0)
+        {
+            uint threshold = oldFirstVal + (uint)oldCnt;
+            if (internalCount > 0u)
+            {
+                Span<Tree64InternalNodeV2> dstInts = MemoryMarshal.Cast<byte, Tree64InternalNodeV2>(
+                    encoded.AsSpan(Tree64Codec.HeaderSizeV2, (int)internalCount * Tree64InternalNodeV2.ByteSize));
+                ref Tree64InternalNodeV2 ir = ref MemoryMarshal.GetReference(dstInts);
+                nuint iLen = internalCount;
+                for (nuint i = 0; i < iLen; i++)
+                {
+                    ref Tree64InternalNodeV2 cur = ref Unsafe.Add(ref ir, i);
+                    if (cur.LeafMask != 0UL && cur.FirstValueIndex >= threshold)
+                        cur = new Tree64InternalNodeV2(cur.ChildMask, cur.LeafMask, cur.FirstChildIndex, (uint)((int)cur.FirstValueIndex + delta), cur.Flags);
+                }
+            }
+            ref Tree64LeafNodeV2 lr = ref MemoryMarshal.GetReference(dstLeaves);
+            nuint lLen = leafCount;
+            nuint skipLeaf = leafIdx;
+            for (nuint i = 0; i < lLen; i++)
+            {
+                if (i == skipLeaf) continue;
+                ref Tree64LeafNodeV2 cur = ref Unsafe.Add(ref lr, i);
+                if (cur.FirstValueIndex >= threshold)
+                    cur = new Tree64LeafNodeV2(cur.LeafMask, (uint)((int)cur.FirstValueIndex + delta), cur.ValuePopCount);
+            }
+        }
+
+        // Splice values directly in 2 contiguous block copies + new leaf slice.
+        int prefixBytes = (int)oldFirstVal * ValueSize;
+        if (prefixBytes > 0)
+            srcData.Slice((int)valuesOffset, prefixBytes).CopyTo(encoded.AsSpan(newValOff, prefixBytes));
+
+        int leafBytes = newCnt * ValueSize;
+        MemoryMarshal.AsBytes(newLeafVals).CopyTo(encoded.AsSpan(newValOff + prefixBytes, leafBytes));
+
+        int oldEnd = (int)oldFirstVal + oldCnt;
+        int suffixBytes = ((int)valueCount - oldEnd) * ValueSize;
+        if (suffixBytes > 0)
+            srcData.Slice((int)valuesOffset + oldEnd * ValueSize, suffixBytes)
+                .CopyTo(encoded.AsSpan(newValOff + prefixBytes + leafBytes, suffixBytes));
+
+        return encoded;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static byte[] ApplyCoarseSplitDirectV2(
+        ReadOnlySpan<byte> srcData, int levels,
+        uint internalCount, uint leafCount, uint leafNodesOffset, uint valueCount, uint valuesOffset,
+        uint parentIdx, int curSlot, int splitShift, T bg,
+        int targetX, int targetY, int targetZ,
+        ulong newLeafMask, ReadOnlySpan<T> newLeafVals)
+    {
+        ulong curBit = 1UL << curSlot;
+        bool bgNonZero = !IsZero(in bg);
+        Tree64InternalNodeV2 parentNode = Tree64Codec.ReadInternalNodeV2Unchecked(srcData, parentIdx);
+
+        int extraInternals = (splitShift >> 1) - 1; // 0 when splitShift==2, 1 when splitShift==4, ...
+        int newInternalCount = (int)internalCount + extraInternals;
+        int newLeafCount = (int)leafCount + 1;
+
+        int remValPos = bgNonZero
+            ? (int)parentNode.FirstValueIndex + Tree64BitOps.PopCountPrefix(parentNode.LeafMask, curSlot)
+            : -1;
+        uint oldParentValEnd = bgNonZero
+            ? parentNode.FirstValueIndex + (uint)Tree64BitOps.PopCount(parentNode.LeafMask)
+            : uint.MaxValue;
+
+        int baseValCount = (int)valueCount - (bgNonZero ? 1 : 0);
+        int addedInterVals = bgNonZero ? extraInternals * 63 : 0;
+        int newValCount = baseValCount + addedInterVals + newLeafVals.Length;
+
+        int totalBytes = ComputeTreeV2ByteLength(newInternalCount, newLeafCount, newValCount, out int newLeafOff, out int newValOff);
+        byte[] encoded = AllocatePacketBytes(totalBytes);
+        Tree64Codec.WriteHeaderV2(encoded, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
+            (uint)newInternalCount, (uint)newLeafCount, (uint)newLeafOff, (uint)newValCount, (uint)newValOff);
+
+        int rawLeafEnd = newLeafOff + newLeafCount * Tree64LeafNodeV2.ByteSize;
+        if (newValOff > rawLeafEnd)
+            encoded.AsSpan(rawLeafEnd, newValOff - rawLeafEnd).Clear();
+        int rawValEnd = newValOff + newValCount * ValueSize;
+        if (totalBytes > rawValEnd)
+            encoded.AsSpan(rawValEnd, totalBytes - rawValEnd).Clear();
+
+        Span<Tree64InternalNodeV2> dstInts = MemoryMarshal.Cast<byte, Tree64InternalNodeV2>(
+            encoded.AsSpan(Tree64Codec.HeaderSizeV2, newInternalCount * Tree64InternalNodeV2.ByteSize));
+        Span<Tree64LeafNodeV2> dstLeaves = MemoryMarshal.Cast<byte, Tree64LeafNodeV2>(
+            encoded.AsSpan(newLeafOff, newLeafCount * Tree64LeafNodeV2.ByteSize));
+
+        int oldParentChildCnt = Tree64BitOps.PopCount(parentNode.ChildMask);
+        int insertPos = Tree64BitOps.PopCountPrefix(parentNode.ChildMask, curSlot);
+
+        // Copy values (removing 1 slot at remValPos if bgNonZero) before writing new spine/leaf values.
+        if (bgNonZero)
+        {
+            int preBytes = remValPos * ValueSize;
+            if (preBytes > 0)
+                srcData.Slice((int)valuesOffset, preBytes).CopyTo(encoded.AsSpan(newValOff, preBytes));
+            int postCount = (int)valueCount - (remValPos + 1);
+            if (postCount > 0)
+                srcData.Slice((int)valuesOffset + (remValPos + 1) * ValueSize, postCount * ValueSize)
+                    .CopyTo(encoded.AsSpan(newValOff + preBytes, postCount * ValueSize));
+        }
+        else if (valueCount > 0u)
+        {
+            srcData.Slice((int)valuesOffset, (int)valueCount * ValueSize)
+                .CopyTo(encoded.AsSpan(newValOff, (int)valueCount * ValueSize));
+        }
+
+        Span<T> dstVals = MemoryMarshal.Cast<byte, T>(encoded.AsSpan(newValOff, newValCount * ValueSize));
+        int valCursor = baseValCount;
+
+        // Walk source internals once from root to know which internals are shift==2 vs shift>=4 (layout-independent!).
+        int rootShift = Tree64Codec.RootShift(levels);
+        uint[]? rentedWalkIdx = null;
+        byte[]? rentedWalkShift = null;
+        Span<uint> walkIdx = internalCount <= 128u
+            ? stackalloc uint[128]
+            : (rentedWalkIdx = ArrayPool<uint>.Shared.Rent((int)internalCount));
+        Span<byte> walkShift = internalCount <= 128u
+            ? stackalloc byte[128]
+            : (rentedWalkShift = ArrayPool<byte>.Shared.Rent((int)internalCount));
+
+        try
+        {
+            if (extraInternals == 0)
+            {
+                // splitShift == 2: internals stay at exact indices; insert 1 leaf at leafInsertIdx!
+                int leafInsertIdx = oldParentChildCnt == 0 ? (int)leafCount : (int)parentNode.FirstChildIndex + insertPos;
+
+                srcData.Slice(Tree64Codec.HeaderSizeV2, (int)internalCount * Tree64InternalNodeV2.ByteSize)
+                    .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSizeV2, (int)internalCount * Tree64InternalNodeV2.ByteSize));
+
+                if (leafInsertIdx > 0)
+                    srcData.Slice((int)leafNodesOffset, leafInsertIdx * Tree64LeafNodeV2.ByteSize)
+                        .CopyTo(encoded.AsSpan(newLeafOff, leafInsertIdx * Tree64LeafNodeV2.ByteSize));
+                int tailLeaves = (int)leafCount - leafInsertIdx;
+                if (tailLeaves > 0)
+                    srcData.Slice((int)leafNodesOffset + leafInsertIdx * Tree64LeafNodeV2.ByteSize, tailLeaves * Tree64LeafNodeV2.ByteSize)
+                        .CopyTo(encoded.AsSpan(newLeafOff + (leafInsertIdx + 1) * Tree64LeafNodeV2.ByteSize, tailLeaves * Tree64LeafNodeV2.ByteSize));
+
+                // Fix up shift==2 internal nodes' FirstChildIndex (+1 for >= leafInsertIdx) via root walk on srcData.
+                uint childThresh = (uint)leafInsertIdx;
+                int wHead = 0, wTail = 1;
+                walkIdx[0] = 0u;
+                walkShift[0] = (byte)rootShift;
+                while (wHead < wTail)
+                {
+                    uint ni = walkIdx[wHead];
+                    int sh = walkShift[wHead++];
+                    var srcN = Tree64Codec.ReadInternalNodeV2Unchecked(srcData, ni);
+                    if (sh == 2)
+                    {
+                        if (ni != parentIdx && srcN.ChildMask != 0UL && srcN.FirstChildIndex >= childThresh)
+                        {
+                            ref Tree64InternalNodeV2 d = ref dstInts[(int)ni];
+                            d = new Tree64InternalNodeV2(d.ChildMask, d.LeafMask, d.FirstChildIndex + 1u, d.FirstValueIndex, d.Flags);
+                        }
+                    }
+                    else
+                    {
+                        int cc = Tree64BitOps.PopCount(srcN.ChildMask);
+                        byte nsh = (byte)(sh - 2);
+                        for (int c = 0; c < cc; c++)
+                        {
+                            walkIdx[wTail] = srcN.FirstChildIndex + (uint)c;
+                            walkShift[wTail++] = nsh;
+                        }
+                    }
+                }
+
+                if (bgNonZero)
+                {
+                    for (int i = 0; i < (int)internalCount; i++)
+                    {
+                        if (i == (int)parentIdx) continue;
+                        ref Tree64InternalNodeV2 cur = ref dstInts[i];
+                        if (cur.LeafMask != 0UL && cur.FirstValueIndex >= oldParentValEnd)
+                            cur = new Tree64InternalNodeV2(cur.ChildMask, cur.LeafMask, cur.FirstChildIndex, cur.FirstValueIndex - 1u, cur.Flags);
+                    }
+                    for (int i = 0; i < newLeafCount; i++)
+                    {
+                        if (i == leafInsertIdx) continue;
+                        ref Tree64LeafNodeV2 cur = ref dstLeaves[i];
+                        if (cur.FirstValueIndex >= oldParentValEnd)
+                            cur = new Tree64LeafNodeV2(cur.LeafMask, cur.FirstValueIndex - 1u, cur.ValuePopCount);
+                    }
+                }
+
+                ulong newParentLeafMask = bgNonZero ? (parentNode.LeafMask & ~curBit) : parentNode.LeafMask;
+                dstInts[(int)parentIdx] = new Tree64InternalNodeV2(
+                    parentNode.ChildMask | curBit,
+                    newParentLeafMask,
+                    oldParentChildCnt == 0 ? (uint)leafInsertIdx : parentNode.FirstChildIndex,
+                    newParentLeafMask != 0UL ? parentNode.FirstValueIndex : 0u,
+                    parentNode.Flags);
+
+                uint leafFv = (uint)valCursor;
+                newLeafVals.CopyTo(dstVals.Slice(valCursor, newLeafVals.Length));
+                dstLeaves[leafInsertIdx] = new Tree64LeafNodeV2(newLeafMask, leafFv, (uint)newLeafVals.Length);
+            }
+            else
+            {
+                // splitShift >= 4: insert first new internal at intInsertIdx, append remaining internals & 1 leaf at end!
+                int intInsertIdx = oldParentChildCnt == 0 ? (int)internalCount : (int)parentNode.FirstChildIndex + insertPos;
+                int parentIdxNew = intInsertIdx <= (int)parentIdx ? (int)parentIdx + 1 : (int)parentIdx;
+
+                if (intInsertIdx > 0)
+                    srcData.Slice(Tree64Codec.HeaderSizeV2, intInsertIdx * Tree64InternalNodeV2.ByteSize)
+                        .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSizeV2, intInsertIdx * Tree64InternalNodeV2.ByteSize));
+                int tailInts = (int)internalCount - intInsertIdx;
+                if (tailInts > 0)
+                    srcData.Slice(Tree64Codec.HeaderSizeV2 + intInsertIdx * Tree64InternalNodeV2.ByteSize, tailInts * Tree64InternalNodeV2.ByteSize)
+                        .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSizeV2 + (intInsertIdx + 1) * Tree64InternalNodeV2.ByteSize, tailInts * Tree64InternalNodeV2.ByteSize));
+
+                // Leaves keep exact indices [0..leafCount), new leaf appends at leafCount!
+                if (leafCount > 0u)
+                    srcData.Slice((int)leafNodesOffset, (int)leafCount * Tree64LeafNodeV2.ByteSize)
+                        .CopyTo(encoded.AsSpan(newLeafOff, (int)leafCount * Tree64LeafNodeV2.ByteSize));
+
+                // Fix up shift>=4 internal nodes' FirstChildIndex (+1 for >= intInsertIdx) via root walk on srcData.
+                uint childThresh = (uint)intInsertIdx;
+                int wHead = 0, wTail = 1;
+                walkIdx[0] = 0u;
+                walkShift[0] = (byte)rootShift;
+                while (wHead < wTail)
+                {
+                    uint ni = walkIdx[wHead];
+                    int sh = walkShift[wHead++];
+                    if (sh <= 2) continue;
+                    var srcN = Tree64Codec.ReadInternalNodeV2Unchecked(srcData, ni);
+                    if (ni != parentIdx && srcN.ChildMask != 0UL && srcN.FirstChildIndex >= childThresh)
+                    {
+                        int dstI = (int)(ni >= childThresh ? ni + 1u : ni);
+                        ref Tree64InternalNodeV2 d = ref dstInts[dstI];
+                        d = new Tree64InternalNodeV2(d.ChildMask, d.LeafMask, d.FirstChildIndex + 1u, d.FirstValueIndex, d.Flags);
+                    }
+                    int cc = Tree64BitOps.PopCount(srcN.ChildMask);
+                    byte nsh = (byte)(sh - 2);
+                    for (int c = 0; c < cc; c++)
+                    {
+                        walkIdx[wTail] = srcN.FirstChildIndex + (uint)c;
+                        walkShift[wTail++] = nsh;
+                    }
+                }
+
+                if (bgNonZero)
+                {
+                    int oldIntEnd = (int)internalCount + 1;
+                    for (int i = 0; i < oldIntEnd; i++)
+                    {
+                        if (i == intInsertIdx || i == parentIdxNew) continue;
+                        ref Tree64InternalNodeV2 cur = ref dstInts[i];
+                        if (cur.LeafMask != 0UL && cur.FirstValueIndex >= oldParentValEnd)
+                            cur = new Tree64InternalNodeV2(cur.ChildMask, cur.LeafMask, cur.FirstChildIndex, cur.FirstValueIndex - 1u, cur.Flags);
+                    }
+                    for (int i = 0; i < (int)leafCount; i++)
+                    {
+                        ref Tree64LeafNodeV2 cur = ref dstLeaves[i];
+                        if (cur.FirstValueIndex >= oldParentValEnd)
+                            cur = new Tree64LeafNodeV2(cur.LeafMask, cur.FirstValueIndex - 1u, cur.ValuePopCount);
+                    }
+                }
+
+                ulong newParentLeafMask = bgNonZero ? (parentNode.LeafMask & ~curBit) : parentNode.LeafMask;
+                dstInts[parentIdxNew] = new Tree64InternalNodeV2(
+                    parentNode.ChildMask | curBit,
+                    newParentLeafMask,
+                    oldParentChildCnt == 0 ? (uint)intInsertIdx : parentNode.FirstChildIndex,
+                    newParentLeafMask != 0UL ? parentNode.FirstValueIndex : 0u,
+                    parentNode.Flags);
+
+                // Emit new intermediate internals (first at intInsertIdx, rest at internalCount + 1 ..) + new leaf at leafCount!
+                int curWriteIntIdx = intInsertIdx;
+                int appendIntCursor = (int)internalCount + 1;
+                for (int cs = splitShift - 2; cs >= 2; cs -= 2)
+                {
+                    int nextSlot = (((targetX >> cs) & 3) << 4) | (((targetY >> cs) & 3) << 2) | ((targetZ >> cs) & 3);
+                    ulong nextBit = 1UL << nextSlot;
+                    ulong interLeafMask = bgNonZero ? (Tree64Codec.FullActiveMask & ~nextBit) : 0UL;
+                    uint interFv = 0u;
+                    if (bgNonZero)
+                    {
+                        interFv = (uint)valCursor;
+                        dstVals.Slice(valCursor, 63).Fill(bg);
+                        valCursor += 63;
+                    }
+                    uint nextChild = cs == 2 ? leafCount : (uint)appendIntCursor++;
+                    dstInts[curWriteIntIdx] = new Tree64InternalNodeV2(nextBit, interLeafMask, nextChild, interFv);
+                    curWriteIntIdx = (int)nextChild;
+                }
+
+                uint leafFv = (uint)valCursor;
+                newLeafVals.CopyTo(dstVals.Slice(valCursor, newLeafVals.Length));
+                dstLeaves[(int)leafCount] = new Tree64LeafNodeV2(newLeafMask, leafFv, (uint)newLeafVals.Length);
+            }
+        }
+        finally
+        {
+            if (rentedWalkIdx is not null) ArrayPool<uint>.Shared.Return(rentedWalkIdx);
+            if (rentedWalkShift is not null) ArrayPool<byte>.Shared.Return(rentedWalkShift);
+        }
+
+        return encoded;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     internal static byte[]? WithVoxelOwnedV2(
         ReadOnlySpan<byte> srcData, int levels, Tree64StorageKind kind,
         uint internalCount, uint leafCount, uint leafNodesOffset, uint valueCount, uint valuesOffset,
@@ -3044,13 +3392,17 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         unchanged = false;
 
-        // Fast path: check unchanged OR O(1) in-place value overwrite directly on V2!
+        // Direct single-copy V2 fast paths (no-op, in-place value overwrite, Mixed->Mixed leaf splice, and coarse split)!
         if (kind == Tree64StorageKind.Tree && BitConverter.IsLittleEndian)
         {
             ref byte dataRef = ref MemoryMarshal.GetReference(srcData);
             int s = Tree64Codec.RootShift(levels);
-            ulong leafMask;
-            uint firstVal;
+            ulong leafMask = 0UL;
+            uint firstVal = 0u;
+            uint leafIdx = 0u;
+            uint parentIdx = 0u;
+            int parentSlot = 0;
+            T coarseCur = default;
             int localSlot = ((x & 3) << 4) | ((y & 3) << 2) | (z & 3);
             bool atLeaf = false;
 
@@ -3062,8 +3414,6 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             else
             {
                 uint curIdx = 0u;
-                leafMask = 0UL;
-                firstVal = 0u;
                 while (true)
                 {
                     ReadInternalNodeV2Raw(ref dataRef, curIdx, out ulong cm, out ulong lm, out uint fc, out uint fv);
@@ -3074,6 +3424,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         uint childIdx = fc + (uint)Tree64BitOps.PopCountPrefix(cm, b);
                         if (s == 2)
                         {
+                            leafIdx = childIdx;
                             ReadLeafNodeV2Raw(ref dataRef, leafNodesOffset, childIdx, out leafMask, out firstVal);
                             atLeaf = true;
                             break;
@@ -3082,7 +3433,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         s -= 2;
                         continue;
                     }
-                    T coarseCur = (lm & bit) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, fv + (uint)Tree64BitOps.PopCountPrefix(lm, b)) : default;
+                    parentIdx = curIdx;
+                    parentSlot = b;
+                    coarseCur = (lm & bit) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, fv + (uint)Tree64BitOps.PopCountPrefix(lm, b)) : default;
                     if (AreEqual(in coarseCur, in value)) { unchanged = true; return null; }
                     break;
                 }
@@ -3096,9 +3449,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 T curVal = hasLeaf ? ReadValueUnchecked(ref dataRef, valuesOffset, firstVal + rank) : default;
                 if (AreEqual(in curVal, in value)) { unchanged = true; return null; }
 
+                ulong activeMask = levels == 1 ? Tree64Codec.OddRootActiveMask : Tree64Codec.FullActiveMask;
+
                 if (hasLeaf && !IsZero(in value))
                 {
-                    ulong activeMask = levels == 1 ? Tree64Codec.OddRootActiveMask : Tree64Codec.FullActiveMask;
                     bool mayCollapse = leafMask == activeMask;
                     if (mayCollapse)
                     {
@@ -3120,10 +3474,82 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         return copy;
                     }
                 }
+                else
+                {
+                    // Mixed -> Mixed value insert (0 -> nz) or remove (nz -> 0): direct single-copy V2 splice!
+                    ulong newLeafMask = !IsZero(in value) ? (leafMask | bit) : (leafMask & ~bit);
+                    if (newLeafMask != 0UL)
+                    {
+                        Span<T> newLeafVals = stackalloc T[64];
+                        int outCnt = 0;
+                        T firstNz = default;
+                        bool allSame = true;
+                        uint srcCursor = 0;
+                        ulong scan = leafMask | bit;
+                        while (scan != 0UL)
+                        {
+                            int b = Tree64BitOps.TrailingZeroCount(scan);
+                            scan &= scan - 1UL;
+                            T v;
+                            if (b == localSlot)
+                            {
+                                if (hasLeaf) srcCursor++;
+                                if (IsZero(in value)) continue;
+                                v = value;
+                            }
+                            else
+                            {
+                                v = ReadValueUnchecked(ref dataRef, valuesOffset, firstVal + srcCursor++);
+                            }
+                            if (outCnt == 0) firstNz = v;
+                            else if (allSame && !AreEqual(in v, in firstNz)) allSame = false;
+                            newLeafVals[outCnt++] = v;
+                        }
+
+                        if (!(newLeafMask == activeMask && allSame))
+                        {
+                            return ApplyLeafMixedDirectV2(
+                                srcData, levels, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset,
+                                leafIdx, leafMask, firstVal, newLeafMask, newLeafVals.Slice(0, outCnt));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // Coarse split directly on Format v2 (1 allocation, 0 transcode)!
+                Span<T> leafVals = stackalloc T[64];
+                int newCnt;
+                ulong newLeafMask;
+                ulong localBit = 1UL << localSlot;
+
+                if (IsZero(in coarseCur))
+                {
+                    newLeafMask = localBit;
+                    leafVals[0] = value;
+                    newCnt = 1;
+                }
+                else if (IsZero(in value))
+                {
+                    newLeafMask = Tree64Codec.FullActiveMask & ~localBit;
+                    leafVals.Slice(0, 63).Fill(coarseCur);
+                    newCnt = 63;
+                }
+                else
+                {
+                    newLeafMask = Tree64Codec.FullActiveMask;
+                    leafVals.Fill(coarseCur);
+                    leafVals[localSlot] = value;
+                    newCnt = 64;
+                }
+
+                return ApplyCoarseSplitDirectV2(
+                    srcData, levels, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset,
+                    parentIdx, parentSlot, s, coarseCur, x, y, z, newLeafMask, leafVals.Slice(0, newCnt));
             }
         }
 
-        // Structural edit: transcode to v1 nodes -> surgical patch -> emit Format v2!
+        // Rare collapse / non-Tree / big-endian fallback: transcode to v1 -> surgical patch -> emit Format v2!
         using var v1Scope = Tree64Codec.ScopeFormatVersion(Tree64FormatVersion.V1);
         byte[] v1Src = TranscodeV2ToV1Owned(srcData, levels, kind, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset);
         Tree64Codec.TryReadHeader(v1Src, VoxelType<T>.SizeCode, out _, out var v1Kind, out uint v1Nc, out uint v1Vc, out uint v1Vo);
@@ -3132,11 +3558,104 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return TranscodeV1ToV2Owned(v1Updated!);
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     internal static byte[]? WithBrick4x4x4OwnedV2(
         ReadOnlySpan<byte> srcData, int levels, Tree64StorageKind kind,
         uint internalCount, uint leafCount, uint leafNodesOffset, uint valueCount, uint valuesOffset,
         int brickX, int brickY, int brickZ, ReadOnlySpan<T> brick64, out bool unchanged)
     {
+        if (levels < 2)
+            throw new InvalidOperationException("WithBrick4x4x4 requires a Tree64 with Levels >= 2 (SideLength >= 4).");
+        int brickSide = 1 << (levels - 2);
+        if ((uint)(brickX | brickY | brickZ) >= (uint)brickSide)
+            throw new ArgumentOutOfRangeException(nameof(brickX), "Brick coordinates are outside the volume.");
+        if (brick64.Length < 64)
+            throw new ArgumentException("Brick span must contain at least 64 elements.", nameof(brick64));
+
+        unchanged = false;
+
+        // Direct single-copy V2 fast paths for Mixed brick edits (unchanged, existing leaf splice, and coarse split)!
+        if (kind == Tree64StorageKind.Tree && BitConverter.IsLittleEndian)
+        {
+            Span<T> compacted = stackalloc T[64];
+            BrickAnalysisKind bKind = AnalyzeBrick4x4x4(
+                ref MemoryMarshal.GetReference(brick64),
+                out ulong bLeafMask,
+                out T bUniform,
+                ref MemoryMarshal.GetReference(compacted),
+                out int bCount);
+
+            int baseX = brickX << 2;
+            int baseY = brickY << 2;
+            int baseZ = brickZ << 2;
+
+            ref byte dataRef = ref MemoryMarshal.GetReference(srcData);
+            int s = Tree64Codec.RootShift(levels);
+            uint curIdx = 0u;
+            bool atLeaf = s == 0;
+            uint leafIdx = 0u;
+            uint parentIdx = 0u;
+            int parentSlot = 0;
+            T coarseCur = default;
+
+            while (!atLeaf)
+            {
+                ReadInternalNodeV2Raw(ref dataRef, curIdx, out ulong cm, out ulong lm, out uint fc, out uint fv);
+                int b = (((baseX >> s) & 3) << 4) | (((baseY >> s) & 3) << 2) | ((baseZ >> s) & 3);
+                ulong bit = 1UL << b;
+                if ((cm & bit) != 0UL)
+                {
+                    uint childIdx = fc + (uint)Tree64BitOps.PopCountPrefix(cm, b);
+                    if (s == 2) { leafIdx = childIdx; atLeaf = true; break; }
+                    curIdx = childIdx;
+                    s -= 2;
+                    continue;
+                }
+                parentIdx = curIdx;
+                parentSlot = b;
+                coarseCur = (lm & bit) != 0UL ? ReadValueUnchecked(ref dataRef, valuesOffset, fv + (uint)Tree64BitOps.PopCountPrefix(lm, b)) : default;
+                break;
+            }
+
+            if (atLeaf)
+            {
+                if (bKind == BrickAnalysisKind.Mixed)
+                {
+                    ReadLeafNodeV2Raw(ref dataRef, leafNodesOffset, leafIdx, out ulong oldMask, out uint oldFv);
+                    if (oldMask == bLeafMask)
+                    {
+                        bool sameVals = true;
+                        for (int i = 0; i < bCount; i++)
+                        {
+                            T existing = ReadValueUnchecked(ref dataRef, valuesOffset, oldFv + (uint)i);
+                            if (!AreEqual(in existing, in compacted[i])) { sameVals = false; break; }
+                        }
+                        if (sameVals) { unchanged = true; return null; }
+                    }
+                    return ApplyLeafMixedDirectV2(
+                        srcData, levels, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset,
+                        leafIdx, oldMask, oldFv, bLeafMask, compacted.Slice(0, bCount));
+                }
+            }
+            else
+            {
+                if ((bKind == BrickAnalysisKind.Empty && IsZero(in coarseCur)) ||
+                    (bKind == BrickAnalysisKind.Uniform && AreEqual(in bUniform, in coarseCur)))
+                {
+                    unchanged = true;
+                    return null;
+                }
+                if (bKind == BrickAnalysisKind.Mixed)
+                {
+                    return ApplyCoarseSplitDirectV2(
+                        srcData, levels, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset,
+                        parentIdx, parentSlot, s, coarseCur, baseX, baseY, baseZ, bLeafMask, compacted.Slice(0, bCount));
+                }
+            }
+        }
+
         using var v1Scope = Tree64Codec.ScopeFormatVersion(Tree64FormatVersion.V1);
         byte[] v1Src = TranscodeV2ToV1Owned(srcData, levels, kind, internalCount, leafCount, leafNodesOffset, valueCount, valuesOffset);
         Tree64Codec.TryReadHeader(v1Src, VoxelType<T>.SizeCode, out _, out var v1Kind, out uint v1Nc, out uint v1Vc, out uint v1Vo);

@@ -1266,6 +1266,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return arena.SerializeV1(levels);
     }
 
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private static byte[] ApplyCoarseSplitToTreeV1(
         ReadOnlySpan<byte> srcData,
         int levels,
@@ -1285,6 +1288,142 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         T leafUniform,
         ReadOnlySpan<T> leafVals)
     {
+        // Fast single-copy direct splice for Mixed leaf outcomes on little-endian (eliminates PatchArena 3x copy!).
+        if (leafKind == BrickAnalysisKind.Mixed && BitConverter.IsLittleEndian)
+        {
+            int parentIdx = pathNodes[depth - 1];
+            int curSlot = pathSlots[depth - 1];
+            ulong curBit = 1UL << curSlot;
+            bool bgNonZero = !IsZero(in bg);
+            Tree64Node parentNode = Tree64Codec.ReadNodeUnchecked(srcData, (uint)parentIdx);
+
+            int extraNodes = splitShift >> 1; // 1 for shift==2, 2 for shift==4, etc.
+            int interCount = extraNodes - 1;
+            int oldParentChildCnt = Tree64BitOps.PopCount(parentNode.ChildMask);
+            int insertPos = Tree64BitOps.PopCountPrefix(parentNode.ChildMask, curSlot);
+            int insertIdx = oldParentChildCnt == 0 ? nodeCount : (int)parentNode.FirstChildIndex + insertPos;
+            int parentIdxNew = insertIdx <= parentIdx ? parentIdx + 1 : parentIdx;
+
+            int remValPos = bgNonZero
+                ? (int)parentNode.FirstValueIndex + Tree64BitOps.PopCountPrefix(parentNode.LeafMask, curSlot)
+                : -1;
+            uint oldParentValEnd = bgNonZero
+                ? parentNode.FirstValueIndex + (uint)Tree64BitOps.PopCount(parentNode.LeafMask)
+                : uint.MaxValue;
+
+            int newNodeCount = nodeCount + extraNodes;
+            int baseValCount = valueCount - (bgNonZero ? 1 : 0);
+            int addedInterVals = bgNonZero ? interCount * 63 : 0;
+            int newValCount = baseValCount + addedInterVals + leafVals.Length;
+
+            int newTotalBytes = ComputeTreeByteLength(newNodeCount, newValCount, out int newValuesOffset);
+            byte[] encoded = AllocatePacketBytes(newTotalBytes);
+            Tree64Codec.WriteHeader(
+                encoded, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
+                (uint)newNodeCount, (uint)newValCount, (uint)newValuesOffset);
+
+            int rawNodeEnd = Tree64Codec.HeaderSize + newNodeCount * Tree64Node.ByteSize;
+            if (newValuesOffset > rawNodeEnd)
+                encoded.AsSpan(rawNodeEnd, newValuesOffset - rawNodeEnd).Clear();
+            int rawValuesEnd = newValuesOffset + newValCount * ValueSize;
+            if (newTotalBytes > rawValuesEnd)
+                encoded.AsSpan(rawValuesEnd, newTotalBytes - rawValuesEnd).Clear();
+
+            // 1. Copy old nodes directly into destination with a 1-node gap at insertIdx.
+            if (insertIdx > 0)
+                srcData.Slice(Tree64Codec.HeaderSize, insertIdx * Tree64Node.ByteSize)
+                    .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSize, insertIdx * Tree64Node.ByteSize));
+            int tailNodes = nodeCount - insertIdx;
+            if (tailNodes > 0)
+                srcData.Slice(Tree64Codec.HeaderSize + insertIdx * Tree64Node.ByteSize, tailNodes * Tree64Node.ByteSize)
+                    .CopyTo(encoded.AsSpan(Tree64Codec.HeaderSize + (insertIdx + 1) * Tree64Node.ByteSize, tailNodes * Tree64Node.ByteSize));
+
+            Span<Tree64Node> dstNodes = MemoryMarshal.Cast<byte, Tree64Node>(
+                encoded.AsSpan(Tree64Codec.HeaderSize, newNodeCount * Tree64Node.ByteSize));
+
+            // Fix up shifted FirstChildIndex (+1 for >= insertIdx) and FirstValueIndex (-1 for >= oldParentValEnd) in one sweep.
+            uint childThresh = (uint)insertIdx;
+            ref Tree64Node nr = ref MemoryMarshal.GetReference(dstNodes);
+            nuint oldSpanEnd = (nuint)(uint)(nodeCount + 1);
+            nuint skipIns = (nuint)(uint)insertIdx;
+            nuint skipPar = (nuint)(uint)parentIdxNew;
+            for (nuint i = 0; i < oldSpanEnd; i++)
+            {
+                if (i == skipIns || i == skipPar) continue;
+                ref Tree64Node cur = ref Unsafe.Add(ref nr, i);
+                bool modChild = cur.ChildMask != 0UL && cur.FirstChildIndex >= childThresh;
+                bool modVal = bgNonZero && cur.LeafMask != 0UL && cur.FirstValueIndex >= oldParentValEnd;
+                if (modChild | modVal)
+                {
+                    cur = new Tree64Node(
+                        cur.ChildMask, cur.LeafMask,
+                        modChild ? cur.FirstChildIndex + 1u : cur.FirstChildIndex,
+                        modVal ? cur.FirstValueIndex - 1u : cur.FirstValueIndex);
+                }
+            }
+
+            // Update parent node directly.
+            ulong newParentLeafMask = bgNonZero ? (parentNode.LeafMask & ~curBit) : parentNode.LeafMask;
+            dstNodes[parentIdxNew] = new Tree64Node(
+                parentNode.ChildMask | curBit,
+                newParentLeafMask,
+                oldParentChildCnt == 0 ? (uint)insertIdx : parentNode.FirstChildIndex,
+                newParentLeafMask != 0UL ? parentNode.FirstValueIndex : 0u);
+
+            // 2. Copy old values directly (removing 1 slot at remValPos if bgNonZero) and append new spine/leaf values.
+            if (bgNonZero)
+            {
+                int preBytes = remValPos * ValueSize;
+                if (preBytes > 0)
+                    srcData.Slice((int)valuesOffset, preBytes).CopyTo(encoded.AsSpan(newValuesOffset, preBytes));
+                int postCount = valueCount - (remValPos + 1);
+                if (postCount > 0)
+                    srcData.Slice((int)valuesOffset + (remValPos + 1) * ValueSize, postCount * ValueSize)
+                        .CopyTo(encoded.AsSpan(newValuesOffset + preBytes, postCount * ValueSize));
+            }
+            else if (valueCount > 0)
+            {
+                srcData.Slice((int)valuesOffset, valueCount * ValueSize)
+                    .CopyTo(encoded.AsSpan(newValuesOffset, valueCount * ValueSize));
+            }
+
+            Span<T> dstVals = MemoryMarshal.Cast<byte, T>(
+                encoded.AsSpan(newValuesOffset, newValCount * ValueSize));
+            int valCursor = baseValCount;
+
+            // 3. Emit spine nodes: first at insertIdx, remaining appended contiguously at nodeCount + 1 .. newNodeCount - 1!
+            int curWriteNodeIdx = insertIdx;
+            int appendNodeCursor = nodeCount + 1;
+            for (int cs = splitShift - 2; cs >= 0; cs -= 2)
+            {
+                if (cs == 0)
+                {
+                    uint leafFv = (uint)valCursor;
+                    leafVals.CopyTo(dstVals.Slice(valCursor, leafVals.Length));
+                    valCursor += leafVals.Length;
+                    dstNodes[curWriteNodeIdx] = new Tree64Node(0UL, leafMask, 0u, leafFv);
+                }
+                else
+                {
+                    int nextSlot = (((targetX >> cs) & 3) << 4) | (((targetY >> cs) & 3) << 2) | ((targetZ >> cs) & 3);
+                    ulong nextBit = 1UL << nextSlot;
+                    ulong interLeafMask = bgNonZero ? (Tree64Codec.FullActiveMask & ~nextBit) : 0UL;
+                    uint interFv = 0u;
+                    if (bgNonZero)
+                    {
+                        interFv = (uint)valCursor;
+                        dstVals.Slice(valCursor, 63).Fill(bg);
+                        valCursor += 63;
+                    }
+                    int nextChildIdx = appendNodeCursor++;
+                    dstNodes[curWriteNodeIdx] = new Tree64Node(nextBit, interLeafMask, (uint)nextChildIdx, interFv);
+                    curWriteNodeIdx = nextChildIdx;
+                }
+            }
+
+            return encoded;
+        }
+
         var arena = new PatchArena(srcData, nodeCount, valueCount, valuesOffset, extraNodes: 8, extraValues: 384);
         try
         {
