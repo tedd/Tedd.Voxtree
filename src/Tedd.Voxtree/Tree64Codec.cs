@@ -432,38 +432,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 if (valuesOffset != expectedValOffset || data.Length != expectedTotal)
                     return false;
 
-                // Verify DAG-free, cycle-free, strictly disjoint tree topology and value ranges
-                // across both CPU post-order and GPU breadth-first atomic node layouts.
-                int nodeMaskWords = (int)(((ulong)nodeCount + 31UL) >> 5);
-                int valMaskWords = (int)(((ulong)valueCount + 31UL) >> 5);
-                uint[]? rentedNodeMask = null;
-                uint[]? rentedValMask = null;
-                Span<uint> visitedNodes = nodeMaskWords <= 128
-                    ? stackalloc uint[128].Slice(0, nodeMaskWords)
-                    : (rentedNodeMask = ArrayPool<uint>.Shared.Rent(nodeMaskWords)).AsSpan(0, nodeMaskWords);
-                Span<uint> visitedVals = valMaskWords == 0
-                    ? Span<uint>.Empty
-                    : (valMaskWords <= 128
-                        ? stackalloc uint[128].Slice(0, valMaskWords)
-                        : (rentedValMask = ArrayPool<uint>.Shared.Rent(valMaskWords)).AsSpan(0, valMaskWords));
-                visitedNodes.Clear();
-                visitedVals.Clear();
-                try
-                {
-                    uint visitedNodeCount = 0;
-                    uint totalLeafValues = 0;
-                    return ValidateNodeRecursive(
-                        data, 0, Tree64Codec.RootShift(levels), Tree64Codec.RootActiveMask(levels),
-                        nodeCount, valueCount, visitedNodes, visitedVals,
-                        ref visitedNodeCount, ref totalLeafValues)
-                        && visitedNodeCount == nodeCount
-                        && totalLeafValues == valueCount;
-                }
-                finally
-                {
-                    if (rentedNodeMask is not null) ArrayPool<uint>.Shared.Return(rentedNodeMask);
-                    if (rentedValMask is not null) ArrayPool<uint>.Shared.Return(rentedValMask);
-                }
+                return ValidateTreeIterative(data, levels, nodeCount, valueCount);
             }
 
             default:
@@ -471,74 +440,285 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
-    private static bool ValidateNodeRecursive(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryMarkContiguousRange64(ref ulong bitsetRef, uint start, int count)
+    {
+        // Marks contiguous bit range [start .. start + count) for count in 1..64 in O(1) (1-2 ulong words, ALG-13).
+        nuint w = (nuint)(start >> 6);
+        int shift = (int)(start & 63u);
+        int loBits = 64 - shift;
+        if (count <= loBits)
+        {
+            ulong mask = count == 64 ? ulong.MaxValue : (((1UL << count) - 1UL) << shift);
+            ref ulong slot = ref Unsafe.Add(ref bitsetRef, w);
+            ulong cur = slot;
+            if ((cur & mask) != 0UL) return false;
+            slot = cur | mask;
+            return true;
+        }
+        else
+        {
+            ulong loMask = ulong.MaxValue << shift;
+            ulong hiMask = (1UL << (count - loBits)) - 1UL;
+            ref ulong slot0 = ref Unsafe.Add(ref bitsetRef, w);
+            ref ulong slot1 = ref Unsafe.Add(ref bitsetRef, w + 1);
+            ulong c0 = slot0;
+            ulong c1 = slot1;
+            if (((c0 & loMask) | (c1 & hiMask)) != 0UL) return false;
+            slot0 = c0 | loMask;
+            slot1 = c1 | hiMask;
+            return true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadNodeRaw(
+        ReadOnlySpan<byte> data, ref byte dataRef, uint nodeIndex,
+        out ulong childMask, out ulong leafMask, out uint firstChild, out uint firstVal)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            nuint off = (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize;
+            ref byte nr = ref Unsafe.Add(ref dataRef, off);
+            childMask = Unsafe.ReadUnaligned<ulong>(ref nr);
+            leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+            firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+            return;
+        }
+
+        Tree64Node n = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
+        childMask = n.ChildMask;
+        leafMask = n.LeafMask;
+        firstChild = n.FirstChildIndex;
+        firstVal = n.FirstValueIndex;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ValidateLeafRange(
         ReadOnlySpan<byte> data,
-        uint nodeIndex,
-        int shift,
-        ulong validMask,
-        uint nodeCount,
+        ref byte dataRef,
+        uint firstLeaf,
+        int leafNodeCount,
         uint valueCount,
-        Span<uint> visitedNodes,
-        Span<uint> visitedVals,
-        ref uint visitedNodeCount,
+        ref ulong valBitsRef,
         ref uint totalLeafValues)
     {
-        if (nodeIndex >= nodeCount)
-            return false;
-
-        int nw = (int)(nodeIndex >> 5);
-        uint nb = 1u << (int)(nodeIndex & 31);
-        if ((visitedNodes[nw] & nb) != 0)
-            return false;
-        visitedNodes[nw] |= nb;
-        visitedNodeCount++;
-
-        Tree64Node node = Tree64Codec.ReadNodeUnchecked(data, nodeIndex);
-        ulong childMask = node.ChildMask;
-        ulong leafMask = node.LeafMask;
-
-        if ((childMask & leafMask) != 0)
-            return false;
-        if (((childMask | leafMask) & ~validMask) != 0)
-            return false;
-        if (shift == 0 && childMask != 0)
-            return false;
-
-        int childCount = Tree64BitOps.PopCount(childMask);
-        int leafCount = Tree64BitOps.PopCount(leafMask);
-
-        if (leafCount > 0)
+        if (BitConverter.IsLittleEndian)
         {
-            if ((ulong)node.FirstValueIndex + (ulong)leafCount > valueCount)
-                return false;
-            for (int i = 0; i < leafCount; i++)
+            nuint byteOff = (nuint)Tree64Codec.HeaderSize + (nuint)firstLeaf * Tree64Node.ByteSize;
+            for (int i = 0; i < leafNodeCount; i++, byteOff += Tree64Node.ByteSize)
             {
-                uint vi = node.FirstValueIndex + (uint)i;
-                int vw = (int)(vi >> 5);
-                uint vb = 1u << (int)(vi & 31);
-                if ((visitedVals[vw] & vb) != 0)
+                ref byte nr = ref Unsafe.Add(ref dataRef, byteOff);
+                if (Unsafe.ReadUnaligned<ulong>(ref nr) != 0UL)
                     return false;
-                visitedVals[vw] |= vb;
+                ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+                int lc = Tree64BitOps.PopCount(leafMask);
+                if (lc > 0)
+                {
+                    uint fv = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+                    if ((ulong)fv + (ulong)lc > valueCount)
+                        return false;
+                    if (!TryMarkContiguousRange64(ref valBitsRef, fv, lc))
+                        return false;
+                    totalLeafValues += (uint)lc;
+                }
             }
-            totalLeafValues = checked(totalLeafValues + (uint)leafCount);
+            return true;
         }
 
-        if (childCount > 0)
+        for (int i = 0; i < leafNodeCount; i++)
         {
-            if (node.FirstChildIndex == 0 || (ulong)node.FirstChildIndex + (ulong)childCount > nodeCount)
+            Tree64Node n = Tree64Codec.ReadNodeUnchecked(data, firstLeaf + (uint)i);
+            if (n.ChildMask != 0UL)
                 return false;
-
-            for (int i = 0; i < childCount; i++)
+            int lc = Tree64BitOps.PopCount(n.LeafMask);
+            if (lc > 0)
             {
-                uint childIdx = node.FirstChildIndex + (uint)i;
-                if (!ValidateNodeRecursive(data, childIdx, shift - 2, Tree64Codec.FullActiveMask,
-                        nodeCount, valueCount, visitedNodes, visitedVals,
-                        ref visitedNodeCount, ref totalLeafValues))
+                if ((ulong)n.FirstValueIndex + (ulong)lc > valueCount)
                     return false;
+                if (!TryMarkContiguousRange64(ref valBitsRef, n.FirstValueIndex, lc))
+                    return false;
+                totalLeafValues += (uint)lc;
             }
         }
-
         return true;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static bool ValidateTreeIterative(
+        ReadOnlySpan<byte> data,
+        int levels,
+        uint nodeCount,
+        uint valueCount)
+    {
+        // Verify DAG-free, cycle-free, strictly disjoint tree topology and value ranges
+        // across both CPU post-order and GPU breadth-first atomic node layouts.
+        int nodeMaskWords = (int)(((ulong)nodeCount + 63UL) >> 6);
+        int valMaskWords = (int)(((ulong)valueCount + 63UL) >> 6);
+        ulong[]? rentedNodeMask = null;
+        ulong[]? rentedValMask = null;
+        Span<ulong> visitedNodes = nodeMaskWords <= 256
+            ? stackalloc ulong[256].Slice(0, nodeMaskWords)
+            : (rentedNodeMask = ArrayPool<ulong>.Shared.Rent(nodeMaskWords)).AsSpan(0, nodeMaskWords);
+        Span<ulong> visitedVals = valMaskWords == 0
+            ? Span<ulong>.Empty
+            : (valMaskWords <= 512
+                ? stackalloc ulong[512].Slice(0, valMaskWords)
+                : (rentedValMask = ArrayPool<ulong>.Shared.Rent(valMaskWords)).AsSpan(0, valMaskWords));
+        visitedNodes.Clear();
+        visitedVals.Clear();
+
+        try
+        {
+            ref byte dataRef = ref MemoryMarshal.GetReference(data);
+            ref ulong nodeBitsRef = ref MemoryMarshal.GetReference(visitedNodes);
+            ref ulong valBitsRef = ref MemoryMarshal.GetReference(visitedVals);
+
+            // Validate root (node 0)
+            nodeBitsRef = 1UL;
+            uint visitedNodeCount = 1u;
+            uint totalLeafValues = 0u;
+
+            int rootShift = Tree64Codec.RootShift(levels);
+            ulong rootValidMask = Tree64Codec.RootActiveMask(levels);
+
+            ReadNodeRaw(data, ref dataRef, 0u, out ulong rChildMask, out ulong rLeafMask, out uint rFirstChild, out uint rFirstVal);
+            if ((rChildMask & rLeafMask) != 0UL)
+                return false;
+            if (((rChildMask | rLeafMask) & ~rootValidMask) != 0UL)
+                return false;
+            if (rootShift == 0 && rChildMask != 0UL)
+                return false;
+
+            int rLeafCount = Tree64BitOps.PopCount(rLeafMask);
+            if (rLeafCount > 0)
+            {
+                if ((ulong)rFirstVal + (ulong)rLeafCount > valueCount)
+                    return false;
+                if (!TryMarkContiguousRange64(ref valBitsRef, rFirstVal, rLeafCount))
+                    return false;
+                totalLeafValues += (uint)rLeafCount;
+            }
+
+            int rChildCount = Tree64BitOps.PopCount(rChildMask);
+            if (rChildCount == 0)
+                return visitedNodeCount == nodeCount && totalLeafValues == valueCount;
+
+            if (rFirstChild == 0u || (ulong)rFirstChild + (ulong)rChildCount > nodeCount)
+                return false;
+            if (!TryMarkContiguousRange64(ref nodeBitsRef, rFirstChild, rChildCount))
+                return false;
+            visitedNodeCount += (uint)rChildCount;
+
+            if (rootShift == 2)
+            {
+                if (!ValidateLeafRange(data, ref dataRef, rFirstChild, rChildCount, valueCount, ref valBitsRef, ref totalLeafValues))
+                    return false;
+                return visitedNodeCount == nodeCount && totalLeafValues == valueCount;
+            }
+
+            // MaxLevels == 10 -> RootShift <= 8 -> iterative stack holds at most 4 frames (shifts 6, 4, 2).
+            Span<uint> stackCur = stackalloc uint[6];
+            Span<uint> stackEnd = stackalloc uint[6];
+            Span<int> stackShift = stackalloc int[6];
+            ref uint scRef = ref MemoryMarshal.GetReference(stackCur);
+            ref uint seRef = ref MemoryMarshal.GetReference(stackEnd);
+            ref int ssRef = ref MemoryMarshal.GetReference(stackShift);
+
+            scRef = rFirstChild;
+            seRef = rFirstChild + (uint)rChildCount;
+            ssRef = rootShift - 2;
+            int sp = 1;
+
+            while (sp > 0)
+            {
+                nuint top = (nuint)(uint)(sp - 1);
+                int shift = Unsafe.Add(ref ssRef, top);
+                uint cur = Unsafe.Add(ref scRef, top);
+                uint end = Unsafe.Add(ref seRef, top);
+
+                if (shift == 2)
+                {
+                    // Stream entire shift==2 sibling range and validate their shift==0 leaf children inline!
+                    sp--;
+                    for (uint n = cur; n < end; n++)
+                    {
+                        ReadNodeRaw(data, ref dataRef, n, out ulong cm, out ulong lm, out uint fc, out uint fv);
+                        if ((cm & lm) != 0UL)
+                            return false;
+
+                        int lc = Tree64BitOps.PopCount(lm);
+                        if (lc > 0)
+                        {
+                            if ((ulong)fv + (ulong)lc > valueCount)
+                                return false;
+                            if (!TryMarkContiguousRange64(ref valBitsRef, fv, lc))
+                                return false;
+                            totalLeafValues += (uint)lc;
+                        }
+
+                        int cc = Tree64BitOps.PopCount(cm);
+                        if (cc > 0)
+                        {
+                            if (fc == 0u || (ulong)fc + (ulong)cc > nodeCount)
+                                return false;
+                            if (!TryMarkContiguousRange64(ref nodeBitsRef, fc, cc))
+                                return false;
+                            visitedNodeCount += (uint)cc;
+                            if (!ValidateLeafRange(data, ref dataRef, fc, cc, valueCount, ref valBitsRef, ref totalLeafValues))
+                                return false;
+                        }
+                    }
+                    continue;
+                }
+
+                uint next = cur + 1u;
+                if (next < end)
+                    Unsafe.Add(ref scRef, top) = next;
+                else
+                    sp--;
+
+                ReadNodeRaw(data, ref dataRef, cur, out ulong childMask, out ulong leafMask, out uint firstChild, out uint firstVal);
+                if ((childMask & leafMask) != 0UL)
+                    return false;
+
+                int leafCount = Tree64BitOps.PopCount(leafMask);
+                if (leafCount > 0)
+                {
+                    if ((ulong)firstVal + (ulong)leafCount > valueCount)
+                        return false;
+                    if (!TryMarkContiguousRange64(ref valBitsRef, firstVal, leafCount))
+                        return false;
+                    totalLeafValues += (uint)leafCount;
+                }
+
+                int childCount = Tree64BitOps.PopCount(childMask);
+                if (childCount > 0)
+                {
+                    if (firstChild == 0u || (ulong)firstChild + (ulong)childCount > nodeCount)
+                        return false;
+                    if (!TryMarkContiguousRange64(ref nodeBitsRef, firstChild, childCount))
+                        return false;
+                    visitedNodeCount += (uint)childCount;
+
+                    nuint push = (nuint)(uint)sp;
+                    Unsafe.Add(ref scRef, push) = firstChild;
+                    Unsafe.Add(ref seRef, push) = firstChild + (uint)childCount;
+                    Unsafe.Add(ref ssRef, push) = shift - 2;
+                    sp++;
+                }
+            }
+
+            return visitedNodeCount == nodeCount && totalLeafValues == valueCount;
+        }
+        finally
+        {
+            if (rentedNodeMask is not null) ArrayPool<ulong>.Shared.Return(rentedNodeMask);
+            if (rentedValMask is not null) ArrayPool<ulong>.Shared.Return(rentedValMask);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
