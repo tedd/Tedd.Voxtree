@@ -132,11 +132,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public int NodeCount;
         public int ValueCount;
         public int TaskCount;
-        public readonly byte[] TaskIds = new byte[32];
-        public readonly int[] TaskNodeOffs = new int[32];
-        public readonly int[] TaskValOffs = new int[32];
-        public readonly Tree64Node[]?[] OverflowNodes = new Tree64Node[]?[32];
-        public readonly T[]?[] OverflowValues = new T[]?[32];
+        public readonly byte[] TaskIds = new byte[64];
+        public readonly int[] TaskNodeOffs = new int[64];
+        public readonly int[] TaskValOffs = new int[64];
+        public readonly Tree64Node[]?[] OverflowNodes = new Tree64Node[]?[64];
+        public readonly T[]?[] OverflowValues = new T[]?[64];
         public bool HasAnyOverflow;
         public bool InUse;
 
