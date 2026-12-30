@@ -18,6 +18,19 @@ internal static class Tree64OctreeTables
     // Relative Tree64 slot offset for each of the 8 grandchildren g = (gx<<2)|(gy<<1)|gz inside a 2x2x2 octant (ALG-08).
     internal static ReadOnlySpan<byte> GrandchildSlotOffset => [0, 1, 4, 5, 16, 17, 20, 21];
 
+    // 512B L1D-resident LUT spreading 4x2-bit pairs [b7b6|b5b4|b3b2|b1b0] into 4x4-bit nibbles [00b7b6|00b5b4|00b3b2|00b1b0] (ALG-08).
+    internal static readonly ushort[] Spread2To4Lut = CreateSpread2To4Lut();
+
+    private static ushort[] CreateSpread2To4Lut()
+    {
+        var t = new ushort[256];
+        for (int i = 0; i < 256; i++)
+        {
+            t[i] = (ushort)((i & 0x03) | ((i & 0x0C) << 2) | ((i & 0x30) << 4) | ((i & 0xC0) << 6));
+        }
+        return t;
+    }
+
     // 64-bit Tree64 slot masks for each of the 8 2x2x2 octants o = 0..7 inside a 4x4x4 node (ALG-08).
     internal static readonly ulong[] OctantMask64 =
     [
@@ -31,6 +44,14 @@ internal static class Tree64OctreeTables
         0xCC00_CC00_0000_0000UL  // o=7: (2..3, 2..3, 2..3)
     ];
 }
+
+#if NET10_0_OR_GREATER
+[InlineArray(8)]
+internal struct Tree64OctreeDist8
+{
+    private uint _e0;
+}
+#endif
 
 internal static partial class Tree64Codec<T> where T : unmanaged
 {
@@ -1401,7 +1422,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
     }
 
-    // Stage 1: Direct Octree -> 3D Occupancy Bitmap (Pass 5B: register-only fused level-2/level-1 + Vector128 SWAR + branchless L1D ORs).
+    // Stage 1: Direct Octree -> 3D Occupancy Bitmap (Pass 4B: Tier-1 zero-stackalloc occupancy decode + pure-GPR SWAR + Z-paired RMWs).
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
@@ -1413,156 +1434,335 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int side, int wordsPerRow,
         ref ulong occRef)
     {
-        if (octLevel == 2)
-            return FillOccupancyOctLevel2(body, nodeOffset, bx, by, bz, side, wordsPerRow, ref occRef);
-        if (octLevel == 1)
-            return FillOccupancyLeaf2x2x2(body, nodeOffset, bx, by, bz, side * wordsPerRow, wordsPerRow, ref occRef);
-
-        Span<T> vals = stackalloc T[8];
-        Span<uint> dists = stackalloc uint[8];
-        byte uniformMask = DecodeOctreeNode(body, nodeOffset, vals, dists);
-        int half = 1 << (octLevel - 1);
-        int nextLevel = octLevel - 1;
-        bool any = false;
-
-        for (int c = 0; c < 8; c++)
-        {
-            int cx = bx + ((c >> 2) != 0 ? half : 0);
-            int cy = by + (((c >> 1) & 1) != 0 ? half : 0);
-            int cz = bz + ((c & 1) != 0 ? half : 0);
-
-            if ((uniformMask & (1 << c)) != 0)
-            {
-                if (!IsZero(in vals[c]))
-                {
-                    FillOccupancySolidCube(ref occRef, cx, cy, cz, half, side, wordsPerRow);
-                    any = true;
-                }
-            }
-            else
-            {
-                int childOffset = nodeOffset - (int)dists[c];
-                bool childAny = nextLevel == 2
-                    ? FillOccupancyOctLevel2(body, childOffset, cx, cy, cz, side, wordsPerRow, ref occRef)
-                    : FillOccupancyFromOctree(body, childOffset, nextLevel, cx, cy, cz, side, wordsPerRow, ref occRef);
-                if (childAny)
-                    any = true;
-            }
-        }
-        return any;
+        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
+        int bodyLen = body.Length;
+        nuint uWpr = (nuint)(uint)wordsPerRow;
+        nuint uPlane = (nuint)(uint)(side * wordsPerRow);
+        return FillOccupancyFromOctreeCore(ref bodyRef, bodyLen, nodeOffset, octLevel, bx, by, bz, side, uPlane, uWpr, ref occRef);
     }
 
-    // Register-only fused 4x4x4 octree occupancy filler (zero stackalloc, zero store-forwarding, Tier-1 PGO!).
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool FillOccupancyOctLevel2(
-        ReadOnlySpan<byte> body,
+    private static bool FillOccupancyFromOctreeCore(
+        ref byte bodyRef,
+        int bodyLen,
         int nodeOffset,
+        int octLevel,
         int bx, int by, int bz,
-        int side, int wordsPerRow,
+        int side,
+        nuint uPlane,
+        nuint uWpr,
         ref ulong occRef)
     {
-        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
-        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
-        int cursor = nodeOffset + 1;
+        if (octLevel == 2)
+        {
+            nuint baseRow = (nuint)(uint)bx * uPlane + (nuint)(uint)by * uWpr + (nuint)(uint)(bz >> 6);
+            return FillOccupancyOctLevel2(ref bodyRef, bodyLen, nodeOffset, baseRow, bz & 63, uPlane, uWpr, ref occRef);
+        }
+        if (octLevel == 1)
+        {
+            nuint row = (nuint)(uint)bx * uPlane + (nuint)(uint)by * uWpr + (nuint)(uint)(bz >> 6);
+            return FillOccupancyLeaf2x2x2At(ref bodyRef, bodyLen, nodeOffset, row, bz & 63, uPlane, uWpr, ref occRef);
+        }
 
-        if (!BitConverter.IsLittleEndian || (uint)(body.Length - cursor) < 8u)
-            return FillOccupancyOctLevel2Slow(body, nodeOffset, uniformMask, bx, by, bz, side, wordsPerRow, ref occRef);
-
-        ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
-        if ((packed & 0x8080808080808080UL) != 0UL)
-            return FillOccupancyOctLevel2Slow(body, nodeOffset, uniformMask, bx, by, bz, side, wordsPerRow, ref occRef);
-
-        if (uniformMask == 0xFF && packed == 0UL)
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out Tree64OctreeDist8 dists);
+        ref uint distsRef = ref Unsafe.As<Tree64OctreeDist8, uint>(ref dists);
+#else
+        Span<uint> dists = stackalloc uint[8];
+        ref uint distsRef = ref MemoryMarshal.GetReference(dists);
+#endif
+        byte uniformMask = DecodeOctreeOccupancyNode(ref bodyRef, bodyLen, nodeOffset, out byte solidUniformMask, ref distsRef);
+        if (uniformMask == 0xFF && solidUniformMask == 0)
             return false;
 
-        int planeWords = side * wordsPerRow;
-        int wz = bz >> 6;
-        int bitShift = bz & 63;
-        nuint uWpr = (nuint)(uint)wordsPerRow;
-        nuint uPlane = (nuint)(uint)planeWords;
-        nuint baseRow = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
+        int nextLevel = octLevel - 1;
+        int half = 1 << nextLevel;
         bool any = false;
 
-        for (int c = 0; c < 8; c++, packed >>= 8)
+        if (nextLevel == 2)
         {
-            byte tok = (byte)packed;
-            nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
-            int shift = bitShift + ((c & 1) << 1);
+            // octLevel == 3 (8x8x8): bz is a multiple of 8, so all 8 children share (bz >> 6) -> zero multiplies!
+            nuint base0 = (nuint)(uint)bx * uPlane + (nuint)(uint)by * uWpr + (nuint)(uint)(bz >> 6);
+            int bitShift0 = bz & 63;
+            nuint plane4 = uPlane * 4;
+            nuint wpr4 = uWpr * 4;
+            int wprInt = (int)uWpr;
+
+            for (int c = 0; c < 8; c++)
+            {
+                if ((uniformMask & (1 << c)) != 0)
+                {
+                    if ((solidUniformMask & (1 << c)) != 0)
+                    {
+                        FillOccupancySolidCube(ref occRef,
+                            bx + (c & 4), by + ((c & 2) << 1), bz + ((c & 1) << 2),
+                            4, side, wprInt);
+                        any = true;
+                    }
+                }
+                else
+                {
+                    int childOffset = nodeOffset - (int)Unsafe.Add(ref distsRef, (nuint)(uint)c);
+                    nuint baseRow = base0 + ((c & 4) != 0 ? plane4 : 0) + ((c & 2) != 0 ? wpr4 : 0);
+                    int bitShift = bitShift0 + ((c & 1) << 2);
+                    if (FillOccupancyOctLevel2(ref bodyRef, bodyLen, childOffset, baseRow, bitShift, uPlane, uWpr, ref occRef))
+                        any = true;
+                }
+            }
+            return any;
+        }
+
+        int shiftX = octLevel - 3;
+        int shiftY = octLevel - 2;
+        int wprI = (int)uWpr;
+
+        for (int c = 0; c < 8; c++)
+        {
+            int cx = bx + ((c & 4) << shiftX);
+            int cy = by + ((c & 2) << shiftY);
+            int cz = bz + ((c & 1) << nextLevel);
 
             if ((uniformMask & (1 << c)) != 0)
             {
-                if (tok != 0)
+                if ((solidUniformMask & (1 << c)) != 0)
                 {
-                    ulong mask2 = 3UL << shift;
-                    Unsafe.Add(ref occRef, row) |= mask2;
-                    Unsafe.Add(ref occRef, row + uWpr) |= mask2;
-                    Unsafe.Add(ref occRef, row + uPlane) |= mask2;
-                    Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
+                    FillOccupancySolidCube(ref occRef, cx, cy, cz, half, side, wprI);
                     any = true;
                 }
             }
             else
             {
-                int childOffset = nodeOffset - tok;
-                if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
+                int childOffset = nodeOffset - (int)Unsafe.Add(ref distsRef, (nuint)(uint)c);
+                if (FillOccupancyFromOctreeCore(ref bodyRef, bodyLen, childOffset, nextLevel, cx, cy, cz, side, uPlane, uWpr, ref occRef))
                     any = true;
             }
         }
         return any;
     }
 
-    // Zero-decode canonical LEB128 occupancy filler (ALG-05): a canonical varint is 0 iff its first byte == 0!
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool FillOccupancyOctLevel2Slow(
-        ReadOnlySpan<byte> body,
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte DecodeOctreeOccupancyNode(
+        ref byte bodyRef,
+        int bodyLen,
         int nodeOffset,
-        byte uniformMask,
-        int bx, int by, int bz,
-        int side, int wordsPerRow,
-        ref ulong occRef)
+        out byte solidUniformMask,
+        ref uint distsRef)
     {
-        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
-        nuint cur = (nuint)(uint)(nodeOffset + 1);
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
 
-        int planeWords = side * wordsPerRow;
-        int wz = bz >> 6;
-        int bitShift = bz & 63;
-        nuint uWpr = (nuint)(uint)wordsPerRow;
-        nuint uPlane = (nuint)(uint)planeWords;
-        nuint baseRow = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
-        bool any = false;
+        if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
+        {
+            ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+            if ((packed & 0x8080808080808080UL) == 0UL)
+            {
+                ulong nzBytes = (packed + 0x7F7F7F7F7F7F7F7FUL) & 0x8080808080808080UL;
+                solidUniformMask = (byte)(((nzBytes * 0x0002040810204081UL) >> 56) & uniformMask);
+                if (uniformMask != 0xFF)
+                {
+                    uint nonUnif = (uint)(~uniformMask) & 0xFFu;
+                    while (nonUnif != 0u)
+                    {
+                        int c = Tree64BitOps.TrailingZeroCount(nonUnif);
+                        nonUnif &= nonUnif - 1u;
+                        Unsafe.Add(ref distsRef, (nuint)(uint)c) = (uint)((packed >> (c << 3)) & 0xFFUL);
+                    }
+                }
+                return uniformMask;
+            }
+        }
+
+        solidUniformMask = DecodeOctreeOccupancyNodeSlow(ref bodyRef, bodyLen, cursor, uniformMask, ref distsRef);
+        return uniformMask;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte DecodeOctreeOccupancyNodeSlow(
+        ref byte bodyRef,
+        int bodyLen,
+        int cursor,
+        byte uniformMask,
+        ref uint distsRef)
+    {
+        nuint cur = (nuint)(uint)cursor;
+        uint solid = 0u;
 #if NET10_0_OR_GREATER
-        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - (nodeOffset + 1)) >= 16u)
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(bodyLen - cursor) >= 16u)
         {
             uint cont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
             if ((cont16 & (cont16 << 1)) == 0u)
             {
                 for (int c = 0; c < 8; c++)
                 {
-                    nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
-                    int shift = bitShift + ((c & 1) << 1);
                     if ((uniformMask & (1 << c)) != 0)
                     {
                         uint b0 = Unsafe.Add(ref bodyRef, cur);
                         cur += 1u + (b0 >> 7);
-                        if (b0 != 0u)
-                        {
-                            ulong mask2 = 3UL << shift;
-                            Unsafe.Add(ref occRef, row) |= mask2;
-                            Unsafe.Add(ref occRef, row + uWpr) |= mask2;
-                            Unsafe.Add(ref occRef, row + uPlane) |= mask2;
-                            Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
-                            any = true;
-                        }
+                        if (b0 != 0u) solid |= 1u << c;
                     }
                     else
                     {
-                        int childOffset = nodeOffset - (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
-                        if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
-                            any = true;
+                        Unsafe.Add(ref distsRef, (nuint)(uint)c) = ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
+                    }
+                }
+                return (byte)solid;
+            }
+        }
+#endif
+        for (int c = 0; c < 8; c++)
+        {
+            if ((uniformMask & (1 << c)) != 0)
+            {
+                uint b0 = Unsafe.Add(ref bodyRef, cur++);
+                if (b0 != 0u)
+                {
+                    solid |= 1u << c;
+                    if (b0 >= 0x80u)
+                        while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                }
+            }
+            else
+            {
+                Unsafe.Add(ref distsRef, (nuint)(uint)c) = ReadVarUIntTrusted(ref bodyRef, ref cur);
+            }
+        }
+        return (byte)solid;
+    }
+
+    // Register-paired 4x4x4 octree occupancy filler (MEM-15/SIMD-16/JIT-03b):
+    // Pure-GPR SWAR non-zero mask + Z-pair (0,1)/(2,3)/(4,5)/(6,7) nibble merge cuts occ[] RMWs 32 -> 16 with zero store-forwarding stalls!
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool FillOccupancyOctLevel2(
+        ref byte bodyRef,
+        int bodyLen,
+        int nodeOffset,
+        nuint baseRow,
+        int bitShift,
+        nuint uPlane,
+        nuint uWpr,
+        ref ulong occRef)
+    {
+        byte uniformMask = Unsafe.Add(ref bodyRef, (nuint)(uint)nodeOffset);
+        int cursor = nodeOffset + 1;
+
+        if (!BitConverter.IsLittleEndian || (uint)(bodyLen - cursor) < 8u)
+            return FillOccupancyOctLevel2Slow(ref bodyRef, bodyLen, nodeOffset, uniformMask, baseRow, bitShift, uPlane, uWpr, ref occRef);
+
+        ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
+        if ((packed & 0x8080808080808080UL) != 0UL)
+            return FillOccupancyOctLevel2Slow(ref bodyRef, bodyLen, nodeOffset, uniformMask, baseRow, bitShift, uPlane, uWpr, ref occRef);
+
+        if (uniformMask == 0xFF && packed == 0UL)
+            return false;
+
+        bool any = false;
+        uint uMask = uniformMask;
+        nuint r = baseRow;
+        nuint stepY = uWpr * 2;
+        nuint stepX = (uPlane - uWpr) * 2;
+#if NET10_0_OR_GREATER
+        ref ushort lutRef = ref MemoryMarshal.GetArrayDataReference(Tree64OctreeTables.Spread2To4Lut);
+#else
+        ref ushort lutRef = ref Tree64OctreeTables.Spread2To4Lut[0];
+#endif
+
+        for (int p = 0; p < 4; p++, packed >>= 16, uMask >>= 2)
+        {
+            byte tok0 = (byte)packed;
+            uint nz0 = (uMask & 1u) != 0u
+                ? (tok0 != 0 ? 0xFFu : 0u)
+                : ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, nodeOffset - tok0);
+
+            byte tok1 = (byte)(packed >> 8);
+            uint nz1 = (uMask & 2u) != 0u
+                ? (tok1 != 0 ? 0xFFu : 0u)
+                : ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, nodeOffset - tok1);
+
+            if ((nz0 | nz1) != 0u)
+            {
+                uint merged = Unsafe.Add(ref lutRef, (nuint)nz0) | ((uint)Unsafe.Add(ref lutRef, (nuint)nz1) << 2);
+                Unsafe.Add(ref occRef, r) |= (ulong)(merged & 0xFu) << bitShift;
+                Unsafe.Add(ref occRef, r + uWpr) |= (ulong)((merged >> 4) & 0xFu) << bitShift;
+                Unsafe.Add(ref occRef, r + uPlane) |= (ulong)((merged >> 8) & 0xFu) << bitShift;
+                Unsafe.Add(ref occRef, r + uPlane + uWpr) |= (ulong)(merged >> 12) << bitShift;
+                any = true;
+            }
+
+            r += (p & 1) == 0 ? stepY : stepX;
+        }
+        return any;
+    }
+
+    // Zero-decode canonical LEB128 occupancy filler with Z-pair merge (ALG-05/MEM-15): a canonical varint is 0 iff its first byte == 0!
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool FillOccupancyOctLevel2Slow(
+        ref byte bodyRef,
+        int bodyLen,
+        int nodeOffset,
+        byte uniformMask,
+        nuint baseRow,
+        int bitShift,
+        nuint uPlane,
+        nuint uWpr,
+        ref ulong occRef)
+    {
+        nuint cur = (nuint)(uint)(nodeOffset + 1);
+        bool any = false;
+        nuint rBase = baseRow;
+        uint uMask = uniformMask;
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(bodyLen - (nodeOffset + 1)) >= 16u)
+        {
+            uint cont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
+            if ((cont16 & (cont16 << 1)) == 0u)
+            {
+                for (int dx2 = 0; dx2 < 2; dx2++, rBase += uPlane * 2)
+                {
+                    for (int dy2 = 0; dy2 < 2; dy2++, uMask >>= 2)
+                    {
+                        uint nz0;
+                        if ((uMask & 1u) != 0u)
+                        {
+                            uint b0 = Unsafe.Add(ref bodyRef, cur);
+                            cur += 1u + (b0 >> 7);
+                            nz0 = b0 != 0u ? 0xFFu : 0u;
+                        }
+                        else
+                        {
+                            int childOffset = nodeOffset - (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
+                            nz0 = ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, childOffset);
+                        }
+
+                        uint nz1;
+                        if ((uMask & 2u) != 0u)
+                        {
+                            uint b0 = Unsafe.Add(ref bodyRef, cur);
+                            cur += 1u + (b0 >> 7);
+                            nz1 = b0 != 0u ? 0xFFu : 0u;
+                        }
+                        else
+                        {
+                            int childOffset = nodeOffset - (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
+                            nz1 = ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, childOffset);
+                        }
+
+                        if ((nz0 | nz1) == 0u)
+                            continue;
+
+                        nuint r = dy2 == 0 ? rBase : rBase + uWpr * 2;
+                        uint m00 = (nz0 & 3u) | ((nz1 & 3u) << 2);
+                        uint m01 = ((nz0 >> 2) & 3u) | (((nz1 >> 2) & 3u) << 2);
+                        uint m10 = ((nz0 >> 4) & 3u) | (((nz1 >> 4) & 3u) << 2);
+                        uint m11 = (nz0 >> 6) | ((nz1 >> 6) << 2);
+
+                        Unsafe.Add(ref occRef, r) |= (ulong)m00 << bitShift;
+                        Unsafe.Add(ref occRef, r + uWpr) |= (ulong)m01 << bitShift;
+                        Unsafe.Add(ref occRef, r + uPlane) |= (ulong)m10 << bitShift;
+                        Unsafe.Add(ref occRef, r + uPlane + uWpr) |= (ulong)m11 << bitShift;
+                        any = true;
                     }
                 }
                 return any;
@@ -1570,86 +1770,90 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 #endif
 
-        for (int c = 0; c < 8; c++)
+        for (int dx2 = 0; dx2 < 2; dx2++, rBase += uPlane * 2)
         {
-            nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
-            int shift = bitShift + ((c & 1) << 1);
-
-            if ((uniformMask & (1 << c)) != 0)
+            for (int dy2 = 0; dy2 < 2; dy2++, uMask >>= 2)
             {
-                uint b0 = Unsafe.Add(ref bodyRef, cur++);
-                if (b0 != 0u)
+                uint nz0;
+                if ((uMask & 1u) != 0u)
                 {
-                    if (b0 >= 0x80u)
+                    uint b0 = Unsafe.Add(ref bodyRef, cur++);
+                    if (b0 != 0u)
                     {
-                        while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                        if (b0 >= 0x80u)
+                            while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                        nz0 = 0xFFu;
                     }
-                    ulong mask2 = 3UL << shift;
-                    Unsafe.Add(ref occRef, row) |= mask2;
-                    Unsafe.Add(ref occRef, row + uWpr) |= mask2;
-                    Unsafe.Add(ref occRef, row + uPlane) |= mask2;
-                    Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
-                    any = true;
+                    else nz0 = 0u;
                 }
-            }
-            else
-            {
-                int childOffset = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
-                if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
-                    any = true;
+                else
+                {
+                    int childOffset = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+                    nz0 = ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, childOffset);
+                }
+
+                uint nz1;
+                if ((uMask & 2u) != 0u)
+                {
+                    uint b0 = Unsafe.Add(ref bodyRef, cur++);
+                    if (b0 != 0u)
+                    {
+                        if (b0 >= 0x80u)
+                            while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
+                        nz1 = 0xFFu;
+                    }
+                    else nz1 = 0u;
+                }
+                else
+                {
+                    int childOffset = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+                    nz1 = ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, childOffset);
+                }
+
+                if ((nz0 | nz1) == 0u)
+                    continue;
+
+                nuint r = dy2 == 0 ? rBase : rBase + uWpr * 2;
+                uint m00 = (nz0 & 3u) | ((nz1 & 3u) << 2);
+                uint m01 = ((nz0 >> 2) & 3u) | (((nz1 >> 2) & 3u) << 2);
+                uint m10 = ((nz0 >> 4) & 3u) | (((nz1 >> 4) & 3u) << 2);
+                uint m11 = (nz0 >> 6) | ((nz1 >> 6) << 2);
+
+                Unsafe.Add(ref occRef, r) |= (ulong)m00 << bitShift;
+                Unsafe.Add(ref occRef, r + uWpr) |= (ulong)m01 << bitShift;
+                Unsafe.Add(ref occRef, r + uPlane) |= (ulong)m10 << bitShift;
+                Unsafe.Add(ref occRef, r + uPlane + uWpr) |= (ulong)m11 << bitShift;
+                any = true;
             }
         }
         return any;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool FillOccupancyLeaf2x2x2(
-        ReadOnlySpan<byte> body, int nodeOffset, int bx, int by, int bz,
-        int planeWords, int wordsPerRow, ref ulong occRef)
-    {
-        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
-        nuint row = (nuint)(uint)(bx * planeWords + by * wordsPerRow + (bz >> 6));
-        return FillOccupancyLeaf2x2x2At(body, ref bodyRef, nodeOffset, row, bz & 63,
-            (nuint)(uint)planeWords, (nuint)(uint)wordsPerRow, ref occRef);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool FillOccupancyLeaf2x2x2At(
-        ReadOnlySpan<byte> body, ref byte bodyRef, int nodeOffset, nuint row, int shift,
-        nuint uPlane, nuint uWpr, ref ulong occRef)
+    private static uint ReadLeaf2x2x2NonZeroMaskFast(ref byte bodyRef, int bodyLen, int nodeOffset)
     {
         int cursor = nodeOffset + 1;
-        uint nz;
-        if (BitConverter.IsLittleEndian && (uint)(body.Length - cursor) >= 8u)
+        if (BitConverter.IsLittleEndian && (uint)(bodyLen - cursor) >= 8u)
         {
             ulong packed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bodyRef, (nuint)(uint)cursor));
             if ((packed & 0x8080808080808080UL) == 0UL)
             {
-                if (packed == 0UL) return false;
-#if NET10_0_OR_GREATER
-                if (Vector128.IsHardwareAccelerated)
-                {
-                    uint zm = Vector128.Equals(Vector128.CreateScalarUnsafe(packed).AsByte(), Vector128<byte>.Zero).ExtractMostSignificantBits();
-                    nz = (~zm) & 0xFFu;
-                    goto WriteBits;
-                }
-#endif
-                nz =
-                    ((packed & 0xFFUL) != 0 ? 1u : 0u) |
-                    (((packed >> 8) & 0xFFUL) != 0 ? 2u : 0u) |
-                    (((packed >> 16) & 0xFFUL) != 0 ? 4u : 0u) |
-                    (((packed >> 24) & 0xFFUL) != 0 ? 8u : 0u) |
-                    (((packed >> 32) & 0xFFUL) != 0 ? 16u : 0u) |
-                    (((packed >> 40) & 0xFFUL) != 0 ? 32u : 0u) |
-                    (((packed >> 48) & 0xFFUL) != 0 ? 64u : 0u) |
-                    ((packed >> 56) != 0 ? 128u : 0u);
-                goto WriteBits;
+                // Pure-GPR 4-op SWAR non-zero mask: zero XMM transfers, zero branches, zero bit collisions mod 7 (SIMD-16)!
+                ulong nzBytes = (packed + 0x7F7F7F7F7F7F7F7FUL) & 0x8080808080808080UL;
+                return (uint)((nzBytes * 0x0002040810204081UL) >> 56);
             }
         }
-        nz = ReadLeaf2x2x2NonZeroMaskSlow(body, cursor);
+        return ReadLeaf2x2x2NonZeroMaskSlow(ref bodyRef, bodyLen, cursor);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool FillOccupancyLeaf2x2x2At(
+        ref byte bodyRef, int bodyLen, int nodeOffset, nuint row, int shift,
+        nuint uPlane, nuint uWpr, ref ulong occRef)
+    {
+        uint nz = ReadLeaf2x2x2NonZeroMaskFast(ref bodyRef, bodyLen, nodeOffset);
         if (nz == 0u) return false;
 
-    WriteBits:
         // Branchless L1D ORs eliminate 4 unpredictable 50/50 surface branches per 2x2x2 leaf (JIT-13).
         Unsafe.Add(ref occRef, row) |= (ulong)(nz & 3u) << shift;
         Unsafe.Add(ref occRef, row + uWpr) |= (ulong)((nz >> 2) & 3u) << shift;
@@ -1659,12 +1863,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static uint ReadLeaf2x2x2NonZeroMaskSlow(ReadOnlySpan<byte> body, int cursor)
+    private static uint ReadLeaf2x2x2NonZeroMaskSlow(ref byte bodyRef, int bodyLen, int cursor)
     {
-        ref byte bodyRef = ref MemoryMarshal.GetReference(body);
         nuint cur = (nuint)(uint)cursor;
 #if NET10_0_OR_GREATER
-        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - cursor) >= 16u)
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(bodyLen - cursor) >= 16u)
         {
             Vector128<byte> v = Vector128.LoadUnsafe(ref bodyRef, cur);
             uint cont16 = v.ExtractMostSignificantBits();
@@ -1707,7 +1910,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return nz;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void FillOccupancySolidCube(
         ref ulong occRef, int bx, int by, int bz, int size, int side, int wordsPerRow)
     {
