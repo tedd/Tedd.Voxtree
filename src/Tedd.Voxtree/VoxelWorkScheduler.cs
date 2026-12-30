@@ -389,8 +389,7 @@ internal static unsafe class VoxelWorkScheduler
                 long epoch = ++s_dispatchEpoch;
                 var job = s_primaryJob;
                 int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
-                bool usePhysicalFirst = profile == VoxelWorkProfile.ComputeHeavy &&
-                                        VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                bool usePhysicalFirst = VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
                                         helperCount > s_lastL3Physical;
                 int workerStart = ResolveCallerL3WorkerStart(helperCount, usePhysicalFirst);
                 bool trackWakeStats = VoxelParallelOptions.DynamicLoadAdaptation &&
@@ -733,8 +732,7 @@ internal static unsafe class VoxelWorkScheduler
                 long epoch = ++s_dispatchEpoch;
                 var job = s_primaryJob;
                 int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
-                bool usePhysicalFirst = profile == VoxelWorkProfile.ComputeHeavy &&
-                                        VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                bool usePhysicalFirst = VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
                                         helperCount > s_lastL3Physical;
                 int workerStart = ResolveCallerL3WorkerStart(helperCount, usePhysicalFirst);
                 bool trackWakeStats = VoxelParallelOptions.DynamicLoadAdaptation &&
