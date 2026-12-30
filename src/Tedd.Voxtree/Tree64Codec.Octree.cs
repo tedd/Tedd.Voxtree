@@ -1191,11 +1191,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         ulong[]? rentedOcc = null;
         ulong[]? rentedShell = null;
+        ulong[]? callerOcc = null;
+        ulong[]? callerShell = null;
+        if (totalWords > 256 && t_callerScratch is { } cs)
+            cs.EnsureOccupancyBitmaps(totalWords, out callerOcc, out callerShell);
         try
         {
             Span<ulong> occ = totalWords <= 256
                 ? stackalloc ulong[256].Slice(0, totalWords)
-                : (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+                : (callerOcc ?? (rentedOcc = ArrayPool<ulong>.Shared.Rent(totalWords))).AsSpan(0, totalWords);
             occ.Clear();
 
             var body = data.Slice(0, data.Length - 1);
@@ -1206,14 +1210,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
             Span<ulong> shell = totalWords <= 256
                 ? stackalloc ulong[256].Slice(0, totalWords)
-                : (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords)).AsSpan(0, totalWords);
+                : (callerShell ?? (rentedShell = ArrayPool<ulong>.Shared.Rent(totalWords))).AsSpan(0, totalWords);
 
             ErodeOccupancyToShell(occ, shell, side, wordsPerRow, connectivity);
 
             var scratch = new TopDownScratch(InitialNodeCapacity(levels), Math.Max(64, InitialValueCapacity(levels) >> 2));
             try
             {
-                var root = BuildOctreeShellRoot(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
+                var root = BuildOctreeShellRootSequential(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
                 return FinalizeOwned(ref scratch, levels, in root);
             }
             finally
@@ -1319,7 +1323,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             var scratch = new TopDownScratch(InitialNodeCapacity(levels), Math.Max(64, InitialValueCapacity(levels) >> 2));
             try
             {
-                var root = BuildOctreeShellRoot(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
+                var root = BuildOctreeShellRootSequential(body, rootOffset, levels, side, wordsPerRow, ref MemoryMarshal.GetReference(shell), ref scratch);
                 return FinalizeTry(ref scratch, levels, in root, destination, out bytesWritten);
             }
             finally
@@ -1947,6 +1951,112 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     }
 
     // Stage 3: Pruned 2-Level-Per-Step Octree -> Tree64 Shell Emission masked by shell[]!
+    // For sequential levels 5..7 (32^3, 64^3 ConvertBatch, 128^3), builds brickSummary via AVX2 to skip empty 16^3/4^3 subtrees (ALG-04).
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe SubtreeOutcome BuildOctreeShellRootSequential(
+        ReadOnlySpan<byte> body,
+        int rootOffset,
+        int levels,
+        int side,
+        int wordsPerRow,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        if (levels >= 5 && levels <= 7)
+        {
+            int bSide = side >> 4;
+            int summaryCount = bSide * bSide * bSide;
+            ulong* summaryBuf = stackalloc ulong[summaryCount];
+            BuildBrickSummaryRange(ref shRef, ref Unsafe.AsRef<ulong>(summaryBuf), side, wordsPerRow, 0, side);
+
+            if ((levels & 1) == 0)
+                return BuildOctreeShellPairNodePruned(body, rootOffset, levels, 0, 0, 0, side, wordsPerRow, summaryBuf, bSide, ref shRef, ref scratch);
+
+            return BuildOctreeShellOddRootPruned(body, rootOffset, levels, side, wordsPerRow, summaryBuf, bSide, ref shRef, ref scratch);
+        }
+
+        return BuildOctreeShellRoot(body, rootOffset, levels, side, wordsPerRow, ref shRef, ref scratch);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe SubtreeOutcome BuildOctreeShellOddRootPruned(
+        ReadOnlySpan<byte> body,
+        int rootOffset,
+        int levels,
+        int side,
+        int wordsPerRow,
+        ulong* brickSummary,
+        int bSide,
+        ref ulong shRef,
+        ref TopDownScratch scratch)
+    {
+        Span<T> rootVals = stackalloc T[8];
+        Span<uint> rootDists = stackalloc uint[8];
+        Span<Tree64Node> readyChildren = stackalloc Tree64Node[8];
+        Span<T> leafValues = stackalloc T[64];
+        byte rootUniform = DecodeOctreeNode(body, rootOffset, rootVals, rootDists);
+
+        int readyChildCount = 0;
+        ulong subMask = 0UL;
+        ulong leafMask = 0UL;
+        var slots = Tree64LookupTables.OddRootSlots;
+        int half = side >> 1;
+        int childOctLevel = levels - 1;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int b = slots[o];
+            int nx = (o >> 2) != 0 ? half : 0;
+            int ny = ((o >> 1) & 1) != 0 ? half : 0;
+            int nz = (o & 1) != 0 ? half : 0;
+
+            SubtreeOutcome outcome;
+            if (childOctLevel == 4)
+            {
+                ulong bm = brickSummary[o];
+                if (bm == 0UL) continue;
+                if ((rootUniform & (1 << o)) != 0)
+                {
+                    if (IsZero(in rootVals[o])) continue;
+                    outcome = BuildUniformMaskedBlock16(in rootVals[o], nx, ny, nz, side, wordsPerRow, bm, ref shRef, ref scratch);
+                }
+                else
+                {
+                    int childOffset = rootOffset - (int)rootDists[o];
+                    outcome = BuildOctreeShellBlock16(body, childOffset, nx, ny, nz, side, wordsPerRow, bm, ref shRef, ref scratch);
+                }
+            }
+            else if ((rootUniform & (1 << o)) != 0)
+            {
+                if (IsZero(in rootVals[o])) continue;
+                outcome = BuildUniformMaskedSubtreePruned(in rootVals[o], nx, ny, nz, childOctLevel - 2, side, wordsPerRow, brickSummary, bSide, ref shRef, ref scratch);
+            }
+            else
+            {
+                int childOffset = rootOffset - (int)rootDists[o];
+                outcome = BuildOctreeShellPairNodePruned(body, childOffset, childOctLevel, nx, ny, nz, side, wordsPerRow, brickSummary, bSide, ref shRef, ref scratch);
+            }
+
+            if (outcome.Kind == SubtreeKind.Node)
+            {
+                subMask |= 1UL << b;
+                readyChildren[readyChildCount++] = outcome.Node;
+            }
+            else if (outcome.Kind == SubtreeKind.Uniform)
+            {
+                leafMask |= 1UL << b;
+                leafValues[b] = outcome.UniformValue;
+            }
+        }
+
+        return FinalizeInternalNode(subMask, leafMask, Tree64Codec.OddRootActiveMask,
+            readyChildren.Slice(0, readyChildCount), leafValues, ref scratch);
+    }
+
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif

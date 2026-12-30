@@ -836,8 +836,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         uint c3 = (uint)(t >> 48);
                         if (c0 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 0)) |= (ulong)(((c0 * 0x1248u) >> 12) & 0xFu) << shiftXY;
                         if (c1 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 1)) |= (ulong)(((c1 * 0x1248u) >> 12) & 0xFu) << shiftXY;
-                        if (c2 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 2)) |= (ulong)(((c2 * 0x1248u) >> 12) & 0xFu) << shiftXY;
-                        if (c3 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 3)) |= (ulong)(((c3 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        if (bSide > 2)
+                        {
+                            if (c2 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 2)) |= (ulong)(((c2 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                            if (c3 != 0u) Unsafe.Add(ref summaryRef, (nuint)(uint)(blockXY + 3)) |= (ulong)(((c3 * 0x1248u) >> 12) & 0xFu) << shiftXY;
+                        }
                     }
                     continue;
                 }
