@@ -1528,4 +1528,56 @@ public sealed class Tree64PublicApiTests
         Assert.True(written > 0);
         Assert.Equal(0L, after - before);
     }
+
+    [Fact]
+    public void GpuShaders_FormatV2PacketLengthAndGlslExports()
+    {
+        // Verify all GLSL 4.60 compute shader sources are exported and well-tagged
+        string[] shaders =
+        {
+            Tree64GpuShaders.DecodeV2ToDenseLinearGlsl,
+            Tree64GpuShaders.DecodeV2ToBrick4x4x4Glsl,
+            Tree64GpuShaders.BuildV2Dense64Pass1BricksGlsl,
+            Tree64GpuShaders.BuildV2ProceduralSphere64Pass1Glsl,
+            Tree64GpuShaders.BuildV2FromBricks64Pass2PackGlsl,
+            Tree64GpuShaders.BuildV2Dense64Pass3ScatterValuesGlsl,
+            Tree64GpuShaders.BuildV2ProceduralSphere64Pass3ScatterValuesGlsl,
+            Tree64GpuShaders.RaycastV2BatchGlsl
+        };
+        foreach (string src in shaders)
+        {
+            Assert.Contains("#version 460", src, StringComparison.Ordinal);
+            Assert.Contains("layout(local_size_x = 64", src, StringComparison.Ordinal);
+            Assert.Contains("void main()", src, StringComparison.Ordinal);
+        }
+
+        // Verify layout constants match Format v2 types
+        Assert.Equal(8, Tree64GpuShaders.FormatV2HeaderWordCount);
+        Assert.Equal(Tree64InternalNodeV2.WordCount, Tree64GpuShaders.FormatV2InternalNodeWordCount);
+        Assert.Equal(Tree64LeafNodeV2.WordCount, Tree64GpuShaders.FormatV2LeafNodeWordCount);
+        Assert.Equal(65536, Tree64GpuShaders.Build64BrickMetaBytesPerChunk);
+        Assert.Equal(16384, Tree64GpuShaders.Build64BrickValOffsetBytesPerChunk);
+
+        // Verify GetEncodedByteLengthV2UInt32 / WordCount across Empty, Uniform, Tree, and V1 rejection
+        var empty = new Tree64(6);
+        empty.Build(new uint[64 * 64 * 64], Tree64BuildOptions.FormatV2);
+        Assert.Equal(empty.EncodedLength, Tree64GpuShaders.GetEncodedByteLengthV2UInt32(empty.AsWords()));
+        Assert.Equal(empty.AsWords().Length, Tree64GpuShaders.GetEncodedWordCountV2UInt32(empty.AsWords()));
+
+        var unifArr = new uint[64 * 64 * 64]; Array.Fill(unifArr, 42u);
+        var unif = new Tree64(6);
+        unif.Build(unifArr, Tree64BuildOptions.FormatV2);
+        Assert.Equal(unif.EncodedLength, Tree64GpuShaders.GetEncodedByteLengthV2UInt32(unif.AsWords()));
+
+        var rich = Tree64FullConverter.Convert<uint>(CreateRichTerrain(4), 4, Tree64BuildOptions.FormatV2);
+        var paddedSlot = new uint[rich.AsWords().Length + 128];
+        rich.AsWords().CopyTo(paddedSlot);
+        Assert.Equal(rich.EncodedLength, Tree64GpuShaders.GetEncodedByteLengthV2UInt32(paddedSlot));
+        Assert.Equal(rich.AsWords().Length, Tree64GpuShaders.GetEncodedWordCountV2UInt32(paddedSlot));
+
+        // Format v1 packets and truncated buffers must return 0
+        var v1 = Tree64FullConverter.Convert<uint>(CreateRichTerrain(4), 4, Tree64BuildOptions.Default);
+        Assert.Equal(0, Tree64GpuShaders.GetEncodedByteLengthV2UInt32(v1.AsWords()));
+        Assert.Equal(0, Tree64GpuShaders.GetEncodedByteLengthV2UInt32(paddedSlot.AsSpan(0, 4)));
+    }
 }
