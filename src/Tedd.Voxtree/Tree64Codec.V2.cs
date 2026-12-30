@@ -202,51 +202,18 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
-    private unsafe struct FinalizePass3V2ValuesState
-    {
-        public byte* EncodedPtr;
-        public int ValuesOffset;
-        public int SlotValCap;
-        public Tree64ParallelTaskMeta* Meta;
-        public uint* TaskValBase;
-        public byte* ActiveTasks;
-    }
-
-    private static unsafe void FinalizePass3V2ValuesWorker(object? containerObj, nint stateAddr, int activeIdx)
-    {
-        ref readonly var s = ref *(FinalizePass3V2ValuesState*)stateAddr;
-        var c = (ParallelSlabContainer)containerObj!;
-        int task = s.ActiveTasks[activeIdx];
-        ref readonly var tm = ref s.Meta[task];
-        int vc = tm.ValueCount;
-        if (vc <= 0) return;
-
-        T[] srcArr = tm.HasOverflowValues != 0 ? c.OverflowValues[task]! : c.ValueSlab;
-        int srcOff = tm.HasOverflowValues != 0 ? 0 : task * s.SlotValCap;
-        int byteLen = vc * ValueSize;
-        nuint dstByteOff = (nuint)(uint)s.ValuesOffset + (nuint)s.TaskValBase[task] * (nuint)(uint)ValueSize;
-        MemoryMarshal.AsBytes(srcArr.AsSpan(srcOff, vc))
-            .CopyTo(new Span<byte>(s.EncodedPtr + dstByteOff, byteLen));
-    }
-
-    private static unsafe bool TrySerializeParallelV2(
+    private static unsafe bool TryPrepareParallelV2TwoPhase(
         ReadOnlySpan<Tree64Node> stitchedV1Nodes,
-        int levels,
         ReadOnlySpan<T> rootLeafValues,
         int runningValues,
         ReadOnlySpan<byte> activeTasks,
         int activeCount,
-        Tree64ParallelTaskMeta* meta,
-        uint* taskValBase,
-        ParallelSlabContainer container,
-        int slotValCap,
-        Span<byte> destination,
-        out int bytesWritten,
-        out byte[]? ownedResult,
-        bool allocateOwned)
+        ParallelTwoPhaseContext ctx,
+        ref ParallelFinalizeState fin,
+        out bool runPhase2)
     {
-        bytesWritten = 0;
-        ownedResult = null;
+        runPhase2 = false;
+        int levels = fin.Levels;
         int rootShift = Tree64Codec.RootShift(levels);
         int maxNodes = stitchedV1Nodes.Length;
 
@@ -298,15 +265,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int totalBytes = ComputeTreeV2ByteLength(internalCount, leafCount, runningValues, out int leafOffset, out int valuesOffset);
 
             Span<byte> encoded;
-            if (allocateOwned)
+            if (fin.AllocateOwned != 0)
             {
-                ownedResult = AllocatePacketBytes(totalBytes);
-                encoded = ownedResult;
+                ctx.OwnedResult = AllocatePacketBytes(totalBytes);
+                encoded = ctx.OwnedResult;
             }
             else
             {
-                if (destination.Length < totalBytes) return false;
-                encoded = destination.Slice(0, totalBytes);
+                if (fin.DstLength < totalBytes) return false;
+                encoded = new Span<byte>(fin.DstPtr, totalBytes);
             }
 
             Tree64Codec.WriteHeaderV2(encoded, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
@@ -322,71 +289,41 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             if (totalBytes > rawValEnd)
                 encoded.Slice(rawValEnd, totalBytes - rawValEnd).Clear();
 
-            var valSlab = container.ValueSlab;
-            var overflowVals = container.OverflowValues;
+            fin.ValuesOffset = valuesOffset;
+            fin.BytesWritten = totalBytes;
+            fin.IsV2 = 1;
+
             if (BitConverter.IsLittleEndian)
             {
                 if (rootLeafValues.Length > 0)
                     MemoryMarshal.AsBytes(rootLeafValues).CopyTo(encoded.Slice(valuesOffset, rootLeafValues.Length * ValueSize));
 
-                long taskValBytes = (long)(runningValues - rootLeafValues.Length) * ValueSize;
-                var profile = GetParallelProfile(levels);
-                if (activeCount > 1 && taskValBytes >= 24576L &&
-                    VoxelWorkScheduler.ComputeTargetConcurrency(activeCount, profile) > 1)
-                {
-                    fixed (byte* encPtr = encoded)
-                    fixed (byte* activePtr = activeTasks)
-                    {
-                        var st = new FinalizePass3V2ValuesState
-                        {
-                            EncodedPtr = encPtr,
-                            ValuesOffset = valuesOffset,
-                            SlotValCap = slotValCap,
-                            Meta = meta,
-                            TaskValBase = taskValBase,
-                            ActiveTasks = activePtr
-                        };
-#if NET10_0_OR_GREATER
-                        VoxelWorkScheduler.Execute(activeCount, profile, &FinalizePass3V2ValuesWorker, container, (nint)(&st));
-#else
-                        nint addr = (nint)(&st);
-                        VoxelWorkScheduler.Execute(activeCount, profile, idx => FinalizePass3V2ValuesWorker(container, addr, idx));
-#endif
-                    }
-                }
-                else
-                {
-                    for (int a = 0; a < activeCount; a++)
-                    {
-                        int task = activeTasks[a];
-                        int vc = meta[task].ValueCount;
-                        if (vc <= 0) continue;
-                        ReadOnlySpan<T> srcVals = meta[task].HasOverflowValues != 0
-                            ? overflowVals[task]!.AsSpan(0, vc)
-                            : valSlab.AsSpan(task * slotValCap, vc);
-                        MemoryMarshal.AsBytes(srcVals).CopyTo(encoded.Slice(valuesOffset + (int)taskValBase[task] * ValueSize, vc * ValueSize));
-                    }
-                }
+                runPhase2 = activeCount > 0 && runningValues > rootLeafValues.Length;
             }
             else
             {
                 for (int i = 0; i < rootLeafValues.Length; i++)
                     WriteValueUnchecked(encoded, valuesOffset, i, rootLeafValues[i]);
+                var meta = fin.Meta;
+                var taskValBase = fin.TaskValBase;
                 for (int a = 0; a < activeCount; a++)
                 {
                     int task = activeTasks[a];
-                    int vc = meta[task].ValueCount;
+                    ref readonly var tm = ref meta[task];
+                    int vc = tm.ValueCount;
                     if (vc <= 0) continue;
                     int vb = (int)taskValBase[task];
-                    ReadOnlySpan<T> srcVals = meta[task].HasOverflowValues != 0
-                        ? overflowVals[task]!.AsSpan(0, vc)
-                        : valSlab.AsSpan(task * slotValCap, vc);
+                    var slab = ctx.Lanes[tm.Lane]!;
+                    int ti = tm.LaneTaskIdx;
+                    int vOff = slab.TaskValOffs[ti];
+                    ReadOnlySpan<T> srcVals = vOff < 0
+                        ? slab.OverflowValues[ti]!.AsSpan(0, vc)
+                        : slab.Values.AsSpan(vOff, vc);
                     for (int i = 0; i < vc; i++)
                         WriteValueUnchecked(encoded, valuesOffset, vb + i, srcVals[i]);
                 }
             }
 
-            bytesWritten = totalBytes;
             return true;
         }
         finally

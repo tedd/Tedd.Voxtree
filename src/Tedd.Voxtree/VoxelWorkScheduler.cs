@@ -77,8 +77,11 @@ public static class VoxelParallelOptions
 internal static unsafe class VoxelWorkScheduler
 {
     private const long StateActive = 1L;
-    private const long StateDone = 2L;
-    private const long StateCancelled = 3L;
+    private const long StatePhase1Done = 2L;
+    private const long StateDone = 3L;
+    private const long StateCancelled = 4L;
+    private const int Phase2Go = 1;
+    private const int Phase2Skip = 2;
 
     [ThreadStatic]
     private static bool t_isPoolWorker;
@@ -289,6 +292,414 @@ internal static unsafe class VoxelWorkScheduler
     }
 #endif
 
+#if NET10_0_OR_GREATER
+    /// <summary>
+    /// Single-barrier 2-phase parallel execution on the L3-aware shard pool (ALG-07, MEM-11, PAR-05b).
+    /// Phase 1 runs work-stealing tasks with per-thread <c>workerLane</c> (<c>0 .. concurrency-1</c>) so each core
+    /// writes contiguously into its own L2-resident private slab. After Phase 1 drains, the caller runs
+    /// <paramref name="midPhaseFn"/> (prefix sums / header) while active helpers spin hot on a padded gate,
+    /// then releases all joined helpers in ~20 ns to stream their own L2-hot slabs directly into destination in Phase 2.
+    /// </summary>
+    internal static void ExecuteTwoPhase(
+        int itemCount,
+        VoxelWorkProfile profile,
+        delegate*<object?, nint, int, int, void> phase1Fn,
+        delegate*<object?, nint, int, bool> midPhaseFn,
+        delegate*<object?, nint, int, void> phase2Fn,
+        object? managedState,
+        nint nativeState)
+    {
+        if (itemCount <= 0) return;
+
+        int concurrency = ComputeTargetConcurrency(itemCount, profile);
+        if (concurrency <= 1)
+        {
+            for (int i = 0; i < itemCount; i++) phase1Fn(managedState, nativeState, 0, i);
+            if (midPhaseFn(managedState, nativeState, 1))
+                phase2Fn(managedState, nativeState, 0);
+            return;
+        }
+
+        ExecuteTwoPhaseCore(itemCount, concurrency, profile, phase1Fn, midPhaseFn, phase2Fn, managedState, nativeState);
+    }
+
+    private static void ExecuteTwoPhaseCore(
+        int itemCount,
+        int concurrency,
+        VoxelWorkProfile profile,
+        delegate*<object?, nint, int, int, void> phase1Fn,
+        delegate*<object?, nint, int, bool> midPhaseFn,
+        delegate*<object?, nint, int, void> phase2Fn,
+        object? managedState,
+        IntPtr state)
+#else
+    internal static void ExecuteTwoPhase(
+        int itemCount,
+        VoxelWorkProfile profile,
+        Action<object?, nint, int, int> phase1Fn,
+        Func<object?, nint, int, bool> midPhaseFn,
+        Action<object?, nint, int> phase2Fn,
+        object? managedState,
+        nint nativeState)
+    {
+        if (itemCount <= 0) return;
+
+        int concurrency = ComputeTargetConcurrency(itemCount, profile);
+        if (concurrency <= 1)
+        {
+            for (int i = 0; i < itemCount; i++) phase1Fn(managedState, nativeState, 0, i);
+            if (midPhaseFn(managedState, nativeState, 1))
+                phase2Fn(managedState, nativeState, 0);
+            return;
+        }
+
+        ExecuteTwoPhaseCore(itemCount, concurrency, profile, phase1Fn, midPhaseFn, phase2Fn, managedState, nativeState);
+    }
+
+    private static void ExecuteTwoPhaseCore(
+        int itemCount,
+        int concurrency,
+        VoxelWorkProfile profile,
+        Action<object?, nint, int, int> phase1Fn,
+        Func<object?, nint, int, bool> midPhaseFn,
+        Action<object?, nint, int> phase2Fn,
+        object? managedState,
+        IntPtr state)
+#endif
+    {
+        int callers = Interlocked.Increment(ref s_activeCallers);
+        try
+        {
+            if (VoxelParallelOptions.DynamicLoadAdaptation && callers > 1)
+            {
+                concurrency = Math.Max(1, concurrency / callers);
+                if (concurrency <= 1)
+                {
+                    for (int i = 0; i < itemCount; i++) phase1Fn(managedState, state, 0, i);
+                    if (midPhaseFn(managedState, state, 1))
+                        phase2Fn(managedState, state, 0);
+                    return;
+                }
+            }
+
+            EnsureInitialized();
+
+            if (Interlocked.CompareExchange(ref s_primaryBusy, 1, 0) == 0)
+            {
+                long epoch = ++s_dispatchEpoch;
+                var job = s_primaryJob;
+                int helperCount = Math.Min(concurrency - 1, s_maxWorkers);
+                bool usePhysicalFirst = profile == VoxelWorkProfile.ComputeHeavy &&
+                                        VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                                        helperCount > s_lastL3Physical;
+                int workerStart = ResolveCallerL3WorkerStart(helperCount, usePhysicalFirst);
+                bool trackWakeStats = VoxelParallelOptions.DynamicLoadAdaptation &&
+                                      VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
+                                      helperCount > 0;
+
+                job.ResetTwoPhase(epoch, itemCount, helperCount, trackWakeStats, phase1Fn, phase2Fn, managedState, state);
+                bool phase1Drained = false;
+                bool phase2Released = false;
+                ulong joinedMask = 0UL;
+                long maxJoinDelay = 0;
+                int helpersJoined = 0;
+
+                try
+                {
+                    PublishToWorkersTwoPhase(workerStart, helperCount, epoch, usePhysicalFirst);
+
+                    // Caller executes Phase 1 on lane 0 in parallel with helpers (lanes 1..helperCount).
+                    ExecuteTwoPhaseStealLoop(job, lane: 0);
+
+                    joinedMask = DrainPhase1(workerStart, helperCount, epoch, usePhysicalFirst, trackWakeStats,
+                        out maxJoinDelay, out helpersJoined);
+                    phase1Drained = true;
+
+                    bool runPhase2 = false;
+                    if (job.Exception is null)
+                    {
+                        try
+                        {
+                            runPhase2 = midPhaseFn(managedState, state, helperCount + 1);
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.CompareExchange(ref job.Exception, ex, null);
+                        }
+                    }
+
+                    Volatile.Write(ref job.Phase2Gate.Value, runPhase2 ? Phase2Go : Phase2Skip);
+                    phase2Released = true;
+
+                    if (runPhase2)
+                    {
+                        try
+                        {
+                            phase2Fn(managedState, state, 0);
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.CompareExchange(ref job.Exception, ex, null);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (!phase1Drained)
+                    {
+                        Volatile.Write(ref job.Aborted.Value, 1);
+                        Volatile.Write(ref job.Phase2Gate.Value, Phase2Skip);
+                        phase2Released = true;
+                        joinedMask = DrainPhase1(workerStart, helperCount, epoch, usePhysicalFirst, trackWakeStats,
+                            out maxJoinDelay, out helpersJoined);
+                    }
+                    else if (!phase2Released)
+                    {
+                        Volatile.Write(ref job.Phase2Gate.Value, Phase2Skip);
+                    }
+
+                    DrainPhase2(workerStart, joinedMask, epoch, usePhysicalFirst);
+
+                    long elapsedTicks = trackWakeStats ? Stopwatch.GetTimestamp() - job.DispatchTimestamp : 0;
+                    var ex = job.Exception;
+                    job.ClearReferences();
+                    Volatile.Write(ref s_primaryBusy, 0);
+
+                    if (trackWakeStats)
+                        UpdateLoadAdaptation(maxJoinDelay, elapsedTicks, helpersJoined, helperCount);
+
+                    if (ex is not null)
+                        ExceptionDispatchInfo.Capture(ex).Throw();
+                }
+                return;
+            }
+
+            // Concurrent caller fallback: run inline on caller's own L2-hot lane 0 (zero oversubscription, zero alloc).
+            for (int i = 0; i < itemCount; i++) phase1Fn(managedState, state, 0, i);
+            if (midPhaseFn(managedState, state, 1))
+                phase2Fn(managedState, state, 0);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref s_activeCallers);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void PulseParkedWorker(object gate)
+    {
+        lock (gate) Monitor.Pulse(gate);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void YieldThread() => Thread.Yield();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PublishToWorkersTwoPhase(int workerStart, int helperCount, long epoch, bool usePhysicalFirst)
+    {
+        var workers = s_workers!;
+        var gates = s_workerGates!;
+        if (!usePhysicalFirst)
+        {
+            for (int k = 0; k < helperCount; k++)
+            {
+                int wid = workerStart + k;
+                workers[wid].AssignedLane = k + 1;
+                Volatile.Write(ref workers[wid].TargetEpoch, epoch);
+            }
+
+            Interlocked.MemoryBarrier();
+
+            int end = workerStart + helperCount;
+            for (int wid = workerStart; wid < end; wid++)
+            {
+                if (Volatile.Read(ref workers[wid].IsParked) != 0)
+                    PulseParkedWorker(gates[wid]);
+            }
+            return;
+        }
+
+        var order = s_physicalFirstOrder;
+        for (int k = 0; k < helperCount; k++)
+        {
+            int wid = order[k];
+            workers[wid].AssignedLane = k + 1;
+            Volatile.Write(ref workers[wid].TargetEpoch, epoch);
+        }
+
+        Interlocked.MemoryBarrier();
+
+        for (int k = 0; k < helperCount; k++)
+        {
+            int wid = order[k];
+            if (Volatile.Read(ref workers[wid].IsParked) != 0)
+                PulseParkedWorker(gates[wid]);
+        }
+    }
+
+    private static ulong DrainPhase1(int workerStart, int helperCount, long epoch,
+        bool usePhysicalFirst, bool trackWakeStats, out long maxJoinDelay, out int helpersJoined)
+    {
+        var workers = s_workers!;
+        var order = s_physicalFirstOrder;
+        long baseThreshold = epoch << 3;
+        long activeState = baseThreshold | StateActive;
+        long phase1DoneState = baseThreshold | StatePhase1Done;
+        long doneState = baseThreshold | StateDone;
+        long cancelledState = baseThreshold | StateCancelled;
+
+        maxJoinDelay = 0;
+        helpersJoined = 0;
+        ulong joinedMask = 0UL;
+        ulong activeMask = 0UL;
+
+        for (int k = 0; k < helperCount; k++)
+        {
+            int wid = usePhysicalFirst ? order[k] : (workerStart + k);
+            long s = Volatile.Read(ref workers[wid].SlotState);
+            if (s == phase1DoneState)
+            {
+                joinedMask |= 1UL << k;
+                helpersJoined++;
+                if (trackWakeStats)
+                {
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+                continue;
+            }
+            if (s == doneState)
+            {
+                helpersJoined++;
+                if (trackWakeStats)
+                {
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+                continue;
+            }
+            if (s < baseThreshold)
+            {
+                long prev = Interlocked.CompareExchange(ref workers[wid].SlotState, cancelledState, s);
+                if (prev == s)
+                    continue;
+                s = prev;
+            }
+            if (s == phase1DoneState)
+            {
+                joinedMask |= 1UL << k;
+                helpersJoined++;
+                if (trackWakeStats)
+                {
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+            }
+            else if (s == doneState)
+            {
+                helpersJoined++;
+                if (trackWakeStats)
+                {
+                    long d = workers[wid].LastWakeDelayTicks;
+                    if (d > maxJoinDelay) maxJoinDelay = d;
+                }
+            }
+            else if (s == activeState)
+            {
+                activeMask |= 1UL << k;
+            }
+        }
+
+        while (activeMask != 0UL)
+        {
+#if NET10_0_OR_GREATER
+            int k = System.Numerics.BitOperations.TrailingZeroCount(activeMask);
+#else
+            int k = Tree64BitOps.TrailingZeroCount(activeMask);
+#endif
+            activeMask &= activeMask - 1UL;
+            int wid = usePhysicalFirst ? order[k] : (workerStart + k);
+            long s = Volatile.Read(ref workers[wid].SlotState);
+            if (s == activeState)
+            {
+                int spins = 0;
+                do
+                {
+                    if (spins < 64) { Thread.SpinWait(8); spins++; }
+                    else YieldThread();
+                    s = Volatile.Read(ref workers[wid].SlotState);
+                } while (s == activeState);
+            }
+            if (s == phase1DoneState)
+                joinedMask |= 1UL << k;
+            helpersJoined++;
+            if (trackWakeStats)
+            {
+                long d = workers[wid].LastWakeDelayTicks;
+                if (d > maxJoinDelay) maxJoinDelay = d;
+            }
+        }
+
+        return joinedMask;
+    }
+
+    private static void DrainPhase2(int workerStart, ulong joinedMask, long epoch, bool usePhysicalFirst)
+    {
+        if (joinedMask == 0UL)
+            return;
+
+        var workers = s_workers!;
+        var order = s_physicalFirstOrder;
+        long doneState = (epoch << 3) | StateDone;
+
+        while (joinedMask != 0UL)
+        {
+#if NET10_0_OR_GREATER
+            int k = System.Numerics.BitOperations.TrailingZeroCount(joinedMask);
+#else
+            int k = Tree64BitOps.TrailingZeroCount(joinedMask);
+#endif
+            joinedMask &= joinedMask - 1UL;
+            int wid = usePhysicalFirst ? order[k] : (workerStart + k);
+            if (Volatile.Read(ref workers[wid].SlotState) != doneState)
+            {
+                int spins = 0;
+                do
+                {
+                    if (spins < 64) { Thread.SpinWait(8); spins++; }
+                    else YieldThread();
+                } while (Volatile.Read(ref workers[wid].SlotState) != doneState);
+            }
+        }
+    }
+
+    private static void ExecuteTwoPhaseStealLoop(JobState job, int lane)
+    {
+        int count = job.ItemCount;
+#if NET10_0_OR_GREATER
+        delegate*<object?, nint, int, int, void> fnPtr = job.Phase1Fn;
+#else
+        Action<object?, nint, int, int> fnPtr = job.Phase1Fn!;
+#endif
+        object? managedState = job.ManagedState;
+        nint state = job.State;
+        try
+        {
+            while (Volatile.Read(ref job.Aborted.Value) == 0)
+            {
+                int index = Interlocked.Increment(ref job.NextIndex.Value) - 1;
+                if (index >= count)
+                    return;
+                fnPtr(managedState, state, lane, index);
+            }
+        }
+        catch (Exception ex)
+        {
+            Interlocked.CompareExchange(ref job.Exception, ex, null);
+            Volatile.Write(ref job.Aborted.Value, 1);
+        }
+    }
+
     private static void ExecuteCore(int itemCount, int concurrency, VoxelWorkProfile profile,
         Action<int>? body,
 #if NET10_0_OR_GREATER
@@ -453,7 +864,7 @@ internal static unsafe class VoxelWorkScheduler
     {
         var workers = s_workers!;
         var order = s_physicalFirstOrder;
-        long baseThreshold = epoch << 2;
+        long baseThreshold = epoch << 3;
         long activeState = baseThreshold | StateActive;
         long doneState = baseThreshold | StateDone;
         long cancelledState = baseThreshold | StateCancelled;
@@ -753,7 +1164,7 @@ internal static unsafe class VoxelWorkScheduler
             if (targetEpoch != lastHandledEpoch)
             {
                 lastHandledEpoch = targetEpoch;
-                long baseThreshold = targetEpoch << 2;
+                long baseThreshold = targetEpoch << 3;
                 long activeState = baseThreshold | StateActive;
                 long cur = Volatile.Read(ref workers[workerId].SlotState);
                 bool claimed = false;
@@ -778,7 +1189,33 @@ internal static unsafe class VoxelWorkScheduler
                             if (job.TrackWakeStats)
                                 workers[workerId].LastWakeDelayTicks = Stopwatch.GetTimestamp() - job.DispatchTimestamp;
                             if (Volatile.Read(ref job.NextIndex.Value) < job.ItemCount)
-                                ExecuteWorkerStealLoop(job);
+                            {
+                                if (job.IsTwoPhase)
+                                {
+                                    int lane = workers[workerId].AssignedLane;
+                                    ExecuteTwoPhaseStealLoop(job, lane);
+                                    if (Volatile.Read(ref job.Aborted.Value) == 0)
+                                    {
+                                        Volatile.Write(ref workers[workerId].SlotState, baseThreshold | StatePhase1Done);
+                                        int gateVal;
+                                        int gateSpins = 0;
+                                        while ((gateVal = Volatile.Read(ref job.Phase2Gate.Value)) == 0)
+                                        {
+                                            if (gateSpins < 512) { Thread.SpinWait(4); gateSpins++; }
+                                            else YieldThread();
+                                        }
+                                        if (gateVal == Phase2Go)
+                                        {
+                                            try { job.InvokePhase2(lane); }
+                                            catch (Exception ex) { Interlocked.CompareExchange(ref job.Exception, ex, null); }
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    ExecuteWorkerStealLoop(job);
+                                }
+                            }
                         }
                     }
                     finally
@@ -850,6 +1287,7 @@ internal static unsafe class VoxelWorkScheduler
     private struct WorkerSlot
     {
         [FieldOffset(0)] public long TargetEpoch;
+        [FieldOffset(8)] public int AssignedLane;
         [FieldOffset(64)] public long SlotState;
         [FieldOffset(72)] public long LastWakeDelayTicks;
         [FieldOffset(80)] public int IsParked;
@@ -868,11 +1306,16 @@ internal static unsafe class VoxelWorkScheduler
         public int ItemCount;
         public int HelperCount;
         public bool TrackWakeStats;
+        public bool IsTwoPhase;
         public Action<int>? Body;
 #if NET10_0_OR_GREATER
         public delegate*<object?, nint, int, void> FnPtr;
+        public delegate*<object?, nint, int, int, void> Phase1Fn;
+        public delegate*<object?, nint, int, void> Phase2Fn;
 #else
         public Action<object?, nint, int>? FnPtr;
+        public Action<object?, nint, int, int>? Phase1Fn;
+        public Action<object?, nint, int>? Phase2Fn;
 #endif
         public object? ManagedState;
         public nint State;
@@ -880,6 +1323,17 @@ internal static unsafe class VoxelWorkScheduler
         public Exception? Exception;
         public PaddedInt NextIndex;
         public PaddedInt Aborted;
+        public PaddedInt Phase2Gate;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void InvokePhase2(int lane)
+        {
+#if NET10_0_OR_GREATER
+            Phase2Fn(ManagedState, State, lane);
+#else
+            Phase2Fn!(ManagedState, State, lane);
+#endif
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Reset(long epoch, int itemCount, int helperCount, bool trackWakeStats, Action<int>? body,
@@ -895,13 +1349,47 @@ internal static unsafe class VoxelWorkScheduler
             ItemCount = itemCount;
             HelperCount = helperCount;
             TrackWakeStats = trackWakeStats;
+            IsTwoPhase = false;
             Body = body;
             FnPtr = fnPtr;
+            Phase1Fn = null;
+            Phase2Fn = null;
             ManagedState = managedState;
             State = state;
             DispatchTimestamp = trackWakeStats ? Stopwatch.GetTimestamp() : 0;
             NextIndex.Value = 0;
             Aborted.Value = 0;
+            Phase2Gate.Value = 0;
+            Exception = null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ResetTwoPhase(long epoch, int itemCount, int helperCount, bool trackWakeStats,
+#if NET10_0_OR_GREATER
+            delegate*<object?, nint, int, int, void> phase1Fn,
+            delegate*<object?, nint, int, void> phase2Fn,
+#else
+            Action<object?, nint, int, int> phase1Fn,
+            Action<object?, nint, int> phase2Fn,
+#endif
+            object? managedState,
+            IntPtr state)
+        {
+            Epoch = epoch;
+            ItemCount = itemCount;
+            HelperCount = helperCount;
+            TrackWakeStats = trackWakeStats;
+            IsTwoPhase = true;
+            Body = null;
+            FnPtr = null;
+            Phase1Fn = phase1Fn;
+            Phase2Fn = phase2Fn;
+            ManagedState = managedState;
+            State = state;
+            DispatchTimestamp = trackWakeStats ? Stopwatch.GetTimestamp() : 0;
+            NextIndex.Value = 0;
+            Aborted.Value = 0;
+            Phase2Gate.Value = 0;
             Exception = null;
         }
 
@@ -911,8 +1399,11 @@ internal static unsafe class VoxelWorkScheduler
             Body = null;
             Exception = null;
             FnPtr = null;
+            Phase1Fn = null;
+            Phase2Fn = null;
             ManagedState = null;
             State = 0;
+            IsTwoPhase = false;
         }
     }
 }
