@@ -1716,10 +1716,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref readonly var s = ref *(OctreeOccParallelState*)stateAddr;
         var body = new ReadOnlySpan<byte>(s.BodyPtr, s.BodyLength);
         ref ulong occRef = ref Unsafe.AsRef<ulong>(s.OccPtr);
-        bool isEven = (s.Levels & 1) == 0;
-        int zPerCol = isEven ? 4 : 2;
-        int cx = isEven ? (col >> 2) : (col >> 1);
-        int cy = isEven ? (col & 3) : (col & 1);
+        int cx = col >> 2;
+        int cy = col & 3;
         int childSide = s.ChildSide;
         int bx = cx * childSide;
         int by = cy * childSide;
@@ -1735,9 +1733,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         bool any = false;
-        for (int cz = 0; cz < zPerCol; cz++)
+        for (int cz = 0; cz < 4; cz++)
         {
-            int slotIdx = col * zPerCol + cz;
+            int slotIdx = (col << 2) | cz;
             byte sk = s.SlotKind[slotIdx];
             if (sk == 0) continue;
             int bz = cz * childSide;
@@ -1753,6 +1751,57 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
         s.Flags[col].AnySolid = any ? 1 : 0;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private static unsafe void ExpandOddOctreeSlotsForOcc16(
+        ReadOnlySpan<byte> body,
+        byte* rootKind,
+        int* rootOffset,
+        byte* occKind,
+        int* occOffset)
+    {
+        Span<T> gVals = stackalloc T[8];
+        Span<uint> gDists = stackalloc uint[8];
+        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
+        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+
+        for (int o = 0; o < 8; o++)
+        {
+            int bBase = baseSlots[o];
+            byte rk = rootKind[o];
+            if (rk != 2)
+            {
+                occKind[bBase] = rk;
+                occKind[bBase + 1] = rk;
+                occKind[bBase + 4] = rk;
+                occKind[bBase + 5] = rk;
+                occKind[bBase + 16] = rk;
+                occKind[bBase + 17] = rk;
+                occKind[bBase + 20] = rk;
+                occKind[bBase + 21] = rk;
+            }
+            else
+            {
+                int cOff = rootOffset[o];
+                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
+                for (int g = 0; g < 8; g++)
+                {
+                    int b = bBase + gOffsets[g];
+                    if ((gUniform & (1 << g)) != 0)
+                    {
+                        occKind[b] = IsZero(in gVals[g]) ? (byte)0 : (byte)1;
+                    }
+                    else
+                    {
+                        occKind[b] = 2;
+                        occOffset[b] = cOff - (int)gDists[g];
+                    }
+                }
+            }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1895,7 +1944,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ownedResult = null;
 
         bool isEven = (levels & 1) == 0;
-        int occColCount = isEven ? 16 : 4;
+        const int occColCount = 16; // Always 16 disjoint 128B-aligned (cx, cy) columns (even 64^3 AND odd 128^3+!)
         int taskCount = GetParallelTaskCount(levels);
         int totalSlots = isEven ? 64 : 8;
         int childOctLevel = isEven ? levels - 2 : levels - 1;
@@ -1911,6 +1960,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             new Span<byte>(slotKind, totalSlots),
             new Span<int>(slotOffset, totalSlots),
             new Span<T>(slotUniform, totalSlots));
+
+        byte* occSlotKindBuf = stackalloc byte[64];
+        int* occSlotOffsetBuf = stackalloc int[64];
+        byte* occSlotKind = isEven ? slotKind : occSlotKindBuf;
+        int* occSlotOffset = isEven ? slotOffset : occSlotOffsetBuf;
+        if (!isEven)
+            ExpandOddOctreeSlotsForOcc16(body, slotKind, slotOffset, occSlotKind, occSlotOffset);
 
         Tree64ParallelOccCache.Acquire(totalWords, out ulong[] rentedOcc, out ulong[] rentedShell, out bool rentedOccShell, out bool ownsOccHolder);
         try
@@ -1929,10 +1985,10 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     Levels = levels,
                     Side = side,
                     WordsPerRow = wordsPerRow,
-                    ChildOctLevel = childOctLevel,
-                    ChildSide = childSide,
-                    SlotKind = slotKind,
-                    SlotOffset = slotOffset,
+                    ChildOctLevel = levels - 2,
+                    ChildSide = side >> 2,
+                    SlotKind = occSlotKind,
+                    SlotOffset = occSlotOffset,
                     Flags = flags
                 };
                 var occProfile = GetParallelProfile(levels);
