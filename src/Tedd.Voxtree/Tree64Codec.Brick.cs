@@ -466,7 +466,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref T valBase,
         uint nodeIdx,
         ref T dstRef,
-        int brickIdx)
+        int brickIdx,
+        nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIdx * Tree64Node.ByteSize);
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
@@ -491,6 +492,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported && (nuint)firstVal < safeExpandEnd)
+        {
+            ExpandLeaf4Brick4x4x4UInt32PartialAvx2(leafMask, ref Unsafe.As<T, uint>(ref valBase), firstVal,
+                ref Unsafe.As<T, uint>(ref dstBrick));
+            return;
+        }
+#endif
+
         ClearContiguous64(ref dstBrick);
         nuint vIdx = 0;
         ulong rem = leafMask;
@@ -510,12 +520,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int baseBX, int baseBY, int baseBZ,
         int brickSide, int brickPlane,
         int childShift,
-        ulong activeMask)
+        ulong activeMask,
+        nuint safeExpandEnd)
     {
         if (childShift == 0)
         {
             ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, nodeIdx, ref dstRef,
-                baseBX * brickPlane + baseBY * brickSide + baseBZ);
+                baseBX * brickPlane + baseBY * brickSide + baseBZ, safeExpandEnd);
             return;
         }
 
@@ -543,9 +554,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             {
                 uint cIdx = childCursor++;
                 if (nextShift == 0)
-                    ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, cIdx, ref dstRef, bx * brickPlane + by * brickSide + bz);
+                    ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, cIdx, ref dstRef, bx * brickPlane + by * brickSide + bz, safeExpandEnd);
                 else
-                    ExpandNodeBrick4x4x4(ref dataRef, ref valBase, cIdx, ref dstRef, bx, by, bz, brickSide, brickPlane, nextShift, Tree64Codec.FullActiveMask);
+                    ExpandNodeBrick4x4x4(ref dataRef, ref valBase, cIdx, ref dstRef, bx, by, bz, brickSide, brickPlane, nextShift, Tree64Codec.FullActiveMask, safeExpandEnd);
             }
             else if ((leafMask & bit) != 0UL)
             {

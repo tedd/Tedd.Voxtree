@@ -103,12 +103,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         if (layout == DenseVoxelLayout.Linear)
         {
-            ExpandNodeLinear(ref dataRef, ref valBase, 0u, ref dstRef, 0, side, side * side, rootShift, rootMask);
+            ExpandNodeLinear(ref dataRef, ref valBase, 0u, ref dstRef, 0, side, side * side, rootShift, rootMask, safeExpandEnd);
         }
         else if (layout == DenseVoxelLayout.Brick4x4x4)
         {
             int brickSide = side >> 2;
-            ExpandNodeBrick4x4x4(ref dataRef, ref valBase, 0u, ref dstRef, 0, 0, 0, brickSide, brickSide * brickSide, rootShift, rootMask);
+            ExpandNodeBrick4x4x4(ref dataRef, ref valBase, 0u, ref dstRef, 0, 0, 0, brickSide, brickSide * brickSide, rootShift, rootMask, safeExpandEnd);
         }
         else if (layout == DenseVoxelLayout.Morton)
         {
@@ -117,7 +117,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         else
         {
             var strides = new LinearStrides(layout, side);
-            ExpandNodeStrided(ref dataRef, ref valBase, 0u, ref dstRef, 0, strides.X, strides.Y, strides.Z, rootShift, rootMask);
+            ExpandNodeStrided(ref dataRef, ref valBase, 0u, ref dstRef, 0, strides.X, strides.Y, strides.Z, rootShift, rootMask, safeExpandEnd);
         }
     }
 
@@ -227,9 +227,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 else if (k == 1)
                     FillCubeLinear(ref dstRef, slotOff, s.Side, s.PlaneStride, step, s.RootUniformVal[b]);
                 else if (nextShift == 0)
-                    ExpandLeaf4Linear(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, (nuint)(uint)s.Side, (nuint)(uint)s.PlaneStride);
+                    ExpandLeaf4Linear(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, (nuint)(uint)s.Side, (nuint)(uint)s.PlaneStride, s.SafeExpandEnd);
                 else
-                    ExpandNodeLinear(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, s.Side, s.PlaneStride, nextShift, Tree64Codec.FullActiveMask);
+                    ExpandNodeLinear(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, s.Side, s.PlaneStride, nextShift, Tree64Codec.FullActiveMask, s.SafeExpandEnd);
             }
             return;
         }
@@ -252,9 +252,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 else if (k == 1)
                     FillBrickCube(ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, brickStep, s.RootUniformVal[b]);
                 else if (nextShift == 0)
-                    ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX * brickPlane + baseBY * brickSide + baseBZ);
+                    ExpandLeaf4Brick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX * brickPlane + baseBY * brickSide + baseBZ, s.SafeExpandEnd);
                 else
-                    ExpandNodeBrick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, nextShift, Tree64Codec.FullActiveMask);
+                    ExpandNodeBrick4x4x4(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, baseBX, baseBY, baseBZ, brickSide, brickPlane, nextShift, Tree64Codec.FullActiveMask, s.SafeExpandEnd);
             }
             return;
         }
@@ -308,9 +308,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             else if (k == 1)
                 FillCubeStrided(ref dstRef, slotOff, sx, sy, sz, step, s.RootUniformVal[b]);
             else if (nextShift == 0)
-                ExpandLeaf4Strided(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, sx, sy, sz);
+                ExpandLeaf4Strided(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, sx, sy, sz, s.SafeExpandEnd);
             else
-                ExpandNodeStrided(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask);
+                ExpandNodeStrided(ref dataRef, ref valBase, s.RootChildIdx[b], ref dstRef, slotOff, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask, s.SafeExpandEnd);
         }
     }
 
@@ -549,7 +549,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int side,
         int planeStride,
         int shift,
-        ulong activeMask)
+        ulong activeMask,
+        nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
         ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr) & activeMask;
@@ -587,12 +588,52 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int b = Tree64BitOps.TrailingZeroCount(childMask);
             nuint off = baseOff + (nuint)((b >> 4) & 3) * stepX + (nuint)((b >> 2) & 3) * stepY + (nuint)(b & 3) * stepZ;
             if (nextShift == 0)
-                ExpandLeaf4Linear(ref dataRef, ref valBase, childCursor++, ref dstRef, off, uSide, uPlane);
+                ExpandLeaf4Linear(ref dataRef, ref valBase, childCursor++, ref dstRef, off, uSide, uPlane, safeExpandEnd);
             else
-                ExpandNodeLinear(ref dataRef, ref valBase, childCursor++, ref dstRef, off, side, planeStride, nextShift, Tree64Codec.FullActiveMask);
+                ExpandNodeLinear(ref dataRef, ref valBase, childCursor++, ref dstRef, off, side, planeStride, nextShift, Tree64Codec.FullActiveMask, safeExpandEnd);
             childMask &= childMask - 1UL;
         }
     }
+
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ExpandLeaf4LinearUInt32PartialAvx2(
+        ulong leafMask,
+        ref uint valBase,
+        nuint vc,
+        ref uint dstRef,
+        nuint baseOff,
+        nuint rowStride,
+        nuint planeStride)
+    {
+        ref ulong expPermRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.ExpandPerm8);
+        nuint rowStride2 = rowStride + rowStride;
+        nuint rowStride3 = rowStride2 + rowStride;
+        nuint ox = baseOff;
+        for (int x = 0; x < 4; x++, ox += planeStride, leafMask >>= 16)
+        {
+            Vector256<uint> v01 = Expand8UInt32(ref valBase, ref vc, (uint)leafMask & 0xFFu, ref expPermRef);
+            v01.GetLower().StoreUnsafe(ref dstRef, ox);
+            v01.GetUpper().StoreUnsafe(ref dstRef, ox + rowStride);
+
+            Vector256<uint> v23 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 8) & 0xFFu, ref expPermRef);
+            v23.GetLower().StoreUnsafe(ref dstRef, ox + rowStride2);
+            v23.GetUpper().StoreUnsafe(ref dstRef, ox + rowStride3);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ExpandLeaf4Brick4x4x4UInt32PartialAvx2(
+        ulong leafMask,
+        ref uint valBase,
+        nuint vc,
+        ref uint dstBrick)
+    {
+        ref ulong expPermRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.ExpandPerm8);
+        for (nuint off = 0; off < 64; off += 8, leafMask >>= 8)
+            Expand8UInt32(ref valBase, ref vc, (uint)leafMask & 0xFFu, ref expPermRef).StoreUnsafe(ref dstBrick, off);
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ExpandLeaf4Linear(
@@ -602,7 +643,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref T dstRef,
         nuint baseOff,
         nuint rowStride,
-        nuint planeStride)
+        nuint planeStride,
+        nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
@@ -633,6 +675,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
             return;
         }
+
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported && vc < safeExpandEnd)
+        {
+            ExpandLeaf4LinearUInt32PartialAvx2(leafMask, ref Unsafe.As<T, uint>(ref valBase), vc,
+                ref Unsafe.As<T, uint>(ref dstRef), baseOff, rowStride, planeStride);
+            return;
+        }
+#endif
 
         nuint ox = baseOff;
         for (int x = 0; x < 4; x++, ox += planeStride)
@@ -977,7 +1028,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         nuint baseOff,
         int sx, int sy, int sz,
         int shift,
-        ulong activeMask)
+        ulong activeMask,
+        nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
         ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr) & activeMask;
@@ -1013,16 +1065,70 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int b = Tree64BitOps.TrailingZeroCount(childMask);
             nuint off = baseOff + (nuint)((b >> 4) & 3) * stepX + (nuint)((b >> 2) & 3) * stepY + (nuint)(b & 3) * stepZ;
             if (nextShift == 0)
-                ExpandLeaf4Strided(ref dataRef, ref valBase, childCursor++, ref dstRef, off, sx, sy, sz);
+                ExpandLeaf4Strided(ref dataRef, ref valBase, childCursor++, ref dstRef, off, sx, sy, sz, safeExpandEnd);
             else
-                ExpandNodeStrided(ref dataRef, ref valBase, childCursor++, ref dstRef, off, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask);
+                ExpandNodeStrided(ref dataRef, ref valBase, childCursor++, ref dstRef, off, sx, sy, sz, nextShift, Tree64Codec.FullActiveMask, safeExpandEnd);
             childMask &= childMask - 1UL;
         }
     }
 
 #if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TransposeStoreUnitX2YAvx2(
+        Vector256<uint> x0, Vector256<uint> x1, Vector256<uint> x2, Vector256<uint> x3,
+        ref uint dstRef, nuint dyOff, nuint uy, nuint uz, nuint uz2, nuint uz3)
+    {
+        // In-lane 128-bit 4x4 transpose processes y and y+1 simultaneously with 0 cross-lane permutes (SIMD-08)!
+        Vector256<uint> t0 = Avx2.UnpackLow(x0, x1);
+        Vector256<uint> t1 = Avx2.UnpackHigh(x0, x1);
+        Vector256<uint> t2 = Avx2.UnpackLow(x2, x3);
+        Vector256<uint> t3 = Avx2.UnpackHigh(x2, x3);
+
+        Vector256<uint> r0 = Avx2.UnpackLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+        Vector256<uint> r1 = Avx2.UnpackHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+        Vector256<uint> r2 = Avx2.UnpackLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+        Vector256<uint> r3 = Avx2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+
+        nuint dy1 = dyOff + uy;
+        r0.GetLower().StoreUnsafe(ref dstRef, dyOff);
+        r0.GetUpper().StoreUnsafe(ref dstRef, dy1);
+        r1.GetLower().StoreUnsafe(ref dstRef, dyOff + uz);
+        r1.GetUpper().StoreUnsafe(ref dstRef, dy1 + uz);
+        r2.GetLower().StoreUnsafe(ref dstRef, dyOff + uz2);
+        r2.GetUpper().StoreUnsafe(ref dstRef, dy1 + uz2);
+        r3.GetLower().StoreUnsafe(ref dstRef, dyOff + uz3);
+        r3.GetUpper().StoreUnsafe(ref dstRef, dy1 + uz3);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ExpandLeaf4StridedUnitXUInt32PartialAvx2(
+        ulong leafMask,
+        ref uint valBase,
+        nuint vc,
+        ref uint dstRef,
+        nuint baseOff,
+        nuint uy,
+        nuint uz)
+    {
+        ref ulong expPermRef = ref MemoryMarshal.GetArrayDataReference(Tree64SimdTables.ExpandPerm8);
+        Vector256<uint> p00 = Expand8UInt32(ref valBase, ref vc, (uint)leafMask & 0xFFu, ref expPermRef);
+        Vector256<uint> p01 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 8) & 0xFFu, ref expPermRef);
+        Vector256<uint> p10 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 16) & 0xFFu, ref expPermRef);
+        Vector256<uint> p11 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 24) & 0xFFu, ref expPermRef);
+        Vector256<uint> p20 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 32) & 0xFFu, ref expPermRef);
+        Vector256<uint> p21 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 40) & 0xFFu, ref expPermRef);
+        Vector256<uint> p30 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 48) & 0xFFu, ref expPermRef);
+        Vector256<uint> p31 = Expand8UInt32(ref valBase, ref vc, (uint)(leafMask >> 56), ref expPermRef);
+
+        nuint uz2 = uz + uz;
+        nuint uz3 = uz2 + uz;
+        TransposeStoreUnitX2YAvx2(p00, p10, p20, p30, ref dstRef, baseOff, uy, uz, uz2, uz3);
+        TransposeStoreUnitX2YAvx2(p01, p11, p21, p31, ref dstRef, baseOff + uy + uy, uy, uz, uz2, uz3);
+    }
+
     [SkipLocalsInit]
-    private static void ExpandLeaf4StridedUnitXUInt32(
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ExpandLeaf4StridedUnitXUInt32Fallback(
         ulong leafMask,
         ref uint valBase,
         nuint vc,
@@ -1035,31 +1141,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         ref uint bufRef = ref MemoryMarshal.GetReference(buf);
         if (leafMask == ulong.MaxValue)
         {
-            if (Vector256.IsHardwareAccelerated)
-            {
-                for (nuint k = 0; k < 64; k += 8)
-                    Vector256.LoadUnsafe(ref valBase, vc + k).StoreUnsafe(ref bufRef, k);
-            }
-            else
-            {
-                MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref valBase, vc), 64).CopyTo(buf);
-            }
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref valBase, vc), 64).CopyTo(buf);
         }
         else
         {
-            if (Vector256.IsHardwareAccelerated)
-            {
-                Vector256<uint> z = Vector256<uint>.Zero;
-                z.StoreUnsafe(ref bufRef, 0); z.StoreUnsafe(ref bufRef, 8);
-                z.StoreUnsafe(ref bufRef, 16); z.StoreUnsafe(ref bufRef, 24);
-                z.StoreUnsafe(ref bufRef, 32); z.StoreUnsafe(ref bufRef, 40);
-                z.StoreUnsafe(ref bufRef, 48); z.StoreUnsafe(ref bufRef, 56);
-            }
-            else
-            {
-                buf.Clear();
-            }
-
+            buf.Clear();
             ulong rem = leafMask;
             while (rem != 0UL)
             {
@@ -1069,7 +1155,6 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
 
-        // 4x4 SSE2 transpose of (x=0..3, z=0..3) -> (z=0..3, x=0..3) per y in 0..3 -> 16 contiguous Vector128 stores along x!
         nuint uz2 = uz + uz;
         nuint uz3 = uz2 + uz;
         nuint dyOff = baseOff;
@@ -1092,6 +1177,48 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             Sse2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32().StoreUnsafe(ref dstRef, dyOff + uz3);
         }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExpandLeaf4StridedUnitXUInt32(
+        ulong leafMask,
+        ref uint valBase,
+        nuint vc,
+        nuint safeExpandEnd,
+        ref uint dstRef,
+        nuint baseOff,
+        nuint uy,
+        nuint uz)
+    {
+        if (Avx2.IsSupported)
+        {
+            if (leafMask == ulong.MaxValue)
+            {
+                // Zero-stack direct AVX2 2-Y-plane 4x4 transpose straight from valBase (MEM-15/SIMD-08)!
+                nuint uz2 = uz + uz;
+                nuint uz3 = uz2 + uz;
+                TransposeStoreUnitX2YAvx2(
+                    Vector256.LoadUnsafe(ref valBase, vc + 0),
+                    Vector256.LoadUnsafe(ref valBase, vc + 16),
+                    Vector256.LoadUnsafe(ref valBase, vc + 32),
+                    Vector256.LoadUnsafe(ref valBase, vc + 48),
+                    ref dstRef, baseOff, uy, uz, uz2, uz3);
+                TransposeStoreUnitX2YAvx2(
+                    Vector256.LoadUnsafe(ref valBase, vc + 8),
+                    Vector256.LoadUnsafe(ref valBase, vc + 24),
+                    Vector256.LoadUnsafe(ref valBase, vc + 40),
+                    Vector256.LoadUnsafe(ref valBase, vc + 56),
+                    ref dstRef, baseOff + uy + uy, uy, uz, uz2, uz3);
+                return;
+            }
+            if (vc < safeExpandEnd)
+            {
+                ExpandLeaf4StridedUnitXUInt32PartialAvx2(leafMask, ref valBase, vc, ref dstRef, baseOff, uy, uz);
+                return;
+            }
+        }
+
+        ExpandLeaf4StridedUnitXUInt32Fallback(leafMask, ref valBase, vc, ref dstRef, baseOff, uy, uz);
+    }
 #endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1101,7 +1228,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         uint nodeIndex,
         ref T dstRef,
         nuint baseOff,
-        int sx, int sy, int sz)
+        int sx, int sy, int sz,
+        nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)nodeIndex * Tree64Node.ByteSize);
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
@@ -1116,7 +1244,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #if NET10_0_OR_GREATER
         if (sx == 1 && Unsafe.SizeOf<T>() == 4 && Sse2.IsSupported)
         {
-            ExpandLeaf4StridedUnitXUInt32(leafMask, ref Unsafe.As<T, uint>(ref valBase), vc,
+            ExpandLeaf4StridedUnitXUInt32(leafMask, ref Unsafe.As<T, uint>(ref valBase), vc, safeExpandEnd,
                 ref Unsafe.As<T, uint>(ref dstRef), baseOff, (nuint)(uint)sy, (nuint)(uint)sz);
             return;
         }
