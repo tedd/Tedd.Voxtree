@@ -132,6 +132,16 @@ internal static unsafe class VoxelWorkScheduler
     private static readonly int s_maxWorkers = Math.Max(0, Math.Min(s_logicalCores - 1, 63));
     private static readonly int s_lastL3WorkerBoundary = Math.Min(s_maxWorkers, Math.Max(1, s_lastL3Physical));
     private static readonly int[] s_physicalFirstOrder = s_topology.BuildPhysicalFirstWorkerOrder(s_maxWorkers);
+    private static readonly bool s_hasMultiDomainBanks;
+    private static readonly byte[] s_cpuToDomain;
+    private static readonly int[] s_domainWorkerStart;
+    private static readonly int[] s_domainWorkerCount;
+
+    static VoxelWorkScheduler()
+    {
+        s_hasMultiDomainBanks = s_topology.TryBuildCallerLocalL3Maps(
+            s_maxWorkers, out s_cpuToDomain, out s_domainWorkerStart, out s_domainWorkerCount);
+    }
 
     private static readonly object s_initGate = new();
     private static volatile bool s_initialized;
@@ -312,6 +322,7 @@ internal static unsafe class VoxelWorkScheduler
                 bool usePhysicalFirst = profile == VoxelWorkProfile.ComputeHeavy &&
                                         VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
                                         helperCount > s_lastL3Physical;
+                int workerStart = ResolveCallerL3WorkerStart(helperCount, usePhysicalFirst);
                 bool trackWakeStats = VoxelParallelOptions.DynamicLoadAdaptation &&
                                       VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive &&
                                       helperCount > 0;
@@ -319,14 +330,14 @@ internal static unsafe class VoxelWorkScheduler
                 job.Reset(epoch, itemCount, helperCount, trackWakeStats, body, fnPtr, managedState, state);
                 try
                 {
-                    PublishToWorkers(helperCount, epoch, usePhysicalFirst);
+                    PublishToWorkers(workerStart, helperCount, epoch, usePhysicalFirst);
 
                     // Caller participates directly on the padded lock-free work-stealing counter.
                     ExecuteWorkerStealLoop(job);
                 }
                 finally
                 {
-                    DrainWorkers(job, helperCount, epoch, usePhysicalFirst, trackWakeStats,
+                    DrainWorkers(job, workerStart, helperCount, epoch, usePhysicalFirst, trackWakeStats,
                         out long maxJoinDelay, out int helpersJoined);
 
                     long elapsedTicks = trackWakeStats ? Stopwatch.GetTimestamp() - job.DispatchTimestamp : 0;
@@ -371,24 +382,48 @@ internal static unsafe class VoxelWorkScheduler
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PublishToWorkers(int helperCount, long epoch, bool usePhysicalFirst)
+    private static int ResolveCallerL3WorkerStart(int helperCount, bool usePhysicalFirst)
+    {
+#if NET10_0_OR_GREATER
+        if (!usePhysicalFirst &&
+            s_hasMultiDomainBanks &&
+            s_widenedForLoad == 0 &&
+            VoxelParallelOptions.PlacementMode == VoxelThreadPlacementMode.Adaptive)
+        {
+            int cpu = Thread.GetCurrentProcessorId();
+            var cpuMap = s_cpuToDomain;
+            if ((uint)cpu < (uint)cpuMap.Length)
+            {
+                int dom = cpuMap[cpu];
+                if ((uint)dom < (uint)s_domainWorkerCount.Length && s_domainWorkerCount[dom] >= helperCount)
+                    return s_domainWorkerStart[dom];
+            }
+        }
+#endif
+        return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PublishToWorkers(int workerStart, int helperCount, long epoch, bool usePhysicalFirst)
     {
         var workers = s_workers!;
         var gates = s_workerGates!;
         if (!usePhysicalFirst)
         {
-            // Confined linear order (0..helperCount-1): stays strictly inside last L3 domain while <= lastL3Logical.
-            for (int i = 0; i < helperCount; i++)
-                Volatile.Write(ref workers[i].TargetEpoch, epoch);
+            // Confined linear order (workerStart .. workerStart + helperCount - 1):
+            // stays strictly inside the caller's L3 domain (Adaptive) or last L3 domain (LastL3Confined).
+            int end = workerStart + helperCount;
+            for (int wid = workerStart; wid < end; wid++)
+                Volatile.Write(ref workers[wid].TargetEpoch, epoch);
 
             // Dekker StoreLoad barrier paired with worker's IsParked=1 -> MemoryBarrier -> Read(TargetEpoch).
             Interlocked.MemoryBarrier();
 
-            for (int i = 0; i < helperCount; i++)
+            for (int wid = workerStart; wid < end; wid++)
             {
-                if (Volatile.Read(ref workers[i].IsParked) != 0)
+                if (Volatile.Read(ref workers[wid].IsParked) != 0)
                 {
-                    var gate = gates[i];
+                    var gate = gates[wid];
                     lock (gate) Monitor.Pulse(gate);
                 }
             }
@@ -413,7 +448,7 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    private static void DrainWorkers(JobState job, int helperCount, long epoch,
+    private static void DrainWorkers(JobState job, int workerStart, int helperCount, long epoch,
         bool usePhysicalFirst, bool trackWakeStats, out long maxJoinDelay, out int helpersJoined)
     {
         var workers = s_workers!;
@@ -432,7 +467,7 @@ internal static unsafe class VoxelWorkScheduler
         // so the caller never waits for parked or OS-preempted threads.
         for (int k = 0; k < helperCount; k++)
         {
-            int wid = usePhysicalFirst ? order[k] : k;
+            int wid = usePhysicalFirst ? order[k] : (workerStart + k);
             long s = Volatile.Read(ref workers[wid].SlotState);
             if (s == doneState)
             {
@@ -471,7 +506,7 @@ internal static unsafe class VoxelWorkScheduler
         {
             for (int k = 0; k < helperCount; k++)
             {
-                int wid = usePhysicalFirst ? order[k] : k;
+                int wid = usePhysicalFirst ? order[k] : (workerStart + k);
                 long s = Volatile.Read(ref workers[wid].SlotState);
                 if (s == activeState)
                 {
