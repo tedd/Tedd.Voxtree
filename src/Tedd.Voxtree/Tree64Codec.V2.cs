@@ -2139,19 +2139,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
     private readonly unsafe struct CopyRegionCtxV2
     {
-        public readonly byte* DataPtr;
+        public readonly CopyRegionCtx Core;
         public readonly byte* LeafPtr;
-        public readonly T* ValBasePtr;
-        public readonly T* DstPtr;
-        public readonly int MinX, MinY, MinZ, MaxX, MaxY, MaxZ, SizeZ, PlaneStride;
 
-        public CopyRegionCtxV2(byte* dataPtr, byte* leafPtr, T* valBasePtr, T* dstPtr,
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public CopyRegionCtxV2(byte* dataPtr, byte* leafPtr, T* valBasePtr, T* dstPtr, nuint safeExpandEnd,
             int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ)
         {
-            DataPtr = dataPtr; LeafPtr = leafPtr; ValBasePtr = valBasePtr; DstPtr = dstPtr;
-            MinX = minX; MinY = minY; MinZ = minZ;
-            MaxX = minX + sizeX; MaxY = minY + sizeY; MaxZ = minZ + sizeZ;
-            SizeZ = sizeZ; PlaneStride = sizeY * sizeZ;
+            Core = new CopyRegionCtx(dataPtr, valBasePtr, dstPtr, safeExpandEnd,
+                minX, minY, minZ, minX + sizeX, minY + sizeY, minZ + sizeZ, sizeY, sizeZ);
+            LeafPtr = leafPtr;
         }
     }
 
@@ -2197,11 +2194,13 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         int rootShift = Tree64Codec.RootShift(levels);
+        nuint totalValElems = (nuint)((data.Length - (int)valuesOffset) / ValueSize);
+        nuint safeExpandEnd = totalValElems > 70 ? totalValElems - 70 : 0;
         fixed (byte* dPtr = data)
         fixed (T* dstPtr = destination)
         {
             var ctx = new CopyRegionCtxV2(dPtr, dPtr + leafNodesOffset, (T*)(dPtr + valuesOffset), dstPtr,
-                minX, minY, minZ, sizeX, sizeY, sizeZ);
+                safeExpandEnd, minX, minY, minZ, sizeX, sizeY, sizeZ);
             if (rootShift == 0)
                 CopyRegionLeaf4V2(in ctx, 0u, 0, 0, 0);
             else
@@ -2209,109 +2208,43 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe void CopyRegionLeaf4V2(in CopyRegionCtxV2 ctx, uint leafIndex, int nodeX, int nodeY, int nodeZ)
     {
         byte* lr = ctx.LeafPtr + ((nuint)leafIndex << 4);
         ulong leafMask = *(ulong*)lr;
-
-        int lx0 = Math.Max(ctx.MinX, nodeX) - nodeX;
-        int lx1 = Math.Min(ctx.MaxX, nodeX + 4) - nodeX;
-        int ly0 = Math.Max(ctx.MinY, nodeY) - nodeY;
-        int ly1 = Math.Min(ctx.MaxY, nodeY + 4) - nodeY;
-        int lz0 = Math.Max(ctx.MinZ, nodeZ) - nodeZ;
-        int lz1 = Math.Min(ctx.MaxZ, nodeZ + 4) - nodeZ;
-        int zLen = lz1 - lz0;
-        int dstBase = (nodeX + lx0 - ctx.MinX) * ctx.PlaneStride + (nodeY + ly0 - ctx.MinY) * ctx.SizeZ + (nodeZ + lz0 - ctx.MinZ);
-
-        if (leafMask == 0UL)
-        {
-            for (int lx = 0; lx < lx1 - lx0; lx++)
-            {
-                int row = dstBase + lx * ctx.PlaneStride;
-                for (int ly = 0; ly < ly1 - ly0; ly++, row += ctx.SizeZ)
-                    new Span<T>(ctx.DstPtr + row, zLen).Clear();
-            }
-            return;
-        }
-
         uint firstVal = *(uint*)(lr + 8);
-        T* valSrc = ctx.ValBasePtr + firstVal;
-
-        if (leafMask == ulong.MaxValue)
-        {
-            for (int lx = lx0; lx < lx1; lx++)
-            {
-                int row = dstBase + (lx - lx0) * ctx.PlaneStride;
-                for (int ly = ly0; ly < ly1; ly++, row += ctx.SizeZ)
-                    new ReadOnlySpan<T>(valSrc + (lx << 4) + (ly << 2) + lz0, zLen).CopyTo(new Span<T>(ctx.DstPtr + row, zLen));
-            }
-            return;
-        }
-
-        if (lx0 == 0 && lx1 == 4 && ly0 == 0 && ly1 == 4 && lz0 == 0 && lz1 == 4)
-        {
-            for (int lx = 0; lx < 4; lx++)
-            {
-                int row = dstBase + lx * ctx.PlaneStride;
-                for (int ly = 0; ly < 4; ly++, row += ctx.SizeZ)
-                    new Span<T>(ctx.DstPtr + row, 4).Clear();
-            }
-            nuint v = 0;
-            ulong rem = leafMask;
-            while (rem != 0UL)
-            {
-                int b = Tree64BitOps.TrailingZeroCount(rem);
-                rem &= rem - 1UL;
-                ctx.DstPtr[dstBase + ((b >> 4) & 3) * ctx.PlaneStride + ((b >> 2) & 3) * ctx.SizeZ + (b & 3)] = valSrc[v++];
-            }
-            return;
-        }
-
-        for (int lx = lx0; lx < lx1; lx++)
-        {
-            int row = dstBase + (lx - lx0) * ctx.PlaneStride;
-            for (int ly = ly0; ly < ly1; ly++, row += ctx.SizeZ)
-            {
-                int slotBase = (lx << 4) | (ly << 2);
-                uint nib = (uint)((leafMask >> slotBase) & 0xFu);
-                if (nib == 0u) { new Span<T>(ctx.DstPtr + row, zLen).Clear(); continue; }
-                for (int lz = lz0; lz < lz1; lz++)
-                {
-                    int b = slotBase | lz;
-                    ctx.DstPtr[row + (lz - lz0)] = (leafMask & (1UL << b)) != 0UL
-                        ? valSrc[Tree64BitOps.PopCountPrefix(leafMask, b)]
-                        : default;
-                }
-            }
-        }
+        CopyRegionLeaf4Core(in ctx.Core, leafMask, firstVal, nodeX, nodeY, nodeZ);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe void CopyRegionNodeV2(in CopyRegionCtxV2 ctx, uint nodeIndex, int nodeX, int nodeY, int nodeZ, int shift)
     {
-        byte* nr = ctx.DataPtr + Tree64Codec.HeaderSizeV2 + ((nuint)nodeIndex << 5);
+        ref readonly var core = ref ctx.Core;
+        byte* nr = core.DataPtr + Tree64Codec.HeaderSizeV2 + ((nuint)nodeIndex << 5);
         ulong childMask = *(ulong*)nr;
         ulong leafMask = *(ulong*)(nr + 8);
         uint firstChild = *(uint*)(nr + 16);
         uint firstVal = *(uint*)(nr + 20);
 
         int childSide = 1 << shift;
-        int cx0 = Math.Max(0, (ctx.MinX - nodeX) >> shift);
-        int cx1 = Math.Min(3, (ctx.MaxX - 1 - nodeX) >> shift);
-        int cy0 = Math.Max(0, (ctx.MinY - nodeY) >> shift);
-        int cy1 = Math.Min(3, (ctx.MaxY - 1 - nodeY) >> shift);
-        int cz0 = Math.Max(0, (ctx.MinZ - nodeZ) >> shift);
-        int cz1 = Math.Min(3, (ctx.MaxZ - 1 - nodeZ) >> shift);
+        int cx0 = core.MinX > nodeX ? (core.MinX - nodeX) >> shift : 0;
+        int cx1 = Math.Min(3, (core.MaxX - 1 - nodeX) >> shift);
+        int cy0 = core.MinY > nodeY ? (core.MinY - nodeY) >> shift : 0;
+        int cy1 = Math.Min(3, (core.MaxY - 1 - nodeY) >> shift);
+        int cz0 = core.MinZ > nodeZ ? (core.MinZ - nodeZ) >> shift : 0;
+        int cz1 = Math.Min(3, (core.MaxZ - 1 - nodeZ) >> shift);
 
         for (int cx = cx0; cx <= cx1; cx++)
         {
             int subX = nodeX + (cx << shift);
-            int rx0 = Math.Max(ctx.MinX, subX);
-            int rx1 = Math.Min(ctx.MaxX, subX + childSide);
+            int rx0 = subX >= core.MinX ? subX : core.MinX;
+            int rx1 = subX + childSide <= core.MaxX ? subX + childSide : core.MaxX;
             for (int cy = cy0; cy <= cy1; cy++)
             {
                 int subY = nodeY + (cy << shift);
-                int ry0 = Math.Max(ctx.MinY, subY);
-                int ry1 = Math.Min(ctx.MaxY, subY + childSide);
+                int ry0 = subY >= core.MinY ? subY : core.MinY;
+                int ry1 = subY + childSide <= core.MaxY ? subY + childSide : core.MaxY;
                 int slotBase = (cx << 4) | (cy << 2);
                 for (int cz = cz0; cz <= cz1; cz++)
                 {
@@ -2329,29 +2262,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     }
                     else
                     {
-                        int rz0 = Math.Max(ctx.MinZ, subZ);
-                        int rz1 = Math.Min(ctx.MaxZ, subZ + childSide);
-                        int zLen = rz1 - rz0;
-                        int baseOff = (rx0 - ctx.MinX) * ctx.PlaneStride + (ry0 - ctx.MinY) * ctx.SizeZ + (rz0 - ctx.MinZ);
-                        if ((leafMask & bit) != 0UL)
-                        {
-                            T val = ctx.ValBasePtr[firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)];
-                            for (int x = 0; x < rx1 - rx0; x++)
-                            {
-                                int row = baseOff + x * ctx.PlaneStride;
-                                for (int y = 0; y < ry1 - ry0; y++, row += ctx.SizeZ)
-                                    new Span<T>(ctx.DstPtr + row, zLen).Fill(val);
-                            }
-                        }
-                        else
-                        {
-                            for (int x = 0; x < rx1 - rx0; x++)
-                            {
-                                int row = baseOff + x * ctx.PlaneStride;
-                                for (int y = 0; y < ry1 - ry0; y++, row += ctx.SizeZ)
-                                    new Span<T>(ctx.DstPtr + row, zLen).Clear();
-                            }
-                        }
+                        int rz0 = subZ >= core.MinZ ? subZ : core.MinZ;
+                        int rz1 = subZ + childSide <= core.MaxZ ? subZ + childSide : core.MaxZ;
+                        T fillVal = (leafMask & bit) != 0UL
+                            ? core.ValBase[firstVal + (uint)Tree64BitOps.PopCountPrefix(leafMask, b)]
+                            : default;
+                        FillRegionBox(in core, rx0, ry0, rz0, rx1, ry1, rz1, fillVal);
                     }
                 }
             }

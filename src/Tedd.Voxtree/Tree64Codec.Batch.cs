@@ -999,6 +999,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         if (BitConverter.IsLittleEndian || ValueSize == 1)
         {
+            nuint totalValElems = (nuint)((data.Length - (int)valuesOffset) / ValueSize);
+            nuint safeExpandEnd = totalValElems > 70 ? totalValElems - 70 : 0;
             fixed (byte* dataPtr = data)
             fixed (T* dstPtr = destination)
             {
@@ -1006,6 +1008,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     dataPtr,
                     (T*)(dataPtr + valuesOffset),
                     dstPtr,
+                    safeExpandEnd,
                     minX, minY, minZ,
                     minX + sizeX, minY + sizeY, minZ + sizeZ,
                     sizeY, sizeZ);
@@ -1032,13 +1035,14 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public readonly byte* DataPtr;
         public readonly T* ValBase;
         public readonly T* DstPtr;
+        public readonly nuint SafeExpandEnd;
         public readonly int MinX, MinY, MinZ;
         public readonly int MaxX, MaxY, MaxZ;
         public readonly int SizeY, SizeZ, DstPlane;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public CopyRegionCtx(
-            byte* dataPtr, T* valBase, T* dstPtr,
+            byte* dataPtr, T* valBase, T* dstPtr, nuint safeExpandEnd,
             int minX, int minY, int minZ,
             int maxX, int maxY, int maxZ,
             int sizeY, int sizeZ)
@@ -1046,6 +1050,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             DataPtr = dataPtr;
             ValBase = valBase;
             DstPtr = dstPtr;
+            SafeExpandEnd = safeExpandEnd;
             MinX = minX; MinY = minY; MinZ = minZ;
             MaxX = maxX; MaxY = maxY; MaxZ = maxZ;
             SizeY = sizeY; SizeZ = sizeZ;
@@ -1059,31 +1064,60 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int x1, int y1, int z1,
         T value)
     {
+        int lenX = x1 - x0;
+        int lenY = y1 - y0;
         int lenZ = z1 - z0;
-        int offZ = z0 - ctx.MinZ;
-        int sizeZ = ctx.SizeZ;
-        int dstPlane = ctx.DstPlane;
-        T* dstPtr = ctx.DstPtr;
+        nuint sizeZ = (nuint)(uint)ctx.SizeZ;
+        nuint dstPlane = (nuint)(uint)ctx.DstPlane;
+        T* baseDst = ctx.DstPtr
+            + (nuint)(uint)(x0 - ctx.MinX) * dstPlane
+            + (nuint)(uint)(y0 - ctx.MinY) * sizeZ
+            + (nuint)(uint)(z0 - ctx.MinZ);
 
 #if NET10_0_OR_GREATER
-        if (lenZ == 4 && ValueSize == 4)
+        if (ValueSize == 4)
         {
-            Vector128<uint> v4 = Vector128.Create(Unsafe.As<T, uint>(ref value));
-            for (int x = x0; x < x1; x++)
+            uint u = Unsafe.As<T, uint>(ref value);
+            if (lenZ == 4)
             {
-                T* bx = dstPtr + (x - ctx.MinX) * dstPlane + offZ;
-                for (int y = y0; y < y1; y++)
-                    Unsafe.WriteUnaligned(bx + (y - ctx.MinY) * sizeZ, v4);
+                Vector128<uint> v4 = Vector128.Create(u);
+                for (int x = 0; x < lenX; x++, baseDst += dstPlane)
+                {
+                    T* row = baseDst;
+                    for (int y = 0; y < lenY; y++, row += sizeZ)
+                        Unsafe.WriteUnaligned(row, v4);
+                }
+                return;
+            }
+            if (lenZ == 2)
+            {
+                ulong u2 = u | ((ulong)u << 32);
+                for (int x = 0; x < lenX; x++, baseDst += dstPlane)
+                {
+                    T* row = baseDst;
+                    for (int y = 0; y < lenY; y++, row += sizeZ)
+                        Unsafe.WriteUnaligned(row, u2);
+                }
+                return;
+            }
+        }
+#endif
+        if (lenZ >= 4)
+        {
+            for (int x = 0; x < lenX; x++, baseDst += dstPlane)
+            {
+                T* row = baseDst;
+                for (int y = 0; y < lenY; y++, row += sizeZ)
+                    new Span<T>(row, lenZ).Fill(value);
             }
             return;
         }
-#endif
-        for (int x = x0; x < x1; x++)
+
+        for (int x = 0; x < lenX; x++, baseDst += dstPlane)
         {
-            T* bx = dstPtr + (x - ctx.MinX) * dstPlane + offZ;
-            for (int y = y0; y < y1; y++)
+            T* row = baseDst;
+            for (int y = 0; y < lenY; y++, row += sizeZ)
             {
-                T* row = bx + (y - ctx.MinY) * sizeZ;
                 for (int k = 0; k < lenZ; k++)
                     row[k] = value;
             }
@@ -1098,110 +1132,195 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         byte* nodePtr = ctx.DataPtr + Tree64Codec.HeaderSize + (nuint)nodeIdx * Tree64Node.ByteSize;
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(nodePtr + 8);
         uint firstVal = Unsafe.ReadUnaligned<uint>(nodePtr + 20);
+        CopyRegionLeaf4Core(in ctx, leafMask, firstVal, nodeX, nodeY, nodeZ);
+    }
 
-        int rx0 = nodeX >= ctx.MinX ? nodeX : ctx.MinX;
-        int rx1 = nodeX + 4 <= ctx.MaxX ? nodeX + 4 : ctx.MaxX;
-        int ry0 = nodeY >= ctx.MinY ? nodeY : ctx.MinY;
-        int ry1 = nodeY + 4 <= ctx.MaxY ? nodeY + 4 : ctx.MaxY;
-        int rz0 = nodeZ >= ctx.MinZ ? nodeZ : ctx.MinZ;
-        int rz1 = nodeZ + 4 <= ctx.MaxZ ? nodeZ + 4 : ctx.MaxZ;
+    private static unsafe void CopyRegionLeaf4Core(
+        in CopyRegionCtx ctx,
+        ulong leafMask,
+        uint firstVal,
+        int nodeX, int nodeY, int nodeZ)
+    {
+        int lx0 = nodeX < ctx.MinX ? ctx.MinX - nodeX : 0;
+        int lx1 = nodeX + 4 > ctx.MaxX ? ctx.MaxX - nodeX : 4;
+        int ly0 = nodeY < ctx.MinY ? ctx.MinY - nodeY : 0;
+        int ly1 = nodeY + 4 > ctx.MaxY ? ctx.MaxY - nodeY : 4;
+        int lz0 = nodeZ < ctx.MinZ ? ctx.MinZ - nodeZ : 0;
+        int lz1 = nodeZ + 4 > ctx.MaxZ ? ctx.MaxZ - nodeZ : 4;
 
         if (leafMask == 0UL)
         {
-            FillRegionBox(in ctx, rx0, ry0, rz0, rx1, ry1, rz1, default);
+            FillRegionBox(in ctx, nodeX + lx0, nodeY + ly0, nodeZ + lz0, nodeX + lx1, nodeY + ly1, nodeZ + lz1, default);
             return;
         }
 
-        int dstPlane = ctx.DstPlane;
-        int sizeZ = ctx.SizeZ;
-        T* dstPtr = ctx.DstPtr;
+        nuint dstPlane = (nuint)(uint)ctx.DstPlane;
+        nuint sizeZ = (nuint)(uint)ctx.SizeZ;
+        T* baseDst = ctx.DstPtr
+            + (nuint)(uint)((nodeX + lx0) - ctx.MinX) * dstPlane
+            + (nuint)(uint)((nodeY + ly0) - ctx.MinY) * sizeZ
+            + (nuint)(uint)((nodeZ + lz0) - ctx.MinZ);
         T* srcBase = ctx.ValBase + firstVal;
 
-        // Full interior 4x4x4 brick (0 PopCountPrefix, 0 per-voxel branches, 16-byte SIMD row copies for uint!).
-        if (rx0 == nodeX && rx1 == nodeX + 4 && ry0 == nodeY && ry1 == nodeY + 4 && rz0 == nodeZ && rz1 == nodeZ + 4)
+        // Full interior 4x4x4 brick: 0 PopCountPrefix, branchless AVX2 Expand8 or 16B SIMD row copies!
+        if (((lx0 | ly0 | lz0) | ((lx1 & ly1 & lz1) ^ 4)) == 0)
         {
-            T* baseDst = dstPtr + (nodeX - ctx.MinX) * dstPlane + (nodeY - ctx.MinY) * sizeZ + (nodeZ - ctx.MinZ);
-
             if (leafMask == ulong.MaxValue)
             {
-                T* sPtr = srcBase;
-                for (int lx = 0; lx < 4; lx++)
+                ref T srcRef = ref Unsafe.AsRef<T>(srcBase);
+                nuint si = 0;
+                T* bx = baseDst;
+                for (int lx = 0; lx < 4; lx++, bx += dstPlane, si += 16)
                 {
-                    T* bx = baseDst + lx * dstPlane;
-                    for (int ly = 0; ly < 4; ly++)
-                    {
-                        T* row = bx + ly * sizeZ;
-#if NET10_0_OR_GREATER
-                        if (ValueSize == 4)
-                        {
-                            Unsafe.WriteUnaligned(row, Unsafe.ReadUnaligned<Vector128<byte>>(sPtr));
-                        }
-                        else
-#endif
-                        {
-                            row[0] = sPtr[0]; row[1] = sPtr[1]; row[2] = sPtr[2]; row[3] = sPtr[3];
-                        }
-                        sPtr += 4;
-                    }
+                    CopyRow4(ref srcRef, si,      ref Unsafe.AsRef<T>(bx), 0);
+                    CopyRow4(ref srcRef, si + 4,  ref Unsafe.AsRef<T>(bx + sizeZ), 0);
+                    CopyRow4(ref srcRef, si + 8,  ref Unsafe.AsRef<T>(bx + sizeZ * 2), 0);
+                    CopyRow4(ref srcRef, si + 12, ref Unsafe.AsRef<T>(bx + sizeZ * 3), 0);
                 }
                 return;
             }
 
-            // Partially populated interior 4x4x4 brick: fast zero 16 rows + set-bit walk!
-            for (int lx = 0; lx < 4; lx++)
-            {
-                T* bx = baseDst + lx * dstPlane;
-                for (int ly = 0; ly < 4; ly++)
-                {
-                    T* row = bx + ly * sizeZ;
 #if NET10_0_OR_GREATER
-                    if (ValueSize == 4)
+            if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported && (nuint)firstVal < ctx.SafeExpandEnd)
+            {
+                ExpandLeaf4LinearUInt32PartialAvx2(
+                    leafMask,
+                    ref Unsafe.As<T, uint>(ref Unsafe.AsRef<T>(ctx.ValBase)),
+                    (nuint)firstVal,
+                    ref Unsafe.As<T, uint>(ref Unsafe.AsRef<T>(baseDst)),
+                    0, sizeZ, dstPlane);
+                return;
+            }
+#endif
+
+            ref T srcPartRef = ref Unsafe.AsRef<T>(srcBase);
+            nuint vc = 0;
+            T* px = baseDst;
+            for (int lx = 0; lx < 4; lx++, px += dstPlane, leafMask >>= 16)
+            {
+                uint pm = (uint)leafMask & 0xFFFFu;
+                if (pm == 0u)
+                {
+                    WriteRow4Zero(ref Unsafe.AsRef<T>(px), 0);
+                    WriteRow4Zero(ref Unsafe.AsRef<T>(px + sizeZ), 0);
+                    WriteRow4Zero(ref Unsafe.AsRef<T>(px + sizeZ * 2), 0);
+                    WriteRow4Zero(ref Unsafe.AsRef<T>(px + sizeZ * 3), 0);
+                    continue;
+                }
+                T* py = px;
+                for (int ly = 0; ly < 4; ly++, py += sizeZ, pm >>= 4)
+                {
+                    uint nib = pm & 0xFu;
+                    if (nib == 0u)
+                        WriteRow4Zero(ref Unsafe.AsRef<T>(py), 0);
+                    else if (nib == 0xFu)
                     {
-                        Unsafe.WriteUnaligned(row, Vector128<byte>.Zero);
+                        CopyRow4(ref srcPartRef, vc, ref Unsafe.AsRef<T>(py), 0);
+                        vc += 4;
                     }
                     else
-#endif
                     {
-                        row[0] = default; row[1] = default; row[2] = default; row[3] = default;
+                        WritePartialNibble4(ref srcPartRef, vc, nib, ref Unsafe.AsRef<T>(py), 0);
+                        vc += (nuint)(uint)Tree64BitOps.PopCount(nib);
                     }
                 }
-            }
-
-            ulong rem = leafMask;
-            nuint vIdx = 0;
-            while (rem != 0UL)
-            {
-                int b = Tree64BitOps.TrailingZeroCount(rem);
-                rem &= rem - 1UL;
-                baseDst[(b >> 4) * dstPlane + ((b >> 2) & 3) * sizeZ + (b & 3)] = srcBase[vIdx++];
             }
             return;
         }
 
         // Clipped boundary 4x4x4 brick
-        int lx0 = rx0 - nodeX, lx1 = rx1 - nodeX;
-        int ly0 = ry0 - nodeY, ly1 = ry1 - nodeY;
-        int lz0 = rz0 - nodeZ, lz1 = rz1 - nodeZ;
-
-        for (int lx = lx0; lx < lx1; lx++)
+        int lenZ = lz1 - lz0;
+        if (leafMask == ulong.MaxValue)
         {
-            T* bx = dstPtr + ((nodeX + lx) - ctx.MinX) * dstPlane;
-            for (int ly = ly0; ly < ly1; ly++)
+            ref T srcRef = ref Unsafe.AsRef<T>(srcBase);
+            T* bx = baseDst;
+            for (int lx = lx0; lx < lx1; lx++, bx += dstPlane)
             {
-                T* by = bx + ((nodeY + ly) - ctx.MinY) * sizeZ;
-                int baseBit = (lx << 4) | (ly << 2) | lz0;
-                uint runningVal = (uint)Tree64BitOps.PopCountPrefix(leafMask, baseBit);
-                for (int lz = lz0; lz < lz1; lz++)
+                T* row = bx;
+                int xBase = (lx << 4) | lz0;
+                for (int ly = ly0; ly < ly1; ly++, row += sizeZ)
                 {
-                    int b = (lx << 4) | (ly << 2) | lz;
-                    by[(nodeZ + lz) - ctx.MinZ] = (leafMask & (1UL << b)) != 0UL
-                        ? srcBase[runningVal++]
-                        : default;
+                    nuint srcOff = (nuint)(uint)(xBase | (ly << 2));
+                    if (lenZ == 4)
+                        CopyRow4(ref srcRef, srcOff, ref Unsafe.AsRef<T>(row), 0);
+                    else if (lenZ == 2 && ValueSize == 4)
+                        Unsafe.WriteUnaligned(row, Unsafe.ReadUnaligned<ulong>(srcBase + srcOff));
+                    else
+                    {
+                        T* sr = srcBase + srcOff;
+                        for (int k = 0; k < lenZ; k++) row[k] = sr[k];
+                    }
+                }
+            }
+            return;
+        }
+
+        if (lenZ == 4)
+        {
+            ref T srcRef = ref Unsafe.AsRef<T>(srcBase);
+            T* bx = baseDst;
+            for (int lx = lx0; lx < lx1; lx++, bx += dstPlane)
+            {
+                T* row = bx;
+                int xBase = lx << 4;
+                for (int ly = ly0; ly < ly1; ly++, row += sizeZ)
+                {
+                    int baseBit = xBase | (ly << 2);
+                    uint nib = (uint)(leafMask >> baseBit) & 0xFu;
+                    if (nib == 0u)
+                        WriteRow4Zero(ref Unsafe.AsRef<T>(row), 0);
+                    else
+                    {
+                        nuint rank = (nuint)(uint)Tree64BitOps.PopCountPrefix(leafMask, baseBit);
+                        if (nib == 0xFu)
+                            CopyRow4(ref srcRef, rank, ref Unsafe.AsRef<T>(row), 0);
+                        else
+                            WritePartialNibble4(ref srcRef, rank, nib, ref Unsafe.AsRef<T>(row), 0);
+                    }
+                }
+            }
+            return;
+        }
+
+        uint subBitMask = (1u << lenZ) - 1u;
+        T* bxSub = baseDst;
+        for (int lx = lx0; lx < lx1; lx++, bxSub += dstPlane)
+        {
+            T* row = bxSub;
+            int xBase = (lx << 4) | lz0;
+            for (int ly = ly0; ly < ly1; ly++, row += sizeZ)
+            {
+                int baseBit = xBase | (ly << 2);
+                uint subNib = (uint)(leafMask >> baseBit) & subBitMask;
+                if (subNib == 0u)
+                {
+                    if (lenZ == 2 && ValueSize == 4)
+                        Unsafe.WriteUnaligned(row, 0UL);
+                    else
+                        for (int k = 0; k < lenZ; k++) row[k] = default;
+                }
+                else
+                {
+                    T* sr = srcBase + (nuint)(uint)Tree64BitOps.PopCountPrefix(leafMask, baseBit);
+                    if (subNib == subBitMask)
+                    {
+                        if (lenZ == 2 && ValueSize == 4)
+                            Unsafe.WriteUnaligned(row, Unsafe.ReadUnaligned<ulong>(sr));
+                        else
+                            for (int k = 0; k < lenZ; k++) row[k] = sr[k];
+                    }
+                    else
+                    {
+                        nuint si = 0;
+                        for (int k = 0; k < lenZ; k++, subNib >>= 1)
+                            row[k] = (subNib & 1u) != 0u ? sr[si++] : default;
+                    }
                 }
             }
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe void CopyRegionInternal(
         in CopyRegionCtx ctx,
         uint nodeIdx,
