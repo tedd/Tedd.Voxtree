@@ -673,7 +673,7 @@ internal static unsafe class VoxelWorkScheduler
         }
     }
 
-    private static void ExecuteTwoPhaseStealLoop(JobState job, int lane)
+    private static bool ExecuteTwoPhaseStealLoop(JobState job, int lane)
     {
         int count = job.ItemCount;
 #if NET10_0_OR_GREATER
@@ -683,13 +683,15 @@ internal static unsafe class VoxelWorkScheduler
 #endif
         object? managedState = job.ManagedState;
         nint state = job.State;
+        bool didWork = false;
         try
         {
             while (Volatile.Read(ref job.Aborted.Value) == 0)
             {
                 int index = Interlocked.Increment(ref job.NextIndex.Value) - 1;
                 if (index >= count)
-                    return;
+                    return didWork;
+                didWork = true;
                 fnPtr(managedState, state, lane, index);
             }
         }
@@ -698,6 +700,7 @@ internal static unsafe class VoxelWorkScheduler
             Interlocked.CompareExchange(ref job.Exception, ex, null);
             Volatile.Write(ref job.Aborted.Value, 1);
         }
+        return didWork;
     }
 
     private static void ExecuteCore(int itemCount, int concurrency, VoxelWorkProfile profile,
@@ -1193,16 +1196,15 @@ internal static unsafe class VoxelWorkScheduler
                                 if (job.IsTwoPhase)
                                 {
                                     int lane = workers[workerId].AssignedLane;
-                                    ExecuteTwoPhaseStealLoop(job, lane);
-                                    if (Volatile.Read(ref job.Aborted.Value) == 0)
+                                    if (ExecuteTwoPhaseStealLoop(job, lane) && Volatile.Read(ref job.Aborted.Value) == 0)
                                     {
                                         Volatile.Write(ref workers[workerId].SlotState, baseThreshold | StatePhase1Done);
                                         int gateVal;
                                         int gateSpins = 0;
                                         while ((gateVal = Volatile.Read(ref job.Phase2Gate.Value)) == 0)
                                         {
-                                            if (gateSpins < 512) { Thread.SpinWait(4); gateSpins++; }
-                                            else YieldThread();
+                                            if (gateSpins < 2048) { Thread.SpinWait(8); gateSpins++; }
+                                            else { Thread.SpinWait(32); YieldThread(); }
                                         }
                                         if (gateVal == Phase2Go)
                                         {

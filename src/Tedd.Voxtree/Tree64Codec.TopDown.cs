@@ -1088,7 +1088,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
 
-        var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+        var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
         var box = TopDownSamplerBoxCache<TSampler>.Acquire(ctx, sampler, factory, out bool ownsBox);
         try
         {
@@ -1268,7 +1268,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
         }
 
-        var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+        var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
         var box = TopDownSamplerBoxCache<TSampler>.Acquire(ctx, sampler, factory, out bool ownsBox);
         try
         {

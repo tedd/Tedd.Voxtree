@@ -127,8 +127,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public static readonly int InitialValCap =
             ValueSize <= 4 ? 65536 : (ValueSize == 8 ? 32768 : 16384); // <= 256 KiB (fits inside 512 KiB L2)
 
-        public readonly Tree64Node[] Nodes;
-        public readonly T[] Values;
+        public Tree64Node[] Nodes;
+        public T[] Values;
         public int NodeCount;
         public int ValueCount;
         public int TaskCount;
@@ -152,6 +152,29 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
+        public void EnsureForLevels(int levels)
+        {
+            if (levels < 7) return;
+            if (Nodes.Length < MaxCachedNodes)
+            {
+#if NET10_0_OR_GREATER
+                Nodes = GC.AllocateUninitializedArray<Tree64Node>(MaxCachedNodes);
+#else
+                Nodes = new Tree64Node[MaxCachedNodes];
+#endif
+            }
+            int targetVals = Math.Min(MaxCachedValues, 262144);
+            if (Values.Length < targetVals)
+            {
+#if NET10_0_OR_GREATER
+                Values = GC.AllocateUninitializedArray<T>(targetVals);
+#else
+                Values = new T[targetVals];
+#endif
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void ReturnOverflows()
         {
             int n = TaskCount;
@@ -168,6 +191,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         public bool InUse;
         public int MaxLanes;
+        public int Levels;
         public byte[]? OwnedResult;
         public readonly Tree64WorkerSlab?[] Lanes = new Tree64WorkerSlab?[64];
     }
@@ -179,19 +203,20 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     private static ParallelTwoPhaseContext? t_twoPhaseCtx;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ParallelTwoPhaseContext AcquireTwoPhaseContext(out bool ownsCtx)
+    private static ParallelTwoPhaseContext AcquireTwoPhaseContext(int levels, out bool ownsCtx)
     {
         var ctx = t_twoPhaseCtx ??= new ParallelTwoPhaseContext();
         if (!ctx.InUse)
         {
             ctx.InUse = true;
             ctx.MaxLanes = 64;
+            ctx.Levels = levels;
             ctx.OwnedResult = null;
             ownsCtx = true;
             return ctx;
         }
         ownsCtx = false;
-        return new ParallelTwoPhaseContext { InUse = true, MaxLanes = 64 };
+        return new ParallelTwoPhaseContext { InUse = true, MaxLanes = 64, Levels = levels };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -242,6 +267,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         {
             slab = new Tree64WorkerSlab { InUse = true };
         }
+        if (ctx.Levels >= 7)
+            slab.EnsureForLevels(ctx.Levels);
         ctx.Lanes[lane] = slab;
         return slab;
     }
@@ -856,7 +883,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         byte* uniformBuf = stackalloc byte[taskCount * UniformTaskStrideBytes];
         uint* taskNodeBase = stackalloc uint[taskCount];
         uint* taskValBase = stackalloc uint[taskCount];
-        var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+        var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
         try
         {
             int rootShift = Tree64Codec.RootShift(levels);
@@ -1389,7 +1416,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             byte* uniformBuf = stackalloc byte[taskCount * UniformTaskStrideBytes];
             uint* taskNodeBase = stackalloc uint[taskCount];
             uint* taskValBase = stackalloc uint[taskCount];
-            var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+            var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
             try
             {
                 int rootShift = Tree64Codec.RootShift(levels);
@@ -1552,45 +1579,18 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public byte* SlotKind;
         public int* SlotOffset;
         public T* SlotUniform;
+        public byte* ActiveTaskMap;
     }
 
-    private static unsafe void OctreeFullTaskWorker(object? ctxObj, nint stateAddr, int lane, int task)
+    private static unsafe void OctreeFullTaskWorker(object? ctxObj, nint stateAddr, int lane, int workIndex)
     {
         ref readonly var s = ref *(OctreeFullParallelState*)stateAddr;
+        int task = s.ActiveTaskMap[workIndex];
         bool isEven = (s.Fin.Levels & 1) == 0;
         int zPerTask = isEven ? 2 : 1;
         ref var tm = ref s.Fin.Meta[task];
         byte* uTask = s.Fin.UniformBuf + task * UniformTaskStrideBytes;
-
-        // Fast skip if no child slot in this task requires recursion (avoids touching slab cache lines!).
         int s0 = task * zPerTask;
-        byte k0 = s.SlotKind[s0];
-        if (!isEven)
-        {
-            if (k0 != 2)
-            {
-                StoreTaskChild(ref tm, uTask, 0, k0 == 0 ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(s.SlotUniform[s0]));
-                tm.NodeCount = 0;
-                tm.ValueCount = 0;
-                tm.HasOverflowNodes = 0;
-                tm.HasOverflowValues = 0;
-                return;
-            }
-        }
-        else
-        {
-            byte k1 = s.SlotKind[s0 + 1];
-            if (k0 != 2 && k1 != 2)
-            {
-                StoreTaskChild(ref tm, uTask, 0, k0 == 0 ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(s.SlotUniform[s0]));
-                StoreTaskChild(ref tm, uTask, 1, k1 == 0 ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(s.SlotUniform[s0 + 1]));
-                tm.NodeCount = 0;
-                tm.ValueCount = 0;
-                tm.HasOverflowNodes = 0;
-                tm.HasOverflowValues = 0;
-                return;
-            }
-        }
 
         var slab = AcquireLaneSlab((ParallelTwoPhaseContext)ctxObj!, lane);
         int nodeOff = slab.NodeCount;
@@ -1654,7 +1654,36 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         byte* uniformBuf = stackalloc byte[taskCount * UniformTaskStrideBytes];
         uint* taskNodeBase = stackalloc uint[taskCount];
         uint* taskValBase = stackalloc uint[taskCount];
-        var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+        byte* activeTaskMap = stackalloc byte[taskCount];
+        int zPerTask = isEven ? 2 : 1;
+        int activeTaskCount = 0;
+        for (int t = 0; t < taskCount; t++)
+        {
+            int s0 = t * zPerTask;
+            byte k0 = slotKind[s0];
+            bool needsWork = k0 == 2 || (isEven && slotKind[s0 + 1] == 2);
+            if (needsWork)
+            {
+                activeTaskMap[activeTaskCount++] = (byte)t;
+            }
+            else
+            {
+                ref var tm = ref meta[t];
+                byte* uTask = uniformBuf + t * UniformTaskStrideBytes;
+                StoreTaskChild(ref tm, uTask, 0, k0 == 0 ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(slotUniform[s0]));
+                if (isEven)
+                {
+                    byte k1 = slotKind[s0 + 1];
+                    StoreTaskChild(ref tm, uTask, 1, k1 == 0 ? SubtreeOutcome.Empty : SubtreeOutcome.Uniform(slotUniform[s0 + 1]));
+                }
+                tm.NodeCount = 0;
+                tm.ValueCount = 0;
+                tm.HasOverflowNodes = 0;
+                tm.HasOverflowValues = 0;
+            }
+        }
+
+        var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
         try
         {
             fixed (byte* bodyPtr = body)
@@ -1679,16 +1708,24 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     ChildOctLevel = childOctLevel,
                     SlotKind = slotKind,
                     SlotOffset = slotOffset,
-                    SlotUniform = slotUniform
+                    SlotUniform = slotUniform,
+                    ActiveTaskMap = activeTaskMap
                 };
-                var octProfile = GetParallelProfile(levels);
+                if (activeTaskCount == 0)
+                {
+                    PrepareFinalizeTwoPhase(ctx, (nint)(&state), 1);
+                }
+                else
+                {
+                    var octProfile = GetParallelProfile(levels);
 #if NET10_0_OR_GREATER
-                VoxelWorkScheduler.ExecuteTwoPhase(taskCount, octProfile,
-                    &OctreeFullTaskWorker, &PrepareFinalizeTwoPhase, &FinalizeTwoPhaseLaneWorker, ctx, (nint)(&state));
+                    VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, octProfile,
+                        &OctreeFullTaskWorker, &PrepareFinalizeTwoPhase, &FinalizeTwoPhaseLaneWorker, ctx, (nint)(&state));
 #else
-                VoxelWorkScheduler.ExecuteTwoPhase(taskCount, octProfile,
-                    s_octreeFullPhase1, s_prepareFinalizeTwoPhase, s_finalizeTwoPhaseLane, ctx, (nint)(&state));
+                    VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, octProfile,
+                        s_octreeFullPhase1, s_prepareFinalizeTwoPhase, s_finalizeTwoPhaseLane, ctx, (nint)(&state));
 #endif
+                }
                 bytesWritten = state.Fin.BytesWritten;
                 ownedResult = ctx.OwnedResult;
                 return state.Fin.ResultOk != 0;
@@ -2025,7 +2062,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             byte* uniformBuf = stackalloc byte[taskCount * UniformTaskStrideBytes];
             uint* taskNodeBase = stackalloc uint[taskCount];
             uint* taskValBase = stackalloc uint[taskCount];
-            var ctx = AcquireTwoPhaseContext(out bool ownsCtx);
+            var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
             try
             {
                 fixed (byte* bodyPtr = body)
