@@ -289,6 +289,69 @@ public sealed class VoxelHardwareTopology
     }
 
     /// <summary>
+    /// Builds per-L3-domain worker slice bounds matching <see cref="BuildWorkerAffinities"/> in Adaptive mode
+    /// plus a flat logical-CPU-to-L3-domain lookup table so <see cref="VoxelWorkScheduler"/> can wake
+    /// helpers sharing the caller thread's current L3 cache with zero cross-CCD Infinity Fabric hops (PAR-05b).
+    /// </summary>
+    internal bool TryBuildCallerLocalL3Maps(
+        int maxWorkers,
+        out byte[] cpuToDomain,
+        out int[] domainWorkerStart,
+        out int[] domainWorkerCount)
+    {
+        cpuToDomain = [];
+        domainWorkerStart = [];
+        domainWorkerCount = [];
+        if (maxWorkers <= 0 || DomainsArray.Length <= 1 || TryGetLastL3Confinement(maxWorkers, out _, out _))
+            return false;
+
+        int domCount = DomainsArray.Length;
+        domainWorkerStart = new int[domCount];
+        domainWorkerCount = new int[domCount];
+
+        int maxGroup = 0;
+        for (int d = 0; d < domCount; d++)
+        {
+            if (DomainsArray[d].ProcessorGroup > maxGroup)
+                maxGroup = DomainsArray[d].ProcessorGroup;
+        }
+        int cpuTableLen = Math.Min((maxGroup + 1) * 64, 1024);
+        cpuToDomain = new byte[cpuTableLen];
+        Array.Fill(cpuToDomain, (byte)0xFF);
+
+        // Mirror BuildWorkerAffinities Adaptive spillover order exactly: d = DomainsArray.Length - 1 down to 0.
+        int assigned = 0;
+        for (int d = domCount - 1; d >= 0; d--)
+        {
+            ref readonly var dom = ref DomainsArray[d];
+            ulong domainMask = IsHybrid ? dom.HighEfficiencyMask : dom.LogicalMask;
+            int totalCap = PopCount(domainMask);
+            int start = assigned;
+            int take = Math.Min(totalCap, Math.Max(0, maxWorkers - assigned));
+            domainWorkerStart[d] = start;
+            domainWorkerCount[d] = take;
+            assigned += take;
+
+            int groupBase = dom.ProcessorGroup * 64;
+            ulong bits = dom.LogicalMask;
+            while (bits != 0UL)
+            {
+#if NET10_0_OR_GREATER
+                int bit = BitOperations.TrailingZeroCount(bits);
+#else
+                int bit = Tree64BitOps.TrailingZeroCount(bits);
+#endif
+                int cpuIdx = groupBase + bit;
+                if ((uint)cpuIdx < (uint)cpuTableLen)
+                    cpuToDomain[cpuIdx] = (byte)d;
+                bits &= bits - 1UL;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Computes the physical-cores-first wake order matching <see cref="BuildWorkerAffinities"/> in Adaptive mode:
     /// last-L3 physical workers first, then earlier-L3 non-CPU0 physical workers, then last-L3 SMT workers,
     /// then earlier-L3 SMT and Core 0 workers last.

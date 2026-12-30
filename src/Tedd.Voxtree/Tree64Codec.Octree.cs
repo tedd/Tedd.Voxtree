@@ -171,6 +171,71 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return val;
     }
 
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T FromUInt14Octree(uint v)
+    {
+        if (Unsafe.SizeOf<T>() == 1) { byte b = (byte)v; return Unsafe.As<byte, T>(ref b); }
+        if (Unsafe.SizeOf<T>() == 2) { ushort s = (ushort)v; return Unsafe.As<ushort, T>(ref s); }
+        if (Unsafe.SizeOf<T>() == 4) return Unsafe.As<uint, T>(ref v);
+        if (Unsafe.SizeOf<T>() == 8) { ulong u = v; return Unsafe.As<ulong, T>(ref u); }
+        var w = new VoxelUInt128 { Low = v, High = 0 };
+        return Unsafe.As<VoxelUInt128, T>(ref w);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ReadVarUInt1Or2Branchless(ref byte bodyRef, ref nuint cur)
+    {
+        uint w = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref bodyRef, cur));
+        uint is2 = (w >> 7) & 1u;
+        cur += 1u + is2;
+        return (w & 0x7Fu) | (((w >> 1) & 0x3F80u) & (0u - is2));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteDecoded16Leaf8ToSlots(ref T slotRef, int bBase, Vector128<ushort> dec16)
+    {
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+        {
+            Vector256<ulong> v64 = Avx2.ConvertToVector256Int32(dec16).AsUInt64();
+            Vector128<ulong> lo = v64.GetLower();
+            Vector128<ulong> hi = v64.GetUpper();
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, lo.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 16), lo.GetElement(1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 64), hi.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 80), hi.GetElement(1));
+            return;
+        }
+        if (Unsafe.SizeOf<T>() == 2)
+        {
+            Vector128<uint> v32 = dec16.AsUInt32();
+            ref byte bRef = ref Unsafe.As<T, byte>(ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase));
+            Unsafe.WriteUnaligned(ref bRef, v32.GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 8), v32.GetElement(1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 32), v32.GetElement(2));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref bRef, 40), v32.GetElement(3));
+            return;
+        }
+        if (Unsafe.SizeOf<T>() == 1 && Sse2.IsSupported)
+        {
+            Vector128<byte> b8 = Sse2.PackUnsignedSaturate(dec16.AsInt16(), dec16.AsInt16());
+            ulong gPacked = b8.AsUInt64().GetElement(0);
+            WritePackedLeaf8ToSlots(ref slotRef, bBase, gPacked);
+            return;
+        }
+        ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+        dstSlot = FromUInt14Octree(dec16.GetElement(0));
+        Unsafe.Add(ref dstSlot, 1) = FromUInt14Octree(dec16.GetElement(1));
+        Unsafe.Add(ref dstSlot, 4) = FromUInt14Octree(dec16.GetElement(2));
+        Unsafe.Add(ref dstSlot, 5) = FromUInt14Octree(dec16.GetElement(3));
+        Unsafe.Add(ref dstSlot, 16) = FromUInt14Octree(dec16.GetElement(4));
+        Unsafe.Add(ref dstSlot, 17) = FromUInt14Octree(dec16.GetElement(5));
+        Unsafe.Add(ref dstSlot, 20) = FromUInt14Octree(dec16.GetElement(6));
+        Unsafe.Add(ref dstSlot, 21) = FromUInt14Octree(dec16.GetElement(7));
+    }
+#endif
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void DecodeOctreeNodeSlow(
         ReadOnlySpan<byte> body,
@@ -181,6 +246,22 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         ref byte bodyRef = ref MemoryMarshal.GetReference(body);
         nuint cur = (nuint)(uint)cursor;
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - cursor) >= 16u)
+        {
+            uint cont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
+            if ((cont16 & (cont16 << 1)) == 0u)
+            {
+                for (int c = 0; c < 8; c++)
+                {
+                    uint v = ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
+                    if ((uniformMask & (1 << c)) != 0) values[c] = FromUInt14Octree(v);
+                    else distances[c] = v;
+                }
+                return;
+            }
+        }
+#endif
         for (int c = 0; c < 8; c++)
         {
             if ((uniformMask & (1 << c)) != 0)
@@ -708,6 +789,53 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static ulong DecodeLeaf8IntoSlotsSlow(ReadOnlySpan<byte> body, ref byte bodyRef, nuint gCur, int bBase, ref T slotRef)
     {
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - (int)gCur) >= 16u)
+        {
+            Vector128<byte> v = Vector128.LoadUnsafe(ref bodyRef, gCur);
+            uint cont16 = v.ExtractMostSignificantBits();
+            if (cont16 == 0x5555u)
+            {
+                // All 8 voxels are canonical 2-byte LEB128 (>= 128 -> all 8 non-zero!): decode in 3 SIMD instructions!
+                Vector128<ushort> raw16 = v.AsUInt16();
+                Vector128<ushort> dec16 = (raw16 & Vector128.Create((ushort)0x007Fu))
+                                        | (Vector128.ShiftRightLogical(raw16, 1) & Vector128.Create((ushort)0x3F80u));
+                WriteDecoded16Leaf8ToSlots(ref slotRef, bBase, dec16);
+                return 0x0000_0000_0033_0033UL << bBase;
+            }
+            if ((cont16 & (cont16 << 1)) == 0u)
+            {
+                // Mixed 1-byte and 2-byte varints: branchless 2-byte decode with zero while-loops!
+                uint v0 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v1 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v2 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v3 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v4 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v5 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v6 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                uint v7 = ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur);
+                ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                dstSlot = FromUInt14Octree(v0);
+                Unsafe.Add(ref dstSlot, 1) = FromUInt14Octree(v1);
+                Unsafe.Add(ref dstSlot, 4) = FromUInt14Octree(v2);
+                Unsafe.Add(ref dstSlot, 5) = FromUInt14Octree(v3);
+                Unsafe.Add(ref dstSlot, 16) = FromUInt14Octree(v4);
+                Unsafe.Add(ref dstSlot, 17) = FromUInt14Octree(v5);
+                Unsafe.Add(ref dstSlot, 20) = FromUInt14Octree(v6);
+                Unsafe.Add(ref dstSlot, 21) = FromUInt14Octree(v7);
+                ulong bits2 =
+                    (v0 != 0u ? 1UL : 0UL) |
+                    (v1 != 0u ? 2UL : 0UL) |
+                    (v2 != 0u ? 16UL : 0UL) |
+                    (v3 != 0u ? 32UL : 0UL) |
+                    (v4 != 0u ? (1UL << 16) : 0UL) |
+                    (v5 != 0u ? (1UL << 17) : 0UL) |
+                    (v6 != 0u ? (1UL << 20) : 0UL) |
+                    (v7 != 0u ? (1UL << 21) : 0UL);
+                return bits2 << bBase;
+            }
+        }
+#endif
         var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         ulong bits = 0UL;
         for (int g = 0; g < 8; g++)
@@ -740,15 +868,27 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         ulong leafMask = 0UL;
         var baseSlots = Tree64OctreeTables.OctantBaseSlot;
-        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         var octMasks = Tree64OctreeTables.OctantMask64;
+#if NET10_0_OR_GREATER
+        bool parent1Or2 = BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated &&
+                          (uint)(body.Length - (nodeOffset + 1)) >= 16u;
+        if (parent1Or2)
+        {
+            uint pCont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
+            parent1Or2 = (pCont16 & (pCont16 << 1)) == 0u;
+        }
+#endif
 
         for (int o = 0; o < 8; o++)
         {
             int bBase = baseSlots[o];
             if ((pUniform & (1 << o)) != 0)
             {
+#if NET10_0_OR_GREATER
+                T v = parent1Or2 ? FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref cur)) : ReadValueTrusted(body, ref bodyRef, ref cur);
+#else
                 T v = ReadValueTrusted(body, ref bodyRef, ref cur);
+#endif
                 if (!IsZero(in v))
                 {
                     leafMask |= octMasks[o];
@@ -765,7 +905,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
             else
             {
-                int cOff = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#if NET10_0_OR_GREATER
+                int dist = parent1Or2 ? (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur) : (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#else
+                int dist = (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#endif
+                int cOff = nodeOffset - dist;
                 int gCursor = cOff + 1;
                 if (BitConverter.IsLittleEndian && (uint)(body.Length - gCursor) >= 8u)
                 {
@@ -800,17 +945,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         continue;
                     }
                 }
-                nuint gCur = (nuint)(uint)gCursor;
-                for (int g = 0; g < 8; g++)
-                {
-                    T v = ReadValueTrusted(body, ref bodyRef, ref gCur);
-                    if (!IsZero(in v))
-                    {
-                        int b = bBase + gOffsets[g];
-                        leafMask |= 1UL << b;
-                        Unsafe.Add(ref slotRef, (nuint)(uint)b) = v;
-                    }
-                }
+                leafMask |= DecodeLeaf8IntoSlotsSlow(body, ref bodyRef, (nuint)(uint)gCursor, bBase, ref slotRef);
             }
         }
 
@@ -1399,6 +1534,41 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         nuint uPlane = (nuint)(uint)planeWords;
         nuint baseRow = (nuint)(uint)(bx * planeWords + by * wordsPerRow + wz);
         bool any = false;
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - (nodeOffset + 1)) >= 16u)
+        {
+            uint cont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
+            if ((cont16 & (cont16 << 1)) == 0u)
+            {
+                for (int c = 0; c < 8; c++)
+                {
+                    nuint row = baseRow + ((c & 4) != 0 ? uPlane * 2 : 0) + ((c & 2) != 0 ? uWpr * 2 : 0);
+                    int shift = bitShift + ((c & 1) << 1);
+                    if ((uniformMask & (1 << c)) != 0)
+                    {
+                        uint b0 = Unsafe.Add(ref bodyRef, cur);
+                        cur += 1u + (b0 >> 7);
+                        if (b0 != 0u)
+                        {
+                            ulong mask2 = 3UL << shift;
+                            Unsafe.Add(ref occRef, row) |= mask2;
+                            Unsafe.Add(ref occRef, row + uWpr) |= mask2;
+                            Unsafe.Add(ref occRef, row + uPlane) |= mask2;
+                            Unsafe.Add(ref occRef, row + uPlane + uWpr) |= mask2;
+                            any = true;
+                        }
+                    }
+                    else
+                    {
+                        int childOffset = nodeOffset - (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur);
+                        if (FillOccupancyLeaf2x2x2At(body, ref bodyRef, childOffset, row, shift, uPlane, uWpr, ref occRef))
+                            any = true;
+                    }
+                }
+                return any;
+            }
+        }
+#endif
 
         for (int c = 0; c < 8; c++)
         {
@@ -1493,6 +1663,34 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     {
         ref byte bodyRef = ref MemoryMarshal.GetReference(body);
         nuint cur = (nuint)(uint)cursor;
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - cursor) >= 16u)
+        {
+            Vector128<byte> v = Vector128.LoadUnsafe(ref bodyRef, cur);
+            uint cont16 = v.ExtractMostSignificantBits();
+            uint starts = (~(cont16 << 1)) & 0xFFFFu;
+            // All 8 start bytes have bit 7 == 1 (>= 0x80 != 0) -> all 8 voxels are solid!
+            if (starts == 0x5555u)
+                return 0xFFu;
+            if (BitOperations.PopCount(starts) >= 8)
+            {
+                uint nonZero = (~Vector128.Equals(v, Vector128<byte>.Zero).ExtractMostSignificantBits()) & 0xFFFFu;
+                if ((starts & nonZero) == 0u)
+                    return 0u;
+                uint s = starts;
+                uint nzFast = 0u;
+                uint b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 1u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 2u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 4u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 8u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 16u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 32u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 64u : 0u; s ^= b;
+                b = s & (0u - s); nzFast |= (nonZero & b) != 0u ? 128u : 0u;
+                return nzFast;
+            }
+        }
+#endif
         uint nz = 0u;
         for (int g = 0; g < 8; g++)
         {
@@ -2206,6 +2404,34 @@ internal static partial class Tree64Codec<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void DecodeLeaf8IntoSlotsMaskedSlow(ReadOnlySpan<byte> body, ref byte bodyRef, nuint gCur, int bBase, ulong octShell, ref T slotRef)
     {
+#if NET10_0_OR_GREATER
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && (uint)(body.Length - (int)gCur) >= 16u)
+        {
+            Vector128<byte> v = Vector128.LoadUnsafe(ref bodyRef, gCur);
+            uint cont16 = v.ExtractMostSignificantBits();
+            if (cont16 == 0x5555u)
+            {
+                Vector128<ushort> raw16 = v.AsUInt16();
+                Vector128<ushort> dec16 = (raw16 & Vector128.Create((ushort)0x007Fu))
+                                        | (Vector128.ShiftRightLogical(raw16, 1) & Vector128.Create((ushort)0x3F80u));
+                WriteDecoded16Leaf8ToSlots(ref slotRef, bBase, dec16);
+                return;
+            }
+            if ((cont16 & (cont16 << 1)) == 0u)
+            {
+                ref T dstSlot = ref Unsafe.Add(ref slotRef, (nuint)(uint)bBase);
+                dstSlot = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 1) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 4) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 5) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 16) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 17) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 20) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                Unsafe.Add(ref dstSlot, 21) = FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref gCur));
+                return;
+            }
+        }
+#endif
         var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         for (int g = 0; g < 8; g++)
         {
@@ -2239,14 +2465,29 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         nuint cur = (nuint)(uint)(nodeOffset + 1);
 
         var baseSlots = Tree64OctreeTables.OctantBaseSlot;
-        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
         var octMasks = Tree64OctreeTables.OctantMask64;
+#if NET10_0_OR_GREATER
+        bool parent1Or2 = BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated &&
+                          (uint)(body.Length - (nodeOffset + 1)) >= 16u;
+        if (parent1Or2)
+        {
+            uint pCont16 = Vector128.LoadUnsafe(ref bodyRef, cur).ExtractMostSignificantBits();
+            parent1Or2 = (pCont16 & (pCont16 << 1)) == 0u;
+        }
+#endif
 
         for (int o = 0; o < 8; o++)
         {
             ulong octShell = shellMask & octMasks[o];
             if (octShell == 0UL)
             {
+#if NET10_0_OR_GREATER
+                if (parent1Or2)
+                {
+                    cur += 1u + ((uint)Unsafe.Add(ref bodyRef, cur) >> 7);
+                    continue;
+                }
+#endif
                 if (Unsafe.Add(ref bodyRef, cur++) >= 0x80u)
                     while (Unsafe.Add(ref bodyRef, cur++) >= 0x80u) { }
                 continue;
@@ -2255,7 +2496,11 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int bBase = baseSlots[o];
             if ((pUniform & (1 << o)) != 0)
             {
+#if NET10_0_OR_GREATER
+                T v = parent1Or2 ? FromUInt14Octree(ReadVarUInt1Or2Branchless(ref bodyRef, ref cur)) : ReadValueTrusted(body, ref bodyRef, ref cur);
+#else
                 T v = ReadValueTrusted(body, ref bodyRef, ref cur);
+#endif
                 ulong remOct = octShell;
                 while (remOct != 0UL)
                 {
@@ -2266,7 +2511,12 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
             else
             {
-                int cOff = nodeOffset - (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#if NET10_0_OR_GREATER
+                int dist = parent1Or2 ? (int)ReadVarUInt1Or2Branchless(ref bodyRef, ref cur) : (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#else
+                int dist = (int)ReadVarUIntTrusted(ref bodyRef, ref cur);
+#endif
+                int cOff = nodeOffset - dist;
                 int gCursor = cOff + 1;
                 if (BitConverter.IsLittleEndian && (uint)(body.Length - gCursor) >= 8u)
                 {
