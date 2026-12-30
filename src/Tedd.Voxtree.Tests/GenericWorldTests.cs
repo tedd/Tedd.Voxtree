@@ -57,6 +57,30 @@ public class GenericWorldTests
         }
     }
 
+    [Fact]
+    public void MatchAllCountClipsLoadedAndEmptyRegionsAndExcludesUnloadedVoxels()
+    {
+        using var world = new OctreeWorld(5, 2, 1, 2);
+        using var generic = new OctreeWorld<uint>(5, 2, 1, 2);
+        var values = Enumerable.Repeat(3u, 64).ToArray();
+        world.LoadChunk(0, 0, 0, OctreeChunk.FromDense(2, 1, values));
+        generic.LoadChunk(0, 0, 0, OctreeChunk<uint>.FromDense(2, 1, values));
+        Assert.True(world.TrySetEmptyRegion(8, 0, 0, 3));
+        Assert.True(generic.TrySetEmptyRegion(8, 0, 0, 3));
+
+        var clipped = new VoxelBox(1, 2, 3, 10, 5, 6);
+        Assert.False(world.TryCountMatches(clipped, 0, VoxelFilter.Any, out var count));
+        Assert.False(generic.TryCountMatches(clipped, 0, VoxelFilter<uint>.Any, out var genericCount));
+        Assert.Equal(24L, count);
+        Assert.Equal(count, genericCount);
+
+        var empty = new VoxelBox(12, 12, 12, 12, 13, 13);
+        Assert.True(world.TryCountMatches(empty, 0, VoxelFilter.Any, out count));
+        Assert.True(generic.TryCountMatches(empty, 0, VoxelFilter<uint>.Any, out genericCount));
+        Assert.Equal(0L, count);
+        Assert.Equal(count, genericCount);
+    }
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private readonly record struct WorldValue(ulong Low, ulong High);
 }

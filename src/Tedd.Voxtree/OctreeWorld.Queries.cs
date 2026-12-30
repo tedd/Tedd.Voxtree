@@ -233,6 +233,12 @@ public sealed partial class OctreeWorld
         using var scope = ReadLock();
         ValidateBox(box); ValidateChannel(channel);
         long volume = (long)(box.MaxX - box.MinX) * (box.MaxY - box.MinY) * (box.MaxZ - box.MinZ);
+        if (filter.MatchesAll)
+        {
+            // A match-all filter only depends on which regions are loaded.
+            count = volume == 0 ? 0 : volume - CountUnloaded(_nodes.Span, _root, Levels, 0, 0, 0, box);
+            return count == volume;
+        }
         if (_residentChunkCount >= 2 && volume >= 32768L &&
             VoxelWorkScheduler.ComputeTargetConcurrency(_residentChunkCount, VoxelWorkProfile.ComputeHeavy) > 1)
         {
@@ -241,6 +247,37 @@ public sealed partial class OctreeWorld
         var state = new WorldQuery { Channel = channel, Filter = filter, Counting = true };
         Visit(_root, Levels, 0, 0, 0, box, ref state);
         count = state.Count; return !state.Unknown;
+    }
+
+    internal static long CountUnloaded(ReadOnlySpan<int> nodes, int link, int level, int x, int y, int z,
+        VoxelBox box)
+    {
+        if (link < 0) return 0;
+        var bounds = NodeBox(x, y, z, level);
+        if (box.Contains(bounds)) return CountUnloaded(nodes, link, level);
+        if (!box.Intersects(bounds)) return 0;
+        if (link == 0)
+        {
+            var clipped = box.Intersect(bounds);
+            return (long)(clipped.MaxX - clipped.MinX) * (clipped.MaxY - clipped.MinY) * (clipped.MaxZ - clipped.MinZ);
+        }
+
+        int half = 1 << (level - 1);
+        long count = 0;
+        var children = nodes.Slice(link - 1, 8);
+        for (int i = 0; i < children.Length; i++)
+            count += CountUnloaded(nodes, children[i], level - 1, x + (i >> 2) * half,
+                y + ((i >> 1) & 1) * half, z + (i & 1) * half, box);
+        return count;
+    }
+
+    private static long CountUnloaded(ReadOnlySpan<int> nodes, int link, int level)
+    {
+        if (link <= 0) return link == 0 ? 1L << (3 * level) : 0;
+        long count = 0;
+        foreach (int child in nodes.Slice(link - 1, 8))
+            count += CountUnloaded(nodes, child, level - 1);
+        return count;
     }
 
     private readonly struct ChunkLeafTask

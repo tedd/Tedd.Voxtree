@@ -355,7 +355,7 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ChunkCacheIndex(int cx, int cy, int cz) =>
-        ((cx ^ (cx >> 8)) ^ ((cy ^ (cy >> 8)) << 3) ^ ((cz ^ (cz >> 8)) << 6)) & _chunkCacheMask;
+        OctreeWorld.MixChunkCoordinates(cx, cy, cz) & _chunkCacheMask;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void CachePutChunk(int cx, int cy, int cz, OctreeChunk<T> chunk)
@@ -425,7 +425,15 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             throw new ArgumentException("Chunk schema does not match the world.", nameof(chunk));
         ChunkOrigin(chunkX, chunkY, chunkZ, out var x, out var y, out var z);
         if (chunk.IsEmpty) return TrySetRegion(x, y, z, ChunkLevels, -1);
-        var old = Find(x, y, z, out _);
+        var nodes = _nodes.Span;
+        ref int link = ref _root;
+        var level = Levels;
+        while (link > 0)
+        {
+            level--;
+            link = ref nodes[link - 1 + Child(x, y, z, level)];
+        }
+        var old = link;
         if (old < -1)
         {
             if (!ReferenceEquals(_chunks.Span[-old - 2], chunk))
@@ -436,12 +444,21 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
             }
             return true;
         }
-        if (_freeSlot == _chunks.Length || !CanSet(x, y, z, ChunkLevels, -2)) return false;
+        if (_freeSlot == _chunks.Length || AvailableBranches < level - ChunkLevels) return false;
         var slot = _freeSlot;
         _freeSlot = _slotNext.Span[slot];
         _chunks.Span[slot] = chunk;
         _residentChunkCount++;
-        _root = Replace(_root, Levels, x, y, z, ChunkLevels, -slot - 2);
+        // Only the missing suffix needs new branches. Inserting a resident chunk
+        // keeps every ancestor live, so there is no collapse pass.
+        while (level > ChunkLevels)
+        {
+            var branch = AllocateBranch(old);
+            link = branch;
+            level--;
+            link = ref nodes[branch - 1 + Child(x, y, z, level)];
+        }
+        link = -slot - 2;
         CachePutChunk(chunkX, chunkY, chunkZ, chunk);
         _revision++;
         return true;
@@ -737,6 +754,12 @@ public sealed partial class OctreeWorld<T> : IDisposable where T : unmanaged
         ValidateBox(box);
         ValidateChannel(channel);
         long volume = (long)(box.MaxX - box.MinX) * (box.MaxY - box.MinY) * (box.MaxZ - box.MinZ);
+        if (filter.MatchesAll)
+        {
+            // A match-all filter only depends on which regions are loaded.
+            count = volume == 0 ? 0 : volume - OctreeWorld.CountUnloaded(_nodes.Span, _root, Levels, 0, 0, 0, box);
+            return count == volume;
+        }
         if (_residentChunkCount >= 2 && volume >= 32768L &&
             VoxelWorkScheduler.ComputeTargetConcurrency(_residentChunkCount, VoxelWorkProfile.ComputeHeavy) > 1)
         {

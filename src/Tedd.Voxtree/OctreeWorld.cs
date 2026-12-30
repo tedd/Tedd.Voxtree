@@ -344,7 +344,16 @@ public sealed partial class OctreeWorld
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ChunkCacheIndex(int cx, int cy, int cz) =>
-        ((cx ^ (cx >> 8)) ^ ((cy ^ (cy >> 8)) << 3) ^ ((cz ^ (cz >> 8)) << 6)) & _chunkCacheMask;
+        MixChunkCoordinates(cx, cy, cz) & _chunkCacheMask;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int MixChunkCoordinates(int x, int y, int z)
+    {
+        // Fold high product bits into the index so that aligned or widely spaced
+        // chunk coordinates still vary the low bits of small power-of-two tables.
+        uint hash = unchecked((uint)x * 0x9E3779B1u ^ (uint)y * 0x85EBCA77u ^ (uint)z * 0xC2B2AE3Du);
+        return (int)(hash ^ (hash >> 16));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void CachePutChunk(int cx, int cy, int cz, OctreeChunk chunk)
@@ -413,7 +422,15 @@ public sealed partial class OctreeWorld
         if (chunk.Levels != ChunkLevels || chunk.ChannelCount != ChannelCount) throw new ArgumentException("Chunk schema does not match the world.", nameof(chunk));
         ChunkOrigin(chunkX, chunkY, chunkZ, out var x, out var y, out var z);
         if (chunk.IsEmpty) return TrySetRegion(x, y, z, ChunkLevels, -1);
-        var old = Find(x, y, z, out _);
+        var nodes = _nodes.Span;
+        ref int link = ref _root;
+        var level = Levels;
+        while (link > 0)
+        {
+            level--;
+            link = ref nodes[link - 1 + Child(x, y, z, level)];
+        }
+        var old = link;
         if (old < -1)
         {
             if (!ReferenceEquals(_chunks.Span[-old - 2], chunk))
@@ -424,10 +441,19 @@ public sealed partial class OctreeWorld
             }
             return true;
         }
-        if (_freeSlot == _chunks.Length || !CanSet(x, y, z, ChunkLevels, -2)) return false;
+        if (_freeSlot == _chunks.Length || AvailableBranches < level - ChunkLevels) return false;
         var slot = _freeSlot; _freeSlot = _slotNext.Span[slot];
         _chunks.Span[slot] = chunk; _residentChunkCount++;
-        _root = Replace(_root, Levels, x, y, z, ChunkLevels, -slot - 2);
+        // Only the missing suffix needs new branches. Inserting a resident chunk
+        // keeps every ancestor live, so there is no collapse pass.
+        while (level > ChunkLevels)
+        {
+            var branch = AllocateBranch(old);
+            link = branch;
+            level--;
+            link = ref nodes[branch - 1 + Child(x, y, z, level)];
+        }
+        link = -slot - 2;
         CachePutChunk(chunkX, chunkY, chunkZ, chunk);
         _revision++;
         return true;
