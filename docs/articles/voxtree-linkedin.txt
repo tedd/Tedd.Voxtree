@@ -1,0 +1,58 @@
+Building Tedd.Voxtree with Sol: The Research Behind Efficient Voxel Storage
+
+The most consequential performance gains in Tedd.Voxtree came from avoiding work: representing uniform space once, processing entire regions, and leaving untouched channels encoded.
+
+During its recent development, I worked with Sol, my AI coding and research collaborator, to modernize the library's architecture and investigate its performance. The work combined data representation, memory ownership, spatial algorithms, runtime behavior, and controlled experiments.
+
+Tedd.Voxtree is a C# library for compact voxel storage, spatial queries, and streamed chunk worlds. It provides a foundation for applications working with terrain, volumetric data, and spatially structured attributes.
+
+A voxel world presents several competing demands. Large regions may contain identical values. Other regions may be almost random. Some chunks are read repeatedly; others receive a handful of edits or undergo intensive modification. The representation has to accommodate those differences.
+
+We addressed that through several complementary designs.
+
+Uniform regions collapse into compact octree leaves. Mixed regions retain hierarchical structure. When a tree would occupy more space than a dense representation, the encoder selects a dense payload. Applications can store attributes in independent channels, allowing each channel to compress according to its own spatial pattern.
+
+Memory ownership is explicit. The owned tree retains a contiguous encoded byte array. Span-based views operate directly over caller-owned memory. Successful caller-buffer builds and span-based lookups allocate no managed heap memory after buffers have been provisioned. That reduces transient allocation while giving the application control over storage lifetime.
+
+Spatial queries exploit the representation. An area count can skip disjoint branches and count a homogeneous region in bulk. Regional extraction can fill contiguous intervals instead of repeating root-to-leaf lookups for every voxel. Morton order makes aligned spatial blocks contiguous in memory, supporting those bulk operations.
+
+Editing required a different strategy. Expanding every channel of a chunk for a few changed voxels is expensive. Deferred editors retain sparse point edits over an immutable source. When an overlay reaches capacity, the retained implementation can materialize affected channels independently. Untouched channels remain compressed. Intensive editing can use dense Morton storage and encode once at publication.
+
+The benchmark archive gives concrete examples of what these decisions achieved:
+
+• Sparse owned construction allocated 9,480 bytes versus 190,880 bytes in the archived implementation—approximately 95% less managed allocation for the measured 32³ dataset. The owned build was slower in that comparison; allocation and latency are separate objectives.
+
+• Extracting a 32³ terrain block into Morton order took 51.75 microseconds versus 514.15 microseconds for the equivalent point-query loop—approximately 9.9 times faster in the recorded .NET 10 run.
+
+• In a source-matched terrain overflow case at sparse capacity 256, channel-local promotion reduced median edit time from 366.013 to 34.482 microseconds, a 90.6% reduction. Matched ordinary 20-write edit medians changed by less than 1%.
+
+These are results for specified synthetic workloads on an AMD Ryzen 9 5950X running Windows 11 and .NET 10. They compare different operations and baselines. Short screening runs and longer confirmation runs are identified in the reports. They do not establish application frame rates, storage-I/O throughput, or universal superiority across hardware.
+
+The rejected experiments were equally instructive.
+
+Custom SIMD lookup code did not demonstrate a reliable integrated advantage over the runtime's Span.IndexOf implementation. Removing bounds checks through reference arithmetic did not consistently improve throughput. A pooled index accelerated large overlays but regressed some small editing sessions and increased allocation. We removed it.
+
+That discipline mattered. A faster isolated kernel can make the complete operation slower once initialization, ownership, maintenance, and publication costs are included.
+
+Our process began with a hypothesis, a defined workload, and a regression budget. We checked candidate results against dense data, inspected generated machine code when the mechanism warranted it, and compared allocation alongside elapsed time. The research archive preserves source identities, raw measurements, rejected candidates, and unresolved questions.
+
+Sol helped formulate hypotheses, inspect code paths, develop alternatives, and interpret the evidence. I supplied application priorities, constraints, and engineering judgment. Benchmark results and correctness checks determined which changes survived.
+
+The resulting library combines compact immutable snapshots, reusable caller memory, exact-width generic values, selective channel rebuilding, and chunk residency management. These capabilities let applications choose representations that fit their access patterns and defer expensive work until it is necessary.
+
+The principle I would carry into another optimization project is straightforward: make the workload explicit, measure the complete cost, and retain complexity only when the evidence justifies it.
+
+Project: https://github.com/tedd/Tedd.Voxtree
+
+#DotNet #CSharp #PerformanceEngineering #Voxel #AI
+
+Cover caption: Conceptual illustration of adaptive voxel storage, spatial queries, independent attribute channels, and streamed chunks.
+
+Evidence checked for this article:
+- src/Tedd.Voxtree.Benchmark/BENCHMARKS.md
+- src/Tedd.Voxtree.Benchmark/Results/2026-09-05-bulk/README.md
+- src/Tedd.Voxtree.Benchmark/Results/2026-09-16-bounds/README.md
+- src/Tedd.Voxtree.Benchmark/Results/2026-09-20-deferred-writes/README.md
+- Research/2026-09-29 deferred sparse edit capacity and storage-1/hypotheses.md
+- Research/2026-09-29 deferred sparse edit capacity and storage-1/report-data.json
+

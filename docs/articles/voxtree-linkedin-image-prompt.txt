@@ -1,0 +1,53 @@
+Generator: built-in image_gen
+
+Latest edit prompt
+
+Use case: text-localization
+Asset type: existing landscape LinkedIn article cover.
+Edit target: the provided light Tedd.Voxtree cover.
+Change only these two text additions:
+1. At the top-left corner, add the exact text "Algorithms with Sol".
+2. At the lower-right corner, add the exact text "github.com/tedd/Tedd.Voxtree".
+Both captions must be small, restrained medium gray (#61747b), regular-weight clean sans-serif resembling DM Sans, with consistent font size. They should be legible at full resolution but distinctly subordinate to the large title and subtitle. Give them comfortable edge margins of roughly 32 pixels at the existing resolution. Align the first caption left and the second caption right. Place them on the existing clear light background, without a box, badge, border, shadow or glow.
+Preserve every other aspect of the image: exact existing title "Tedd.Voxtree", exact existing subtitle "Compact voxel storage. Streamed worlds.", composition, terrain, geometry, channels, query highlight, mint-white palette, lighting and aspect ratio. Do not redraw or restyle the scene. No additional changes or text.
+Caption spelling and capitalization must be verbatim.
+
+Previous edit prompt
+
+Use case: style-transfer
+Asset type: landscape LinkedIn article cover.
+Edit target: the provided Tedd.Voxtree cover illustration.
+Primary request: Restyle this cover to match the light visual design of the project's GitHub Pages website. Preserve the landscape composition, voxel terrain cutaway, adaptive octree geometry, spatial-query box, distant streamed chunks, three independent channel cubes, exact title, and exact subtitle. Change the palette, backdrop, typography color and lighting.
+
+Reference design from the site's actual CSS:
+Canvas #f7faf9; white panels #ffffff; pale mint surfaces #eef5f3 and #dff4f0; thin subdued rules #d6e3df; primary teal #087f78 and darker teal #075f5c; headline ink #13282f; secondary text #61747b; restrained burnt-orange accent #b65e28.
+The site uses Space Grotesk for display typography and DM Sans for body typography, generous whitespace, pale technical grids, thin borders and gentle shadows.
+
+Requested styling:
+Replace the dark navy backdrop throughout with a bright white-to-pale-mint studio gradient. Keep it clearly light, airy and spacious with subtle pale teal grid geometry.
+Render the title in dark ink #13282f and the subtitle in teal #087f78, with crisp typography inspired by Space Grotesk and DM Sans.
+Use daylight studio illumination with gentle contact shadows and matte, clean voxel surfaces. Brighten the stone and cavern cutaway so its geometry is legible on the light canvas.
+Recolor the adaptive wireframes and the translucent query box with muted teal; use restrained burnt orange for selected voxels. Keep the distant chunk outlines very faint pale teal so the central terrain remains dominant.
+The terrain's greenery, earth and water should remain natural but more restrained, compatible with a mint-and-teal website palette.
+Remove dramatic dark atmosphere, neon glow, intense black shadows and luminous amber cavern lighting. Replace any cavern glow with soft ambient light without changing its structure.
+
+Text (verbatim): "Tedd.Voxtree"
+Subtitle (verbatim): "Compact voxel storage. Streamed worlds."
+Constraints: preserve exact text, the approximate 2:1 landscape aspect ratio and existing scene arrangement. Retain solid cubic voxels, the adaptive octree concept, independent channel cubes and the query highlight. No additional labels, numerical claims, logos, people, robots or watermark. This should look like a polished cover belonging to the existing light GitHub Pages site.
+
+Original generation prompt
+
+
+Use case: scientific-educational
+Asset type: polished landscape cover illustration for a LinkedIn engineering article, approximately 2:1 aspect ratio.
+Primary request: Illustrate the capabilities of Tedd.Voxtree, a C# library for compact voxel storage, spatial queries, independent attribute channels, and streamed chunk worlds.
+Scene: A compelling isometric cutaway of a voxel landscape floating against a restrained deep navy studio background. The terrain has stepped hills, a small water surface, and visible underground layers and a cavern, all built from precise cubic voxels. This is a conceptual illustration of stored data, not a screenshot.
+Subject and visual explanation: The central terrain chunk is solid and crisply detailed at boundaries. One exposed section transitions to an adaptive octree wireframe with nested axis-aligned cubes: large cubes in homogeneous regions, smaller cubes near terrain boundaries. Adjacent world chunks continue in a faint wireframe grid and fade into the distance to suggest selective residency. A small transparent cyan rectangular query volume intersects the terrain, highlighting a few matching voxels in amber. Near the opposite edge, three separated, translucent copies of the same small chunk suggest independently stored material, orientation and fluid attributes. Keep these explanatory elements integrated into one coherent scene, with terrain as the dominant subject.
+Style/medium: premium technical editorial illustration, precise 3D isometric render, clean geometric surfaces, subtle realistic illumination, restrained visual hierarchy, high contrast, mature engineering aesthetic.
+Color palette: navy backdrop, slate stone and warm earth terrain, muted green surface, cyan water and wireframes, limited amber query highlights.
+Composition: wide landscape; generous margins; a clear uncluttered title area along the top, landscape centered in the lower two-thirds. Legible at LinkedIn feed thumbnail scale.
+Text (verbatim): "Tedd.Voxtree"
+Smaller subtitle (verbatim): "Compact voxel storage. Streamed worlds."
+Typography: impeccable simple sans-serif, large white title, subtle pale cyan subtitle, exactly this text only.
+Constraints: cubic voxels and subdivision geometry must be consistent; depict storage and querying conceptually, not an application UI. No unsupported numerical performance claims, no benchmark charts, no invented features, no humans or robots, no code fragments, no logos other than the textual library name, no watermark. Avoid excessive glows, cyberpunk clutter, scattered icons, busy labels, and tiny illegible text.
+
