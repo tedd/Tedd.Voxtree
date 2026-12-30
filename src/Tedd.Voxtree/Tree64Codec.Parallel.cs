@@ -469,6 +469,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public int DstLength;
         public int TaskCount;
         public int Levels;
+        public int LeafOffset;
         public int ValuesOffset;
         public int BytesWritten;
         public byte AllocateOwned;
@@ -513,7 +514,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         var taskIds = slab.TaskIds;
         var taskNodeOffs = slab.TaskNodeOffs;
         var taskValOffs = slab.TaskValOffs;
-        bool copyNodes = fin.IsV2 == 0;
+        byte isV2 = fin.IsV2;
+        int leafOffset = fin.LeafOffset;
         int valuesOffset = fin.ValuesOffset;
 
         for (int ti = 0; ti < tc; ti++)
@@ -521,7 +523,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int task = taskIds[ti];
             ref readonly var tm = ref meta[task];
 
-            if (copyNodes)
+            if (isV2 == 0)
             {
                 int nc = tm.NodeCount;
                 if (nc > 0)
@@ -550,6 +552,35 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, off + 8), lm);
                         Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, off + 16), cm != 0UL ? fc + nb : 0u);
                         Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, off + 20), lm != 0UL ? fv + vb : 0u);
+                    }
+                }
+            }
+            else if (isV2 == 2)
+            {
+                int nc = tm.NodeCount;
+                if (nc > 0)
+                {
+                    uint lb = taskNodeBase[task];
+                    uint vb = taskValBase[task];
+                    int nOff = taskNodeOffs[ti];
+                    Tree64Node[] srcArr = nOff < 0 ? slab.OverflowNodes[ti]! : slab.Nodes;
+                    int srcStart = nOff < 0 ? 0 : nOff;
+#if NET10_0_OR_GREATER
+                    ref Tree64Node sRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(srcArr), (nuint)(uint)srcStart);
+#else
+                    ref Tree64Node sRef = ref srcArr[srcStart];
+#endif
+                    ref byte sByte = ref Unsafe.As<Tree64Node, byte>(ref sRef);
+                    ref byte dByte = ref Unsafe.Add(ref encRef, (nuint)(uint)leafOffset + ((nuint)lb << 4));
+                    nuint nodeBytes = (nuint)(uint)nc * Tree64Node.ByteSize;
+                    nuint dOff = 0;
+                    for (nuint sOff = 0; sOff < nodeBytes; sOff += Tree64Node.ByteSize, dOff += Tree64LeafNodeV2.ByteSize)
+                    {
+                        ulong lm = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref sByte, sOff + 8));
+                        uint fv = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sByte, sOff + 20));
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, dOff), lm);
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, dOff + 8), lm != 0UL ? fv + vb : 0u);
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dByte, dOff + 12), (uint)Tree64BitOps.PopCount(lm));
                     }
                 }
             }
@@ -705,6 +736,71 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
         if (Tree64Codec.CurrentTargetFormatVersion == Tree64FormatVersion.V2)
         {
+            // Zero-BFS direct parallel Phase 2 Format v2 fast path for levels == 6 (ALG-07/MEM-03/PAR-05):
+            // Root (1) + rootChildren (<=64) are ALL internal nodes; every worker slab node is a shift==0 leaf in exact BFS order!
+            if (levels == 6 && BitConverter.IsLittleEndian)
+            {
+                int internalCount = 1 + rootChildCount;
+                int leafCount = runningNodes - internalCount;
+                int totalBytesV2 = ComputeTreeV2ByteLength(internalCount, leafCount, runningValues, out int leafOffsetV2, out int valuesOffsetV2);
+
+                Span<byte> encV2;
+                if (allocateOwned)
+                {
+                    ctx.OwnedResult = AllocatePacketBytes(totalBytesV2);
+                    encV2 = ctx.OwnedResult;
+                }
+                else
+                {
+                    if (fin.DstLength < totalBytesV2)
+                    {
+                        fin.ResultOk = 0;
+                        return false;
+                    }
+                    encV2 = new Span<byte>(fin.DstPtr, totalBytesV2);
+                }
+
+                Tree64Codec.WriteHeaderV2(encV2, VoxelType<T>.SizeCode, levels, Tree64StorageKind.Tree,
+                    (uint)internalCount, (uint)leafCount, (uint)leafOffsetV2, (uint)runningValues, (uint)valuesOffsetV2);
+
+                ref byte intBase = ref Unsafe.Add(ref MemoryMarshal.GetReference(encV2), Tree64Codec.HeaderSizeV2);
+                var rootIntV2 = new Tree64InternalNodeV2(rootSubMask, rootLeafMask, rootChildCount > 0 ? 1u : 0u, 0u);
+                Unsafe.WriteUnaligned(ref intBase, rootIntV2);
+
+                uint intCntU = (uint)internalCount;
+                for (int i = 0; i < rootChildCount; i++)
+                {
+                    Tree64Node rc = rootChildren[i];
+                    uint lFirst = rc.ChildMask != 0UL ? rc.FirstChildIndex - intCntU : 0u;
+                    var intV2 = new Tree64InternalNodeV2(rc.ChildMask, rc.LeafMask, lFirst, rc.FirstValueIndex);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref intBase, (nuint)(uint)(i + 1) << 5), intV2);
+                }
+
+                for (int a = 0; a < activeCount; a++)
+                    taskNodeBase[activeTasks[a]] -= intCntU;
+
+                int rawLeafEndV2 = leafOffsetV2 + leafCount * Tree64LeafNodeV2.ByteSize;
+                if (valuesOffsetV2 > rawLeafEndV2)
+                    encV2.Slice(rawLeafEndV2, valuesOffsetV2 - rawLeafEndV2).Clear();
+
+                if (rootLeafCount > 0)
+                {
+                    MemoryMarshal.AsBytes(rootLeafValues.Slice(0, rootLeafCount))
+                        .CopyTo(encV2.Slice(valuesOffsetV2));
+                }
+
+                int rawValEndV2 = valuesOffsetV2 + runningValues * ValueSize;
+                if (totalBytesV2 > rawValEndV2)
+                    encV2.Slice(rawValEndV2, totalBytesV2 - rawValEndV2).Clear();
+
+                fin.LeafOffset = leafOffsetV2;
+                fin.ValuesOffset = valuesOffsetV2;
+                fin.BytesWritten = totalBytesV2;
+                fin.IsV2 = 2;
+                fin.ResultOk = 1;
+                return activeCount > 0;
+            }
+
             Tree64Node[] stitched = ArrayPool<Tree64Node>.Shared.Rent(runningNodes);
             try
             {
