@@ -1288,4 +1288,244 @@ public sealed class Tree64PublicApiTests
         badIntRes[32 + 28] = 1;
         Assert.False(new Tree64Span(badIntRes).IsWellFormed());
     }
+
+    private struct SphereBatchSampler<T> : ITree64Sampler<T>, ITree64BatchSampler<T>
+        where T : unmanaged
+    {
+        public float CenterX, CenterY, CenterZ, Radius;
+        public T InsideMaterial;
+        public bool ForceLeafMixed;
+
+        public Tree64SubcubeClassification TryClassifySubcube(int x, int y, int z, int shift, out T uniformValue)
+        {
+            float half = (1 << shift) * 0.5f;
+            float diag = half * MathF.Sqrt(3f);
+            float dx = (x + half) - CenterX;
+            float dy = (y + half) - CenterY;
+            float dz = (z + half) - CenterZ;
+            float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+
+            if (dist - diag > Radius)
+            {
+                uniformValue = default;
+                return Tree64SubcubeClassification.Empty;
+            }
+            if (dist + diag <= Radius)
+            {
+                uniformValue = InsideMaterial;
+                return Tree64SubcubeClassification.Uniform;
+            }
+            uniformValue = default;
+            return Tree64SubcubeClassification.Mixed;
+        }
+
+        public void ClassifyNode(
+            int parentX, int parentY, int parentZ, int childShift, ulong activeSlotsMask,
+            out ulong subdivideMask, out ulong leafMask, Span<T> slotValues)
+        {
+            subdivideMask = 0;
+            leafMask = 0;
+            int step = 1 << childShift;
+            float half = step * 0.5f;
+            float diag = half * MathF.Sqrt(3f);
+            ulong rem = activeSlotsMask;
+            while (rem != 0UL)
+            {
+                int b = BitOperations.TrailingZeroCount(rem);
+                rem &= rem - 1UL;
+                float cx = parentX + ((b >> 4) & 3) * step + half;
+                float cy = parentY + ((b >> 2) & 3) * step + half;
+                float cz = parentZ + (b & 3) * step + half;
+                float dx = cx - CenterX, dy = cy - CenterY, dz = cz - CenterZ;
+                float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist - diag > Radius) continue;
+                if (dist + diag <= Radius)
+                {
+                    leafMask |= 1UL << b;
+                    slotValues[b] = InsideMaterial;
+                    continue;
+                }
+                if (childShift == 0)
+                {
+                    if (dist <= Radius)
+                    {
+                        leafMask |= 1UL << b;
+                        slotValues[b] = InsideMaterial;
+                    }
+                    continue;
+                }
+                subdivideMask |= 1UL << b;
+            }
+        }
+
+        public void ClassifyInternalNode(
+            int parentX, int parentY, int parentZ, int childShift, ulong activeSlotsMask,
+            out ulong subdivideMask, out ulong leafMask, Span<T> slotValues) =>
+            ClassifyNode(parentX, parentY, parentZ, childShift, activeSlotsMask, out subdivideMask, out leafMask, slotValues);
+
+        public Tree64SubcubeClassification FillLeafBrick4x4x4(
+            int baseX, int baseY, int baseZ, Span<T> brick64, out T uniformValue)
+        {
+            if (!ForceLeafMixed)
+            {
+                var coarse = TryClassifySubcube(baseX, baseY, baseZ, 2, out uniformValue);
+                if (coarse != Tree64SubcubeClassification.Mixed)
+                    return coarse;
+            }
+            uniformValue = default;
+            float rSq = Radius * Radius;
+            for (int lx = 0; lx < 4; lx++)
+            {
+                float dx = (baseX + lx + 0.5f) - CenterX;
+                float dx2 = dx * dx;
+                for (int ly = 0; ly < 4; ly++)
+                {
+                    float dy = (baseY + ly + 0.5f) - CenterY;
+                    float dx2y2 = dx2 + dy * dy;
+                    int baseSlot = (lx << 4) | (ly << 2);
+                    for (int lz = 0; lz < 4; lz++)
+                    {
+                        float dz = (baseZ + lz + 0.5f) - CenterZ;
+                        brick64[baseSlot | lz] = (dx2y2 + dz * dz <= rSq) ? InsideMaterial : default;
+                    }
+                }
+            }
+            return Tree64SubcubeClassification.Mixed;
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void BatchSampler_MatchesScalarSamplerAcrossAllLevelsAndFormats(int levels)
+    {
+        int side = 1 << levels;
+        int count = side * side * side;
+        var sampler = new SphereBatchSampler<ushort>
+        {
+            CenterX = side * 0.5f,
+            CenterY = side * 0.5f,
+            CenterZ = side * 0.5f,
+            Radius = MathF.Max(0.75f, side * 0.37f),
+            InsideMaterial = 42,
+            ForceLeafMixed = false
+        };
+
+        var refTree = new Tree64<ushort>(levels);
+        refTree.BuildTopDown(ref sampler);
+        var refDense = new ushort[count];
+        refTree.CopyTo(refDense);
+
+        // Sequential V1 & V2
+        var seqV1 = new Tree64<ushort>(levels); seqV1.BuildTopDownBatch(ref sampler);
+        var seqV2 = new Tree64<ushort>(levels); seqV2.BuildTopDownBatch(ref sampler, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V1, seqV1.EncodingVersion);
+        Assert.Equal(Tree64FormatVersion.V2, seqV2.EncodingVersion);
+        Assert.True(seqV1.AsSpan().IsWellFormed());
+        Assert.True(seqV2.AsSpan().IsWellFormed());
+
+        var d1 = new ushort[count]; seqV1.CopyTo(d1); Assert.Equal(refDense, d1);
+        var d2 = new ushort[count]; seqV2.CopyTo(d2); Assert.Equal(refDense, d2);
+
+        // Parallel V1 & V2 (value + factory)
+        var parV1 = new Tree64<ushort>(levels); parV1.BuildTopDownBatchParallel(sampler);
+        var parV2 = new Tree64<ushort>(levels); parV2.BuildTopDownBatchParallel(() => sampler, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64FormatVersion.V1, parV1.EncodingVersion);
+        Assert.Equal(Tree64FormatVersion.V2, parV2.EncodingVersion);
+        Assert.True(parV1.AsSpan().IsWellFormed());
+        Assert.True(parV2.AsSpan().IsWellFormed());
+
+        var dp1 = new ushort[count]; parV1.CopyTo(dp1); Assert.Equal(refDense, dp1);
+        var dp2 = new ushort[count]; parV2.CopyTo(dp2); Assert.Equal(refDense, dp2);
+
+        // TryBuildTopDownBatch & TryBuildTopDownBatchParallel (byte + uint spans, undersized false)
+        var buf = new byte[Math.Max(seqV1.EncodedLength, seqV2.EncodedLength) + 1024];
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatch(levels, ref sampler, buf, out int wSeq1));
+        Assert.True(new Tree64Span<ushort>(buf.AsSpan(0, wSeq1)).IsWellFormed());
+        new Tree64Span<ushort>(buf.AsSpan(0, wSeq1)).CopyTo(d1);
+        Assert.Equal(refDense, d1);
+
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatchParallel(levels, sampler, buf, out int wPar2, Tree64BuildOptions.FormatV2));
+        Assert.Equal(Tree64FormatVersion.V2, new Tree64Span<ushort>(buf.AsSpan(0, wPar2)).EncodingVersion);
+        Assert.True(new Tree64Span<ushort>(buf.AsSpan(0, wPar2)).IsWellFormed());
+        new Tree64Span<ushort>(buf.AsSpan(0, wPar2)).CopyTo(d2);
+        Assert.Equal(refDense, d2);
+
+        var wordBuf = new uint[(buf.Length + 3) / 4];
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatch(levels, ref sampler, wordBuf.AsSpan(), out int ww1, Tree64BuildOptions.FormatV2));
+        Assert.True(new Tree64Span<ushort>(MemoryMarshal.AsBytes(wordBuf.AsSpan(0, ww1))).IsWellFormed());
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatchParallel(levels, () => sampler, wordBuf.AsSpan(), out int ww2, Tree64BuildOptions.FormatV2));
+        Assert.True(new Tree64Span<ushort>(MemoryMarshal.AsBytes(wordBuf.AsSpan(0, ww2))).IsWellFormed());
+
+        // Undersized destination must return false
+        Assert.False(Tree64<ushort>.TryBuildTopDownBatch(levels, ref sampler, buf.AsSpan(0, 8), out int wSmall));
+        Assert.Equal(0, wSmall);
+        Assert.False(Tree64<ushort>.TryBuildTopDownBatchParallel(levels, sampler, buf.AsSpan(0, 8), out int wSmallPar, Tree64BuildOptions.FormatV2));
+        Assert.Equal(0, wSmallPar);
+
+        // ForceLeafMixed: verify BuildBrick4x4x4Leaf collapses empty & uniform bricks automatically
+        var forcedSampler = sampler;
+        forcedSampler.ForceLeafMixed = true;
+        var forced = new Tree64<ushort>(levels);
+        forced.BuildTopDownBatchParallel(forcedSampler, Tree64BuildOptions.FormatV2);
+        Assert.True(forced.AsSpan().IsWellFormed());
+        forced.CopyTo(d2);
+        Assert.Equal(refDense, d2);
+    }
+
+    [Fact]
+    public void BatchSampler_ByteUIntEmptyUniformAndZeroSteadyStateAlloc()
+    {
+        // Byte & UInt (including non-generic Tree64 overloads)
+        var byteSampler = new SphereBatchSampler<byte>
+        {
+            CenterX = 8f, CenterY = 8f, CenterZ = 8f, Radius = 5.5f, InsideMaterial = 7
+        };
+        var tb = new Tree64<byte>(4); tb.BuildTopDownBatchParallel(byteSampler, Tree64BuildOptions.FormatV2);
+        var tbRef = new Tree64<byte>(4); tbRef.BuildTopDown(ref byteSampler);
+        var bOut = new byte[4096]; var bRef = new byte[4096];
+        tb.CopyTo(bOut); tbRef.CopyTo(bRef);
+        Assert.Equal(bRef, bOut);
+
+        var u32Sampler = new SphereBatchSampler<uint>
+        {
+            CenterX = 32f, CenterY = 32f, CenterZ = 32f, Radius = 21.5f, InsideMaterial = 0x12345678u
+        };
+        var tu = new Tree64(6); tu.BuildTopDownBatchParallel(u32Sampler, Tree64BuildOptions.FormatV2);
+        var tuRef = new Tree64(6); tuRef.BuildTopDown(ref u32Sampler);
+        Assert.Equal(Tree64FormatVersion.V2, tu.EncodingVersion);
+        Assert.True(tu.AsSpan().IsWellFormed());
+        var uOut = new uint[64 * 64 * 64]; var uRef = new uint[64 * 64 * 64];
+        tu.CopyTo(uOut); tuRef.CopyTo(uRef);
+        Assert.Equal(uRef, uOut);
+
+        // Empty & Uniform roots
+        var emptySampler = new SphereBatchSampler<uint> { CenterX = -100f, CenterY = -100f, CenterZ = -100f, Radius = 1f, InsideMaterial = 9u };
+        var te = new Tree64(6); te.BuildTopDownBatchParallel(emptySampler, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64StorageKind.Empty, te.AsSpan().StorageKind);
+        Assert.True(te.AsSpan().IsWellFormed());
+
+        var unifSampler = new SphereBatchSampler<uint> { CenterX = 32f, CenterY = 32f, CenterZ = 32f, Radius = 200f, InsideMaterial = 99u };
+        var tun = new Tree64(6); tun.BuildTopDownBatchParallel(unifSampler, Tree64BuildOptions.FormatV2);
+        Assert.Equal(Tree64StorageKind.Uniform, tun.AsSpan().StorageKind);
+        Assert.Equal(99u, tun.Get(12, 34, 56));
+        Assert.True(tun.AsSpan().IsWellFormed());
+
+        // Zero steady-state allocation on sequential TryBuildTopDownBatch
+        var s16 = new SphereBatchSampler<ushort> { CenterX = 32f, CenterY = 32f, CenterZ = 32f, Radius = 24f, InsideMaterial = 11 };
+        var dst = new byte[512 * 1024];
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatch(6, ref s16, dst, out _));
+        Assert.True(Tree64<ushort>.TryBuildTopDownBatch(6, ref s16, dst, out _));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        bool ok = Tree64<ushort>.TryBuildTopDownBatch(6, ref s16, dst, out int written);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(ok);
+        Assert.True(written > 0);
+        Assert.Equal(0L, after - before);
+    }
 }

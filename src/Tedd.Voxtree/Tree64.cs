@@ -486,6 +486,33 @@ public sealed class Tree64<T> where T : unmanaged
     }
 
     /// <summary>
+    /// Builds this 64-tree top-down using an <see cref="ITree64BatchSampler{T}"/> that evaluates full <c>4x4x4</c>
+    /// leaf bricks in contiguous SIMD batches directly into the codec's AVX2 leaf compressor.
+    /// </summary>
+    public void BuildTopDownBatch<TSampler>(ref TSampler sampler, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T> =>
+        PublishEncoded(Tree64Codec<T>.BuildTopDownBatchOwned(_levels, ref sampler, options));
+
+    /// <summary>
+    /// Builds this 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> with value-isolated
+    /// per-worker sampler copies and zero-BFS Format v1/v2 emission.
+    /// </summary>
+    public void BuildTopDownBatchParallel<TSampler>(TSampler sampler, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T> =>
+        PublishEncoded(Tree64Codec<T>.BuildTopDownBatchParallelOwned(_levels, sampler, factory: null, options));
+
+    /// <summary>
+    /// Builds this 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> created per task via
+    /// <paramref name="samplerFactory"/>.
+    /// </summary>
+    public void BuildTopDownBatchParallel<TSampler>(Func<TSampler> samplerFactory, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T>
+    {
+        if (samplerFactory is null) throw new ArgumentNullException(nameof(samplerFactory));
+        PublishEncoded(Tree64Codec<T>.BuildTopDownBatchParallelOwned(_levels, default, samplerFactory, options));
+    }
+
+    /// <summary>
     /// Encodes a 64-tree top-down directly into caller-owned memory without allocating a result array.
     /// </summary>
     public static bool TryBuildTopDown<TSampler>(
@@ -625,6 +652,82 @@ public sealed class Tree64<T> where T : unmanaged
     {
         if (samplerFactory is null) throw new ArgumentNullException(nameof(samplerFactory));
         bool ok = Tree64Codec<T>.TryBuildTopDownFastParallel(levels, default, samplerFactory, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Encodes a 64-tree top-down using an <see cref="ITree64BatchSampler{T}"/> directly into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatch<TSampler>(
+        int levels,
+        ref TSampler sampler,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T> =>
+        Tree64Codec<T>.TryBuildTopDownBatch(levels, ref sampler, destination, out bytesWritten, options);
+
+    /// <summary>Encodes a 64-tree top-down using an <see cref="ITree64BatchSampler{T}"/> directly into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatch<TSampler>(
+        int levels,
+        ref TSampler sampler,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T>
+    {
+        bool ok = Tree64Codec<T>.TryBuildTopDownBatch(levels, ref sampler, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, options);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Encodes a 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(
+        int levels,
+        TSampler sampler,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T> =>
+        Tree64Codec<T>.TryBuildTopDownBatchParallel(levels, sampler, factory: null, destination, out bytesWritten, options);
+
+    /// <summary>Encodes a 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(
+        int levels,
+        TSampler sampler,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T>
+    {
+        bool ok = Tree64Codec<T>.TryBuildTopDownBatchParallel(levels, sampler, factory: null, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, options);
+        wordsWritten = bytesWritten >> 2;
+        return ok;
+    }
+
+    /// <summary>Encodes a 64-tree top-down in parallel using per-task <see cref="ITree64BatchSampler{T}"/> instances into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(
+        int levels,
+        Func<TSampler> samplerFactory,
+        Span<byte> destination,
+        out int bytesWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T>
+    {
+        if (samplerFactory is null) throw new ArgumentNullException(nameof(samplerFactory));
+        return Tree64Codec<T>.TryBuildTopDownBatchParallel(levels, default, samplerFactory, destination, out bytesWritten, options);
+    }
+
+    /// <summary>Encodes a 64-tree top-down in parallel using per-task <see cref="ITree64BatchSampler{T}"/> instances into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(
+        int levels,
+        Func<TSampler> samplerFactory,
+        Span<uint> destinationWords,
+        out int wordsWritten,
+        Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<T>
+    {
+        if (samplerFactory is null) throw new ArgumentNullException(nameof(samplerFactory));
+        bool ok = Tree64Codec<T>.TryBuildTopDownBatchParallel(levels, default, samplerFactory, MemoryMarshal.AsBytes(destinationWords), out int bytesWritten, options);
         wordsWritten = bytesWritten >> 2;
         return ok;
     }
@@ -1110,6 +1213,36 @@ public sealed class Tree64
         where TSampler : struct, ITree64FastSampler<uint> =>
         Tree64<uint>.TryBuildTopDownFastParallel(levels, samplerFactory, destinationWords, out wordsWritten);
 
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down using an <see cref="ITree64BatchSampler{T}"/> into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatch<TSampler>(int levels, ref TSampler sampler, Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatch(levels, ref sampler, destination, out bytesWritten, options);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down using an <see cref="ITree64BatchSampler{T}"/> into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatch<TSampler>(int levels, ref TSampler sampler, Span<uint> destinationWords, out int wordsWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatch(levels, ref sampler, destinationWords, out wordsWritten, options);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(int levels, TSampler sampler, Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatchParallel(levels, sampler, destination, out bytesWritten, options);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down in parallel using an <see cref="ITree64BatchSampler{T}"/> into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(int levels, TSampler sampler, Span<uint> destinationWords, out int wordsWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatchParallel(levels, sampler, destinationWords, out wordsWritten, options);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down in parallel using per-task <see cref="ITree64BatchSampler{T}"/> instances into caller-owned bytes.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(int levels, Func<TSampler> samplerFactory, Span<byte> destination, out int bytesWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatchParallel(levels, samplerFactory, destination, out bytesWritten, options);
+
+    /// <summary>Encodes a <see cref="uint"/> 64-tree top-down in parallel using per-task <see cref="ITree64BatchSampler{T}"/> instances into a caller-owned 32-bit word buffer.</summary>
+    public static bool TryBuildTopDownBatchParallel<TSampler>(int levels, Func<TSampler> samplerFactory, Span<uint> destinationWords, out int wordsWritten, Tree64BuildOptions options = default)
+        where TSampler : struct, ITree64BatchSampler<uint> =>
+        Tree64<uint>.TryBuildTopDownBatchParallel(levels, samplerFactory, destinationWords, out wordsWritten, options);
+
     /// <summary>Gets the upper-bound byte capacity required for any <see cref="Tree64"/> at the given depth.</summary>
     public static int GetMaximumSize(int levels) => Tree64<uint>.GetMaximumSize(levels);
 
@@ -1175,6 +1308,15 @@ public sealed class Tree64
     /// <summary>Builds top-down in parallel using per-task <see cref="ITree64FastSampler{T}"/> instances.</summary>
     public void BuildTopDownFastParallel<TSampler>(Func<TSampler> samplerFactory) where TSampler : struct, ITree64FastSampler<uint> =>
         _inner.BuildTopDownFastParallel(samplerFactory);
+    /// <summary>Builds top-down using a batched SIMD <see cref="ITree64BatchSampler{T}"/>.</summary>
+    public void BuildTopDownBatch<TSampler>(ref TSampler sampler, Tree64BuildOptions options = default) where TSampler : struct, ITree64BatchSampler<uint> =>
+        _inner.BuildTopDownBatch(ref sampler, options);
+    /// <summary>Builds top-down in parallel using a batched SIMD <see cref="ITree64BatchSampler{T}"/>.</summary>
+    public void BuildTopDownBatchParallel<TSampler>(TSampler sampler, Tree64BuildOptions options = default) where TSampler : struct, ITree64BatchSampler<uint> =>
+        _inner.BuildTopDownBatchParallel(sampler, options);
+    /// <summary>Builds top-down in parallel using per-task <see cref="ITree64BatchSampler{T}"/> instances.</summary>
+    public void BuildTopDownBatchParallel<TSampler>(Func<TSampler> samplerFactory, Tree64BuildOptions options = default) where TSampler : struct, ITree64BatchSampler<uint> =>
+        _inner.BuildTopDownBatchParallel(samplerFactory, options);
     /// <summary>Gets the voxel value at <c>(x, y, z)</c>.</summary>
     public uint this[int x, int y, int z] => _inner[x, y, z];
     /// <summary>Gets the voxel value at <c>(x, y, z)</c>.</summary>

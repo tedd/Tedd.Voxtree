@@ -328,6 +328,61 @@ public interface ITree64FastSampler<T> where T : unmanaged
 }
 
 /// <summary>
+/// Batched SIMD-friendly procedural classifier for <see cref="Tree64{T}"/> that combines O(1) coarse sub-cube pruning,
+/// internal-node child classification, and contiguous <c>4x4x4</c> leaf brick evaluation so callers can evaluate all
+/// 64 leaf voxels in straight-line SIMD (<c>Vector256&lt;T&gt;</c> /
+/// <c>Vector512&lt;T&gt;</c>) with zero per-voxel bitmask scatter or branching.
+/// </summary>
+/// <typeparam name="T">Unmanaged voxel value type of size 1, 2, 4, 8, or 16 bytes.</typeparam>
+public interface ITree64BatchSampler<T> where T : unmanaged
+{
+    /// <summary>
+    /// Attempts to classify an entire <c>(1 &lt;&lt; shift)^3</c> sub-cube rooted at <c>(x, y, z)</c>
+    /// before inspecting its <c>4x4x4</c> child grid.
+    /// </summary>
+    Tree64SubcubeClassification TryClassifySubcube(int x, int y, int z, int shift, out T uniformValue);
+
+    /// <summary>
+    /// Classifies the active <c>4x4x4</c> (or <c>2x2x2</c> at an odd-depth root) children of an internal node
+    /// (<c>childShift &gt;= 2</c>) rooted at <c>(parentX, parentY, parentZ)</c>.
+    /// </summary>
+    /// <param name="parentX">Base X voxel coordinate of the parent node.</param>
+    /// <param name="parentY">Base Y voxel coordinate of the parent node.</param>
+    /// <param name="parentZ">Base Z voxel coordinate of the parent node.</param>
+    /// <param name="childShift">Bit-shift of each child sub-cube (<c>&gt;= 2</c>; <c>childSide = 1 &lt;&lt; childShift</c>).</param>
+    /// <param name="activeSlotsMask">64-bit mask of valid child slots <c>b = (cx &lt;&lt; 4) | (cy &lt;&lt; 2) | cz</c> inside the volume.</param>
+    /// <param name="subdivideMask">Output bitmask of child slots that must descend to finer nodes.</param>
+    /// <param name="leafMask">Output bitmask (disjoint from <paramref name="subdivideMask"/>) of uniform non-zero coarse leaf slots.</param>
+    /// <param name="slotValues">Scratch span of length 64 where <c>slotValues[b]</c> holds the uniform value for every bit <c>b</c> set in <paramref name="leafMask"/>.</param>
+    void ClassifyInternalNode(
+        int parentX,
+        int parentY,
+        int parentZ,
+        int childShift,
+        ulong activeSlotsMask,
+        out ulong subdivideMask,
+        out ulong leafMask,
+        Span<T> slotValues);
+
+    /// <summary>
+    /// Evaluates a full <c>4x4x4</c> leaf brick rooted at <c>(baseX, baseY, baseZ)</c> directly into
+    /// <paramref name="brick64"/> in Tree64 slot order <c>((lx &lt;&lt; 4) | (ly &lt;&lt; 2) | lz)</c>.
+    /// </summary>
+    /// <remarks>
+    /// Return <see cref="Tree64SubcubeClassification.Empty"/> or <see cref="Tree64SubcubeClassification.Uniform"/>
+    /// (with <paramref name="uniformValue"/>) to short-circuit without writing <paramref name="brick64"/>.
+    /// Return <see cref="Tree64SubcubeClassification.Mixed"/> after writing all 64 slots of <paramref name="brick64"/>
+    /// (writing <c>default(T)</c> for empty voxels); the builder vector-scans, compacts, and collapses empty or uniform bricks automatically.
+    /// </remarks>
+    Tree64SubcubeClassification FillLeafBrick4x4x4(
+        int baseX,
+        int baseY,
+        int baseZ,
+        Span<T> brick64,
+        out T uniformValue);
+}
+
+/// <summary>
 /// A 32-byte (eight <see cref="uint"/> words), cache-line-aligned Binary Format v2 internal 64-tree node.
 /// Exactly two internal nodes fit in one 64-byte CPU cache line (zero cache-line splits, power-of-two shift <c>idx &lt;&lt; 5</c>).
 /// </summary>
