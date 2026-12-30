@@ -364,9 +364,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         if (tc == 0) return;
 
         ref readonly var fin = ref *(ParallelFinalizeState*)stateAddr;
+#if NET10_0_OR_GREATER
         ref byte encRef = ref (fin.DstPtr != null
             ? ref Unsafe.AsRef<byte>(fin.DstPtr)
             : ref MemoryMarshal.GetArrayDataReference(ctx.OwnedResult!));
+#else
+        ref byte encRef = ref (fin.DstPtr != null
+            ? ref Unsafe.AsRef<byte>(fin.DstPtr)
+            : ref ctx.OwnedResult![0]);
+#endif
 
         var meta = fin.Meta;
         var taskNodeBase = fin.TaskNodeBase;
