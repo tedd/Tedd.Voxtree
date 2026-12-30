@@ -556,6 +556,19 @@ internal struct Tree64NodeStack4
 {
     private uint _element0;
 }
+
+internal struct Tree64ValidateFrame
+{
+    public uint Cur;
+    public uint End;
+    public int Shift;
+}
+
+[InlineArray(8)]
+internal struct Tree64ValidateFrameStack8
+{
+    private Tree64ValidateFrame _element0;
+}
 #endif
 
 internal static partial class Tree64Codec<T> where T : unmanaged
@@ -890,10 +903,267 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryClaimMonotonicRange(uint start, uint count, ref uint lo, ref uint hi)
+    {
+        uint avail = hi - lo;
+        if (count > avail)
+            return false;
+        if (start == lo)
+        {
+            lo = start + count;
+            return true;
+        }
+        if (start == hi - count)
+        {
+            hi = start;
+            return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ValidateLeafRangeMonotonic(
+        ref byte dataRef,
+        uint firstLeaf,
+        int leafNodeCount,
+        uint valueCount,
+        ref uint nextValLo,
+        ref uint nextValHi)
+    {
+        // Returns: 1 = ok, 0 = invalid tree, -1 = non-monotonic layout (fall back to bitset validator).
+        nuint byteOff = (nuint)Tree64Codec.HeaderSize + (nuint)firstLeaf * Tree64Node.ByteSize;
+        uint lo = nextValLo;
+        uint hi = nextValHi;
+        for (int i = 0; i < leafNodeCount; i++, byteOff += Tree64Node.ByteSize)
+        {
+            ref byte nr = ref Unsafe.Add(ref dataRef, byteOff);
+            if (Unsafe.ReadUnaligned<ulong>(ref nr) != 0UL)
+                return 0;
+            ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+            uint lc = (uint)Tree64BitOps.PopCount(leafMask);
+            if (lc != 0u)
+            {
+                uint fv = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+                if ((ulong)fv + lc > valueCount)
+                    return 0;
+                if (fv == lo && lc <= hi - lo)
+                    lo = fv + lc;
+                else if (lc <= hi - lo && fv == hi - lc)
+                    hi = fv;
+                else
+                    return -1;
+            }
+        }
+        nextValLo = lo;
+        nextValHi = hi;
+        return 1;
+    }
+
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
     private static bool ValidateTreeIterative(
+        ReadOnlySpan<byte> data,
+        int levels,
+        uint nodeCount,
+        uint valueCount)
+    {
+        // Zero-allocation, zero-bitset, zero-localloc double-ended monotonic interval validator (ALG-01/ALG-05/JIT-03b).
+        // Any valid non-monotonic (e.g., GPU atomic-allocated) or big-endian layout falls back cleanly to exact bitsets.
+        if (!BitConverter.IsLittleEndian)
+            return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+
+        ref byte dataRef = ref MemoryMarshal.GetReference(data);
+
+        uint nextNodeLo = 1u;
+        uint nextNodeHi = nodeCount;
+        uint nextValLo = 0u;
+        uint nextValHi = valueCount;
+
+        int rootShift = Tree64Codec.RootShift(levels);
+        ulong rootValidMask = Tree64Codec.RootActiveMask(levels);
+
+        ref byte rnr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize);
+        ulong rChildMask = Unsafe.ReadUnaligned<ulong>(ref rnr);
+        ulong rLeafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref rnr, 8));
+        uint rFirstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rnr, 16));
+        uint rFirstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref rnr, 20));
+
+        if ((rChildMask & rLeafMask) != 0UL || ((rChildMask | rLeafMask) & ~rootValidMask) != 0UL)
+            return false;
+        if (rootShift == 0 && rChildMask != 0UL)
+            return false;
+
+        int rLeafCount = Tree64BitOps.PopCount(rLeafMask);
+        if (rLeafCount > 0)
+        {
+            if ((ulong)rFirstVal + (ulong)rLeafCount > valueCount)
+                return false;
+            if (!TryClaimMonotonicRange(rFirstVal, (uint)rLeafCount, ref nextValLo, ref nextValHi))
+                return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+        }
+
+        int rChildCount = Tree64BitOps.PopCount(rChildMask);
+        if (rChildCount == 0)
+            return nextNodeLo == nextNodeHi && nextValLo == nextValHi;
+
+        if (rFirstChild == 0u || (ulong)rFirstChild + (ulong)rChildCount > nodeCount)
+            return false;
+        if (!TryClaimMonotonicRange(rFirstChild, (uint)rChildCount, ref nextNodeLo, ref nextNodeHi))
+            return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+
+        if (rootShift == 2)
+        {
+            int status = ValidateLeafRangeMonotonic(ref dataRef, rFirstChild, rChildCount, valueCount, ref nextValLo, ref nextValHi);
+            if (status < 0) return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+            return status > 0 && nextNodeLo == nextNodeHi && nextValLo == nextValHi;
+        }
+
+#if NET10_0_OR_GREATER
+        Unsafe.SkipInit(out Tree64ValidateFrameStack8 stack);
+        ref Tree64ValidateFrame stackRef = ref Unsafe.As<Tree64ValidateFrameStack8, Tree64ValidateFrame>(ref stack);
+#else
+        Span<uint> stackCur = stackalloc uint[8];
+        Span<uint> stackEnd = stackalloc uint[8];
+        Span<int> stackShift = stackalloc int[8];
+        ref uint scRef = ref MemoryMarshal.GetReference(stackCur);
+        ref uint seRef = ref MemoryMarshal.GetReference(stackEnd);
+        ref int ssRef = ref MemoryMarshal.GetReference(stackShift);
+#endif
+        int sp = 1;
+#if NET10_0_OR_GREATER
+        stackRef = new Tree64ValidateFrame { Cur = rFirstChild, End = rFirstChild + (uint)rChildCount, Shift = rootShift - 2 };
+#else
+        scRef = rFirstChild;
+        seRef = rFirstChild + (uint)rChildCount;
+        ssRef = rootShift - 2;
+#endif
+
+        while (sp > 0)
+        {
+            nuint top = (nuint)(uint)(sp - 1);
+#if NET10_0_OR_GREATER
+            ref Tree64ValidateFrame f = ref Unsafe.Add(ref stackRef, top);
+            uint cur = f.Cur;
+            uint end = f.End;
+            int shift = f.Shift;
+#else
+            int shift = Unsafe.Add(ref ssRef, top);
+            uint cur = Unsafe.Add(ref scRef, top);
+            uint end = Unsafe.Add(ref seRef, top);
+#endif
+
+            if (shift == 2)
+            {
+                sp--;
+                nuint nByteOff = (nuint)Tree64Codec.HeaderSize + (nuint)cur * Tree64Node.ByteSize;
+                nuint nByteEnd = (nuint)Tree64Codec.HeaderSize + (nuint)end * Tree64Node.ByteSize;
+                for (; nByteOff < nByteEnd; nByteOff += Tree64Node.ByteSize)
+                {
+                    ref byte nr = ref Unsafe.Add(ref dataRef, nByteOff);
+                    ulong cm = Unsafe.ReadUnaligned<ulong>(ref nr);
+                    ulong lm = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref nr, 8));
+                    if ((cm & lm) != 0UL)
+                        return false;
+
+                    int lc = Tree64BitOps.PopCount(lm);
+                    uint fv = 0u;
+                    bool claimedCoarse = false;
+                    if (lc > 0)
+                    {
+                        fv = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 20));
+                        if ((ulong)fv + (ulong)lc > valueCount)
+                            return false;
+                        claimedCoarse = TryClaimMonotonicRange(fv, (uint)lc, ref nextValLo, ref nextValHi);
+                    }
+
+                    int cc = Tree64BitOps.PopCount(cm);
+                    if (cc > 0)
+                    {
+                        uint fc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nr, 16));
+                        if (fc == 0u || (ulong)fc + (ulong)cc > nodeCount)
+                            return false;
+                        if (!TryClaimMonotonicRange(fc, (uint)cc, ref nextNodeLo, ref nextNodeHi))
+                            return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+                        int status = ValidateLeafRangeMonotonic(ref dataRef, fc, cc, valueCount, ref nextValLo, ref nextValHi);
+                        if (status <= 0)
+                            return status < 0 && ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+                    }
+
+                    if (lc > 0 && !claimedCoarse)
+                    {
+                        if (!TryClaimMonotonicRange(fv, (uint)lc, ref nextValLo, ref nextValHi))
+                            return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+                    }
+                }
+                continue;
+            }
+
+            uint next = cur + 1u;
+            if (next < end)
+            {
+#if NET10_0_OR_GREATER
+                f.Cur = next;
+#else
+                Unsafe.Add(ref scRef, top) = next;
+#endif
+            }
+            else
+            {
+                sp--;
+            }
+
+            ref byte hnr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSize + (nuint)cur * Tree64Node.ByteSize);
+            ulong childMask = Unsafe.ReadUnaligned<ulong>(ref hnr);
+            ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref hnr, 8));
+            if ((childMask & leafMask) != 0UL)
+                return false;
+
+            int leafCount = Tree64BitOps.PopCount(leafMask);
+            if (leafCount > 0)
+            {
+                uint firstVal = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref hnr, 20));
+                if ((ulong)firstVal + (ulong)leafCount > valueCount)
+                    return false;
+                if (!TryClaimMonotonicRange(firstVal, (uint)leafCount, ref nextValLo, ref nextValHi))
+                    return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+            }
+
+            int childCount = Tree64BitOps.PopCount(childMask);
+            if (childCount > 0)
+            {
+                uint firstChild = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref hnr, 16));
+                if (firstChild == 0u || (ulong)firstChild + (ulong)childCount > nodeCount)
+                    return false;
+                if (!TryClaimMonotonicRange(firstChild, (uint)childCount, ref nextNodeLo, ref nextNodeHi))
+                    return ValidateTreeBitsetFallback(data, levels, nodeCount, valueCount);
+
+                nuint push = (nuint)(uint)sp;
+#if NET10_0_OR_GREATER
+                Unsafe.Add(ref stackRef, push) = new Tree64ValidateFrame
+                {
+                    Cur = firstChild,
+                    End = firstChild + (uint)childCount,
+                    Shift = shift - 2
+                };
+#else
+                Unsafe.Add(ref scRef, push) = firstChild;
+                Unsafe.Add(ref seRef, push) = firstChild + (uint)childCount;
+                Unsafe.Add(ref ssRef, push) = shift - 2;
+#endif
+                sp++;
+            }
+        }
+
+        return nextNodeLo == nextNodeHi && nextValLo == nextValHi;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ValidateTreeBitsetFallback(
         ReadOnlySpan<byte> data,
         int levels,
         uint nodeCount,
