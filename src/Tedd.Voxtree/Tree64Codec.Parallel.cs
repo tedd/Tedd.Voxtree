@@ -2677,55 +2677,80 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         s.Flags[col].AnySolid = any ? 1 : 0;
     }
 
-#if NET10_0_OR_GREATER
-    [SkipLocalsInit]
-#endif
-    private static unsafe void ExpandOddOctreeSlotsForOcc16(
-        ReadOnlySpan<byte> body,
-        byte* rootKind,
-        int* rootOffset,
-        byte* occKind,
-        int* occOffset)
+    private unsafe struct OctreeOcc64ParallelState
     {
-        Span<T> gVals = stackalloc T[8];
-        Span<uint> gDists = stackalloc uint[8];
-        var baseSlots = Tree64OctreeTables.OctantBaseSlot;
-        var gOffsets = Tree64OctreeTables.GrandchildSlotOffset;
+        public byte* BodyPtr;
+        public int BodyLength;
+        public ulong* OccPtr;
+        public int Side;
+        public int WordsPerRow;
+        public int ChildOctLevel;
+        public int ChildSide;
+        public byte* OctExpanded;
+        public byte* GrandKind;
+        public int* GrandOffset;
+        public int* AnySolidPtr;
+    }
 
-        for (int o = 0; o < 8; o++)
+    // 64 disjoint 256B-aligned (cx8, cy8) 16x16x128 columns for odd levels >= 7 (PAR-05/PAR-05b):
+    // unlocks ~32 active terrain columns across all 16 physical cores instead of 8 active / 8 idle sky columns!
+    private static unsafe void OctreeOccColumn64Worker(object? _, nint stateAddr, int col)
+    {
+        ref readonly var s = ref *(OctreeOcc64ParallelState*)stateAddr;
+        var body = new ReadOnlySpan<byte>(s.BodyPtr, s.BodyLength);
+        ref ulong occRef = ref Unsafe.AsRef<ulong>(s.OccPtr);
+        int cx8 = col >> 3;
+        int cy8 = col & 7;
+        int childSide = s.ChildSide;
+        int bx = cx8 * childSide;
+        int by = cy8 * childSide;
+        int side = s.Side;
+        int wpr = s.WordsPerRow;
+        int planeWords = side * wpr;
+
+        // First-touch parallel clear of this column's strictly disjoint 256B-aligned (x, y) occ slice!
+        int rowWords = childSide * wpr;
+        for (int dx = 0; dx < childSide; dx++)
         {
-            int bBase = baseSlots[o];
-            byte rk = rootKind[o];
-            if (rk != 2)
+            new Span<ulong>(s.OccPtr + (bx + dx) * planeWords + by * wpr, rowWords).Clear();
+        }
+
+        int ox = cx8 >> 2;
+        int cx4 = cx8 & 3;
+        int oy = cy8 >> 2;
+        int cy4 = cy8 & 3;
+        int octSide = childSide << 2;
+        int colSubBase = (cx4 << 4) | (cy4 << 2);
+        bool any = false;
+
+        for (int oz = 0; oz < 2; oz++)
+        {
+            int o = (ox << 2) | (oy << 1) | oz;
+            if (s.OctExpanded[o] == 0) continue;
+
+            int slotBase = (o << 6) | colSubBase;
+            int bzOct = oz * octSide;
+            for (int cz4 = 0; cz4 < 4; cz4++)
             {
-                occKind[bBase] = rk;
-                occKind[bBase + 1] = rk;
-                occKind[bBase + 4] = rk;
-                occKind[bBase + 5] = rk;
-                occKind[bBase + 16] = rk;
-                occKind[bBase + 17] = rk;
-                occKind[bBase + 20] = rk;
-                occKind[bBase + 21] = rk;
-            }
-            else
-            {
-                int cOff = rootOffset[o];
-                byte gUniform = DecodeOctreeNode(body, cOff, gVals, gDists);
-                for (int g = 0; g < 8; g++)
+                int slotIdx = slotBase | cz4;
+                byte sk = s.GrandKind[slotIdx];
+                if (sk == 0) continue;
+                int bz = bzOct + cz4 * childSide;
+                if (sk == 1)
                 {
-                    int b = bBase + gOffsets[g];
-                    if ((gUniform & (1 << g)) != 0)
-                    {
-                        occKind[b] = IsZero(in gVals[g]) ? (byte)0 : (byte)1;
-                    }
-                    else
-                    {
-                        occKind[b] = 2;
-                        occOffset[b] = cOff - (int)gDists[g];
-                    }
+                    FillOccupancySolidCube(ref occRef, bx, by, bz, childSide, side, wpr);
+                    any = true;
+                }
+                else
+                {
+                    if (FillOccupancyFromOctree(body, s.GrandOffset[slotIdx], s.ChildOctLevel, bx, by, bz, side, wpr, ref occRef))
+                        any = true;
                 }
             }
         }
+
+        if (any && System.Threading.Volatile.Read(ref *s.AnySolidPtr) == 0)
+            System.Threading.Volatile.Write(ref *s.AnySolidPtr, 1);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2823,21 +2848,31 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
-    private static unsafe bool ExecuteOctreeShellOddDepth2Stage3(
+    private static unsafe bool ExecuteOctreeShellOddParallel(
         ReadOnlySpan<byte> body,
+        int rootOffset,
         int levels,
-        int side,
-        int wordsPerRow,
-        Span<ulong> shell,
-        ulong* brickSummary,
-        byte* rootKind,
-        int* rootOctOffset,
-        T* rootUniform,
+        Tree64ShellConnectivity connectivity,
         Span<byte> destination,
         out int bytesWritten,
         out byte[]? ownedResult,
         bool allocateOwned)
     {
+        bytesWritten = 0;
+        ownedResult = null;
+
+        int side = 1 << levels;
+        int wordsPerRow = side >> 6;
+        int totalWords = side * side * wordsPerRow;
+
+        byte* rootKind = stackalloc byte[8];
+        int* rootOctOffset = stackalloc int[8];
+        T* rootUniform = stackalloc T[8];
+        DecodeOctreeTopSlots(body, rootOffset, levels,
+            new Span<byte>(rootKind, 8),
+            new Span<int>(rootOctOffset, 8),
+            new Span<T>(rootUniform, 8));
+
         var ctx = AcquireTwoPhaseContext(levels, out bool ownsCtx);
         try
         {
@@ -2848,9 +2883,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             Tree64OddColResult[] oddColsArr = ctx.OddColResults!;
 
             byte* octExpanded = stackalloc byte[8];
-            byte* colTaskIndex = stackalloc byte[128];
-            int activeTaskCount = 0;
-
+            bool anyOct = false;
             for (int o = 0; o < 8; o++)
             {
                 byte rk = rootKind[o];
@@ -2861,6 +2894,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 }
 
                 octExpanded[o] = 1;
+                anyOct = true;
                 int oSlotBase = o << 6;
                 if (rk == 1)
                 {
@@ -2874,117 +2908,183 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                         grandOffsetArr.AsSpan(oSlotBase, 64),
                         grandUniformArr.AsSpan(oSlotBase, 64));
                 }
+            }
 
-                int ox = o >> 2;
-                int oy = (o >> 1) & 1;
-                int oz = o & 1;
-                int oColBase = o << 4;
-
-                for (int col = 0; col < 16; col++)
-                {
-                    int b0 = oSlotBase | (col << 2);
-                    bool anyWork = false;
-                    if (brickSummary != null)
-                    {
-                        int bxyBase = (((ox << 2) | (col >> 2)) << 6) | (((oy << 2) | (col & 3)) << 3) | (oz << 2);
-                        for (int sub = 0; sub < 4; sub++)
-                        {
-                            if (grandKindArr[b0 + sub] != 0)
-                            {
-                                if (brickSummary[bxyBase | sub] == 0UL)
-                                    grandKindArr[b0 + sub] = 0;
-                                else
-                                    anyWork = true;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        anyWork = (grandKindArr[b0] | grandKindArr[b0 + 1] | grandKindArr[b0 + 2] | grandKindArr[b0 + 3]) != 0;
-                    }
-
-                    if (anyWork)
-                    {
-                        int t = activeTaskCount++;
-                        colTaskIndex[oColBase | col] = (byte)t;
-                        oddColsArr[t].Octant = (byte)o;
-                        oddColsArr[t].Col = (byte)col;
-                    }
-                    else
-                    {
-                        colTaskIndex[oColBase | col] = 0xFF;
-                    }
-                }
+            if (!anyOct)
+            {
+                if (allocateOwned) { ownedResult = BuildUniformOwned(default, levels); return true; }
+                return TryBuildUniform(default, levels, destination, out bytesWritten);
             }
 
             int grandOctLevel = levels - 3;
-            fixed (byte* bodyPtr = body)
-            fixed (ulong* shPtr = shell)
-            fixed (byte* dstPtr = destination)
-            fixed (Tree64ParallelTaskMeta* metaPtr = ctx.OddMeta)
-            fixed (Tree64OddColResult* oddColsPtr = oddColsArr)
-            fixed (byte* oddUniformPtr = ctx.OddUniformBuf)
-            fixed (uint* taskNodeBasePtr = ctx.OddTaskNodeBase)
-            fixed (uint* taskValBasePtr = ctx.OddTaskValBase)
-            fixed (byte* grandKindPtr = grandKindArr)
-            fixed (int* grandOffsetPtr = grandOffsetArr)
-            fixed (T* grandUniformPtr = grandUniformArr)
-            {
-                var shState = new OctreeShellOddParallelState
-                {
-                    OddFin = new OddDepth2FinalizeState
-                    {
-                        Fin = new ParallelFinalizeState
-                        {
-                            Meta = metaPtr,
-                            UniformBuf = oddUniformPtr,
-                            TaskNodeBase = taskNodeBasePtr,
-                            TaskValBase = taskValBasePtr,
-                            DstPtr = allocateOwned ? null : dstPtr,
-                            DstLength = allocateOwned ? 0 : destination.Length,
-                            TaskCount = activeTaskCount,
-                            Levels = levels,
-                            AllocateOwned = allocateOwned ? (byte)1 : (byte)0
-                        },
-                        OddCols = oddColsPtr,
-                        RootKind = rootKind,
-                        RootUniform = rootUniform,
-                        OctExpanded = octExpanded,
-                        ColTaskIndex = colTaskIndex,
-                        GrandKind = grandKindPtr,
-                        GrandUniform = grandUniformPtr
-                    },
-                    BodyPtr = bodyPtr,
-                    BodyLength = body.Length,
-                    ShellPtr = shPtr,
-                    BrickSummary = brickSummary,
-                    Side = side,
-                    WordsPerRow = wordsPerRow,
-                    GrandOctLevel = grandOctLevel,
-                    GrandSide = 1 << grandOctLevel,
-                    GrandOffset = grandOffsetPtr
-                };
+            int grandSide = 1 << grandOctLevel;
 
-                if (activeTaskCount == 0)
+            Tree64ParallelOccCache.Acquire(totalWords, out ulong[] rentedOcc, out ulong[] rentedShell, out bool rentedOccShell, out bool ownsOccHolder);
+            try
+            {
+                Span<ulong> occ = rentedOcc.AsSpan(0, totalWords);
+                int anySolid = 0;
+
+                fixed (byte* bodyPtr = body)
+                fixed (ulong* occPtr = occ)
+                fixed (byte* grandKindPtr = grandKindArr)
+                fixed (int* grandOffsetPtr = grandOffsetArr)
                 {
-                    PrepareFinalizeOddDepth2TwoPhase(ctx, (nint)(&shState), 1);
-                }
-                else
-                {
-                    // Cap at physical cores (0 SMT) so ~64-128 depth-2 tasks never spawn 32 SMT threads that thrash L2 slabs (PAR-05/PAR-05b).
-                    const VoxelWorkProfile shProfile = VoxelWorkProfile.BandwidthBound;
+                    var occState = new OctreeOcc64ParallelState
+                    {
+                        BodyPtr = bodyPtr,
+                        BodyLength = body.Length,
+                        OccPtr = occPtr,
+                        Side = side,
+                        WordsPerRow = wordsPerRow,
+                        ChildOctLevel = grandOctLevel,
+                        ChildSide = grandSide,
+                        OctExpanded = octExpanded,
+                        GrandKind = grandKindPtr,
+                        GrandOffset = grandOffsetPtr,
+                        AnySolidPtr = &anySolid
+                    };
+                    // 64 disjoint columns across physical cores only (0 SMT via BandwidthBound, PAR-05/PAR-05b).
 #if NET10_0_OR_GREATER
-                    VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, shProfile,
-                        &OctreeShellOddDepth2Worker, &PrepareFinalizeOddDepth2TwoPhase, &FinalizeTwoPhaseLaneWorker, ctx, (nint)(&shState));
+                    VoxelWorkScheduler.Execute(64, VoxelWorkProfile.BandwidthBound, &OctreeOccColumn64Worker, null, (nint)(&occState));
 #else
-                    VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, shProfile,
-                        s_octreeShellOddPhase1, s_prepareFinalizeOddDepth2TwoPhase, s_finalizeTwoPhaseLane, ctx, (nint)(&shState));
+                    nint occAddr = (nint)(&occState);
+                    VoxelWorkScheduler.Execute(64, VoxelWorkProfile.BandwidthBound, col => OctreeOccColumn64Worker(null, occAddr, col));
 #endif
                 }
 
-                bytesWritten = shState.OddFin.Fin.BytesWritten;
-                ownedResult = ctx.OwnedResult;
-                return shState.OddFin.Fin.ResultOk != 0;
+                if (anySolid == 0)
+                {
+                    if (allocateOwned) { ownedResult = BuildUniformOwned(default, levels); return true; }
+                    return TryBuildUniform(default, levels, destination, out bytesWritten);
+                }
+
+                Span<ulong> shell = rentedShell.AsSpan(0, totalWords);
+                ulong* summaryBuf = stackalloc ulong[levels == 7 ? 512 : 1];
+                ulong* brickSummary = levels == 7 ? summaryBuf : null;
+                ErodeOccupancyAndSummarize(occ, shell, brickSummary, side, wordsPerRow, connectivity);
+
+                byte* colTaskIndex = stackalloc byte[128];
+                int activeTaskCount = 0;
+                for (int o = 0; o < 8; o++)
+                {
+                    if (octExpanded[o] == 0) continue;
+
+                    int oSlotBase = o << 6;
+                    int ox = o >> 2;
+                    int oy = (o >> 1) & 1;
+                    int oz = o & 1;
+                    int oColBase = o << 4;
+
+                    for (int col = 0; col < 16; col++)
+                    {
+                        int b0 = oSlotBase | (col << 2);
+                        bool anyWork = false;
+                        if (brickSummary != null)
+                        {
+                            int bxyBase = (((ox << 2) | (col >> 2)) << 6) | (((oy << 2) | (col & 3)) << 3) | (oz << 2);
+                            for (int sub = 0; sub < 4; sub++)
+                            {
+                                if (grandKindArr[b0 + sub] != 0)
+                                {
+                                    if (brickSummary[bxyBase | sub] == 0UL)
+                                        grandKindArr[b0 + sub] = 0;
+                                    else
+                                        anyWork = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            anyWork = (grandKindArr[b0] | grandKindArr[b0 + 1] | grandKindArr[b0 + 2] | grandKindArr[b0 + 3]) != 0;
+                        }
+
+                        if (anyWork)
+                        {
+                            int t = activeTaskCount++;
+                            colTaskIndex[oColBase | col] = (byte)t;
+                            oddColsArr[t].Octant = (byte)o;
+                            oddColsArr[t].Col = (byte)col;
+                        }
+                        else
+                        {
+                            colTaskIndex[oColBase | col] = 0xFF;
+                        }
+                    }
+                }
+
+                fixed (byte* bodyPtr = body)
+                fixed (ulong* shPtr = shell)
+                fixed (byte* dstPtr = destination)
+                fixed (Tree64ParallelTaskMeta* metaPtr = ctx.OddMeta)
+                fixed (Tree64OddColResult* oddColsPtr = oddColsArr)
+                fixed (byte* oddUniformPtr = ctx.OddUniformBuf)
+                fixed (uint* taskNodeBasePtr = ctx.OddTaskNodeBase)
+                fixed (uint* taskValBasePtr = ctx.OddTaskValBase)
+                fixed (byte* grandKindPtr = grandKindArr)
+                fixed (int* grandOffsetPtr = grandOffsetArr)
+                fixed (T* grandUniformPtr = grandUniformArr)
+                {
+                    var shState = new OctreeShellOddParallelState
+                    {
+                        OddFin = new OddDepth2FinalizeState
+                        {
+                            Fin = new ParallelFinalizeState
+                            {
+                                Meta = metaPtr,
+                                UniformBuf = oddUniformPtr,
+                                TaskNodeBase = taskNodeBasePtr,
+                                TaskValBase = taskValBasePtr,
+                                DstPtr = allocateOwned ? null : dstPtr,
+                                DstLength = allocateOwned ? 0 : destination.Length,
+                                TaskCount = activeTaskCount,
+                                Levels = levels,
+                                AllocateOwned = allocateOwned ? (byte)1 : (byte)0
+                            },
+                            OddCols = oddColsPtr,
+                            RootKind = rootKind,
+                            RootUniform = rootUniform,
+                            OctExpanded = octExpanded,
+                            ColTaskIndex = colTaskIndex,
+                            GrandKind = grandKindPtr,
+                            GrandUniform = grandUniformPtr
+                        },
+                        BodyPtr = bodyPtr,
+                        BodyLength = body.Length,
+                        ShellPtr = shPtr,
+                        BrickSummary = brickSummary,
+                        Side = side,
+                        WordsPerRow = wordsPerRow,
+                        GrandOctLevel = grandOctLevel,
+                        GrandSide = grandSide,
+                        GrandOffset = grandOffsetPtr
+                    };
+
+                    if (activeTaskCount == 0)
+                    {
+                        PrepareFinalizeOddDepth2TwoPhase(ctx, (nint)(&shState), 1);
+                    }
+                    else
+                    {
+                        // Cap at physical cores (0 SMT) so ~64-128 depth-2 tasks never spawn 32 SMT threads that thrash L2 slabs (PAR-05/PAR-05b).
+                        const VoxelWorkProfile shProfile = VoxelWorkProfile.BandwidthBound;
+#if NET10_0_OR_GREATER
+                        VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, shProfile,
+                            &OctreeShellOddDepth2Worker, &PrepareFinalizeOddDepth2TwoPhase, &FinalizeTwoPhaseLaneWorker, ctx, (nint)(&shState));
+#else
+                        VoxelWorkScheduler.ExecuteTwoPhase(activeTaskCount, shProfile,
+                            s_octreeShellOddPhase1, s_prepareFinalizeOddDepth2TwoPhase, s_finalizeTwoPhaseLane, ctx, (nint)(&shState));
+#endif
+                    }
+
+                    bytesWritten = shState.OddFin.Fin.BytesWritten;
+                    ownedResult = ctx.OwnedResult;
+                    return shState.OddFin.Fin.ResultOk != 0;
+                }
+            }
+            finally
+            {
+                Tree64ParallelOccCache.Release(rentedOcc, rentedShell, rentedOccShell, ownsOccHolder);
             }
         }
         finally
@@ -3129,14 +3229,16 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         out byte[]? ownedResult,
         bool allocateOwned)
     {
+        if ((levels & 1) != 0)
+            return ExecuteOctreeShellOddParallel(body, rootOffset, levels, connectivity, destination, out bytesWritten, out ownedResult, allocateOwned);
+
         bytesWritten = 0;
         ownedResult = null;
 
-        bool isEven = (levels & 1) == 0;
-        const int occColCount = 16; // Always 16 disjoint 128B-aligned (cx, cy) columns (even 64^3 AND odd 128^3+!)
+        const int occColCount = 16; // 16 disjoint 128B-aligned (cx, cy) columns for even levels >= 6!
         int taskCount = GetParallelTaskCount(levels);
-        int totalSlots = isEven ? 64 : 8;
-        int childOctLevel = isEven ? levels - 2 : levels - 1;
+        const int totalSlots = 64;
+        int childOctLevel = levels - 2;
         int side = 1 << levels;
         int childSide = 1 << childOctLevel;
         int wordsPerRow = side >> 6;
@@ -3149,13 +3251,6 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             new Span<byte>(slotKind, totalSlots),
             new Span<int>(slotOffset, totalSlots),
             new Span<T>(slotUniform, totalSlots));
-
-        byte* occSlotKindBuf = stackalloc byte[64];
-        int* occSlotOffsetBuf = stackalloc int[64];
-        byte* occSlotKind = isEven ? slotKind : occSlotKindBuf;
-        int* occSlotOffset = isEven ? slotOffset : occSlotOffsetBuf;
-        if (!isEven)
-            ExpandOddOctreeSlotsForOcc16(body, slotKind, slotOffset, occSlotKind, occSlotOffset);
 
         Tree64ParallelOccCache.Acquire(totalWords, out ulong[] rentedOcc, out ulong[] rentedShell, out bool rentedOccShell, out bool ownsOccHolder);
         try
@@ -3176,8 +3271,8 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                     WordsPerRow = wordsPerRow,
                     ChildOctLevel = levels - 2,
                     ChildSide = side >> 2,
-                    SlotKind = occSlotKind,
-                    SlotOffset = occSlotOffset,
+                    SlotKind = slotKind,
+                    SlotOffset = slotOffset,
                     Flags = flags
                 };
                 var occProfile = GetParallelProfile(levels);
@@ -3200,17 +3295,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             }
 
             Span<ulong> shell = rentedShell.AsSpan(0, totalWords);
-            ulong* summaryBuf = stackalloc ulong[levels == 6 ? 64 : (levels == 7 ? 512 : 1)];
-            ulong* brickSummary = (levels == 6 || levels == 7) ? summaryBuf : null;
+            ulong* summaryBuf = stackalloc ulong[levels == 6 ? 64 : 1];
+            ulong* brickSummary = levels == 6 ? summaryBuf : null;
             ErodeOccupancyAndSummarize(occ, shell, brickSummary, side, wordsPerRow, connectivity);
-
-            if (!isEven)
-            {
-                return ExecuteOctreeShellOddDepth2Stage3(
-                    body, levels, side, wordsPerRow, shell, brickSummary,
-                    slotKind, slotOffset, slotUniform,
-                    destination, out bytesWritten, out ownedResult, allocateOwned);
-            }
 
             Tree64ParallelTaskMeta* meta = stackalloc Tree64ParallelTaskMeta[taskCount];
             byte* uniformBuf = stackalloc byte[taskCount * UniformTaskStrideBytes];
