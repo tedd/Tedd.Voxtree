@@ -1516,18 +1516,20 @@ public sealed class MutableTree64<T> : IDisposable where T : unmanaged
                     SlotNodeIndexPtr = snPtr
                 };
 
+                // 64^3 packet (~128-512 KiB) is strictly L3-resident: confine to caller's single L3 domain (PAR-05b)
+                // to avoid cross-CCD Infinity Fabric bouncing and remote wakeups on sub-10 us flushes.
                 int dop = totalBytes >= 131072
-                    ? VoxelWorkScheduler.ComputeTargetConcurrency(activeCount, VoxelWorkProfile.BandwidthBound)
+                    ? VoxelWorkScheduler.ComputeTargetConcurrency(activeCount, VoxelWorkProfile.LastL3)
                     : 1;
                 if (dop > 1)
                 {
 #if NET10_0_OR_GREATER
                     if (isV2)
-                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorkerV2, null, (nint)(&state));
+                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.LastL3, &Level6DirectBlockWorkerV2, null, (nint)(&state));
                     else
-                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound, &Level6DirectBlockWorker, null, (nint)(&state));
+                        VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.LastL3, &Level6DirectBlockWorker, null, (nint)(&state));
 #else
-                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.BandwidthBound,
+                    VoxelWorkScheduler.Execute(activeCount, VoxelWorkProfile.LastL3,
                         isV2 ? s_level6DirectBlockWorkerV2 : s_level6DirectBlockWorker, null, (nint)(&state));
 #endif
                 }
