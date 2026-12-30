@@ -1,0 +1,1859 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f7faf9" />
+    <meta
+      name="description"
+      content="Complete documentation for Tedd.Voxtree 3.6.0: sparse voxel octrees, generic exact-width values, multi-channel chunks, streamed worlds, Tree64 Format v1/v2 GPU 64-trees, GLSL 4.60 compute shaders, and L3-aware parallelism."
+    />
+    <meta
+      property="og:title"
+      content="Documentation — Tedd.Voxtree 3.6.0"
+    />
+    <meta
+      property="og:description"
+      content="API guide, memory layout contracts, Tree64 Format v1/v2 specs, GLSL 4.60 GPU compute shaders, streaming worlds, and concurrency reference for Tedd.Voxtree."
+    />
+    <meta property="og:type" content="website" />
+    <title>Documentation — Tedd.Voxtree 3.6.0</title>
+    <link rel="icon" href="assets/voxtree-icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="docs.css" />
+    <script src="app.js" defer></script>
+    <script src="docs.js" defer></script>
+    <link rel="stylesheet" href="https://tedd.no/shared/project.css" />
+    <script src="https://tedd.no/shared/project.js"></script>
+  </head>
+  <body class="docs-page">
+    <a class="skip-link" href="#docs-main">Skip to documentation</a>
+
+    <header class="site-header" id="top">
+      <a class="brand" href="index.html" aria-label="Tedd.Voxtree home">
+        <img src="assets/voxtree-icon.svg" width="34" height="34" alt="" />
+        <span>TEDD<span class="brand-slash">/</span>VOXTREE</span>
+      </a>
+      <nav aria-label="Primary navigation">
+        <a href="index.html">Overview</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a class="nav-active" href="docs.html" aria-current="page"
+          >Documentation</a
+        >
+        <a href="https://github.com/tedd/Tedd.Voxtree">GitHub</a>
+        <a class="nav-cta" href="https://www.nuget.org/packages/Tedd.Voxtree"
+          >NuGet</a
+        >
+      </nav>
+    </header>
+
+    <section class="docs-hero">
+      <div class="hero-grid" aria-hidden="true"></div>
+      <div class="docs-hero-inner">
+        <div>
+          <p class="eyebrow"><span></span> Documentation · Tedd.Voxtree 3.6.0</p>
+          <h1>API &amp; Architecture Reference</h1>
+          <p class="lede">
+            Complete engineering guide to compact span-backed voxel
+            <strong>Octrees</strong>, multi-channel chunks, streamed worlds,
+            cache-line-aligned <strong>Tree64</strong> 64-trees (Format v1 &amp;
+            v2), zero-dependency <strong>GLSL 4.60 GPU compute shaders</strong>,
+            and L3-aware adaptive parallelism.
+          </p>
+        </div>
+        <div class="docs-hero-meta">
+          <div class="docs-badges">
+            <span class="badge aqua">v3.6.0</span>
+            <span class="badge">.NET 11</span>
+            <span class="badge">.NET 10</span>
+            <span class="badge">.NET Standard 2.1</span>
+            <span class="badge night">GLSL 4.60</span>
+            <span class="badge">Apache-2.0</span>
+          </div>
+          <div
+            class="install-command"
+            role="group"
+            aria-label="NuGet installation command"
+          >
+            <code>dotnet add package Tedd.Voxtree</code>
+            <button
+              type="button"
+              data-copy="dotnet add package Tedd.Voxtree"
+              aria-label="Copy installation command"
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="docs-mobile-bar">
+      <button
+        type="button"
+        id="docs-menu-toggle"
+        class="docs-menu-toggle"
+        aria-expanded="false"
+        aria-controls="docs-sidebar"
+      >
+        ☰ Documentation menu
+      </button>
+      <a href="index.html" style="font: 600 0.76rem var(--display); color: var(--aqua-dark);"
+        >← Back to overview</a
+      >
+    </div>
+
+    <div class="docs-shell">
+      <aside
+        class="docs-sidebar"
+        id="docs-sidebar"
+        aria-label="Documentation navigation"
+      >
+        <div class="docs-search-wrap">
+          <input
+            type="search"
+            id="docs-search"
+            class="docs-search"
+            placeholder="Filter APIs, types, topics…"
+            aria-label="Filter documentation sections"
+            autocomplete="off"
+          />
+          <span class="docs-search-kbd" aria-hidden="true">/</span>
+          <p class="docs-search-status" id="docs-search-status" aria-live="polite"></p>
+        </div>
+
+        <nav aria-label="Documentation sections">
+          <div class="docs-nav-group">
+            <p class="docs-nav-title">Foundations</p>
+            <ul class="docs-nav-list">
+              <li>
+                <a href="#installation" data-keywords="nuget install package target framework net11 net10 netstandard">Installation &amp; Targets</a>
+              </li>
+              <li>
+                <a href="#capabilities" data-keywords="matrix choose type overview decision guide">Choosing a Type &amp; Capabilities</a>
+              </li>
+              <li>
+                <a href="#dense-layouts" data-keywords="linear morton brick4x4x4 ivoxellayout convert stride xyz yxz xzy">Data Model &amp; Dense Layouts</a>
+              </li>
+              <li>
+                <a href="#generic-values" data-keywords="unmanaged struct uint128 int128 width byte ushort ulong voxeltype">Generic Values (T : unmanaged)</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="docs-nav-group">
+            <p class="docs-nav-title">Octree Engine</p>
+            <ul class="docs-nav-list">
+              <li>
+                <a href="#octree" data-keywords="octreespan build trybuild uniform fromencoded lod getlod octreelookup">Octree, OctreeSpan &amp; Lookup</a>
+              </li>
+              <li>
+                <a href="#spatial-queries" data-keywords="voxelbox voxelfilter any countmatches query nearest neighborhood cache">Spatial Queries &amp; Caches</a>
+              </li>
+              <li>
+                <a href="#chunks" data-keywords="octreechunk octreechunkspan side channel withdensechannel packet">Multi-Channel Chunks &amp; Side Channels</a>
+              </li>
+              <li>
+                <a href="#editing" data-keywords="hotoctreechunk deferredoctreechunk deferredchunkstore repackage sparse">Editing: Hot &amp; Deferred Chunks</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="docs-nav-group">
+            <p class="docs-nav-title">Worlds &amp; Persistence</p>
+            <ul class="docs-nav-list">
+              <li>
+                <a href="#world-entity" data-keywords="worldentity storage chunkstorageoptions zstandard brotli lru trim lod chunkaddress">Unbounded WorldEntity &amp; Disk Storage</a>
+              </li>
+              <li>
+                <a href="#octree-world" data-keywords="octreeworld unloaded empty loaded manifest queryregions tryloadregion workspace">Bounded Sparse OctreeWorld</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="docs-nav-group">
+            <p class="docs-nav-title">Tree64 &amp; GPU</p>
+            <ul class="docs-nav-list">
+              <li>
+                <a href="#tree64" data-keywords="tree64 tree64span format v1 v2 cache line trusted fromtrustedbuffer">Tree64 Formats (v1 &amp; v2) &amp; Trusted Views</a>
+              </li>
+              <li>
+                <a href="#tree64-converters" data-keywords="tree64fullconverter tree64shellconverter convertbatch scratch tooctree trytooctree">Direct Converters &amp; ConvertBatch</a>
+              </li>
+              <li>
+                <a href="#tree64-samplers" data-keywords="itree64sampler itree64fastsampler itree64batchsampler procedural topdown simd">Procedural Samplers (BatchSampler)</a>
+              </li>
+              <li>
+                <a href="#tree64-queries" data-keywords="getbatch copyregion raycast raycastbatch aos soa avx2 dda">Batched Queries &amp; AVX2 Raycasting</a>
+              </li>
+              <li>
+                <a href="#mutable-tree64" data-keywords="withvoxel withbrick4x4x4 mutabletree64 tryflush tryflushinplace dirty brick">Incremental Edits &amp; TryFlushInPlace</a>
+              </li>
+              <li>
+                <a href="#gpu-shaders" data-keywords="tree64gpushaders glsl 460 vulkan opengl webgpu ssbo compute shader raycastv2batchglsl">GLSL 4.60 GPU Compute Shaders</a>
+              </li>
+            </ul>
+          </div>
+
+          <div class="docs-nav-group">
+            <p class="docs-nav-title">Operations</p>
+            <ul class="docs-nav-list">
+              <li>
+                <a href="#concurrency" data-keywords="seqlock beginreadbatch beginwritebatch voxelhardwaretopology l3 voxelparalleloptions">Concurrency &amp; L3 Parallelism</a>
+              </li>
+              <li>
+                <a href="#validation" data-keywords="errors exceptions overlap formatversion iswellformed allocation contracts">Validation, Errors &amp; Allocations</a>
+              </li>
+              <li>
+                <a href="#migration" data-keywords="upgrade changelog v1 v2 v3 breaking changes">Upgrading &amp; Release Notes</a>
+              </li>
+            </ul>
+          </div>
+        </nav>
+      </aside>
+
+      <main class="docs-article" id="docs-main">
+        <!-- 1. INSTALLATION -->
+        <section class="docs-section" id="installation">
+          <p class="eyebrow">Foundations</p>
+          <h2>
+            Installation &amp; Targets
+            <a class="heading-anchor" href="#installation" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <strong>Tedd.Voxtree</strong> ships multi-targeted assemblies for
+            <code>net11.0</code>, <code>net10.0</code>, and
+            <code>netstandard2.1</code> inside a single NuGet package. All three
+            targets expose the same public API and produce bit-identical
+            serialized byte formats.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Install via .NET CLI</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">Shell</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code>dotnet add package Tedd.Voxtree --version 3.6.0</code></pre>
+          </div>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Project file reference</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">XML</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code>&lt;PackageReference Include=<span class="str">"Tedd.Voxtree"</span> Version=<span class="str">"3.6.0"</span> /&gt;</code></pre>
+          </div>
+
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Target</th>
+                  <th>SIMD &amp; Hardware Acceleration</th>
+                  <th>Disk Compression Codecs</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>net11.0</code></th>
+                  <td>Full AVX2 / SSE4.1 / BMI2 / PCLMULQDQ CRC-32, Dynamic PGO, <code>[InlineArray]</code>, uninitialized array allocation</td>
+                  <td><code>Zstandard</code> (default, native), <code>Brotli</code>, <code>ZLib</code>, <code>Deflate</code>, <code>GZip</code>, <code>Direct</code></td>
+                </tr>
+                <tr>
+                  <th><code>net10.0</code></th>
+                  <td>Full AVX2 / SSE4.1 / BMI2 / PCLMULQDQ CRC-32, Dynamic PGO, <code>[InlineArray]</code>, uninitialized array allocation</td>
+                  <td><code>Brotli</code>, <code>ZLib</code>, <code>Deflate</code>, <code>GZip</code>, <code>Direct</code></td>
+                </tr>
+                <tr>
+                  <th><code>netstandard2.1</code></th>
+                  <td>Portable scalar fallbacks; zero-allocation cached delegate parallel dispatch</td>
+                  <td><code>Brotli</code>, <code>Deflate</code>, <code>GZip</code>, <code>Direct</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout tip">
+            <p class="callout-title">Single dependency</p>
+            <p>
+              The library depends only on <code>Tedd.MortonEncoding</code> for
+              3D Z-order curve interleaving. The GPU shaders in
+              <code>Tree64GpuShaders</code> are pure GLSL 4.60 source strings
+              with zero Vulkan/OpenGL/WebGPU SDK dependency.
+            </p>
+          </div>
+        </section>
+
+        <!-- 2. CAPABILITIES & CHOOSING A TYPE -->
+        <section class="docs-section" id="capabilities">
+          <p class="eyebrow">Architecture</p>
+          <h2>
+            Choosing a Type &amp; Capabilities
+            <a class="heading-anchor" href="#capabilities" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            Every type in Tedd.Voxtree has one explicit storage and ownership
+            responsibility. Choose the representation that matches how often
+            data is read, mutated, persisted, or uploaded to a GPU.
+          </p>
+
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Use Case</th>
+                  <th>Types</th>
+                  <th>Key Characteristics</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th>Single compressed channel</th>
+                  <td><code>Octree</code> / <code>Octree&lt;T&gt;</code>, <code>OctreeSpan</code> / <code>OctreeSpan&lt;T&gt;</code></td>
+                  <td>Versioned byte-packed 8-way tree with dense fallback; levels <code>0..9</code> (up to <code>512³</code>); zero-alloc span lookups &amp; caller-buffer builds.</td>
+                </tr>
+                <tr>
+                  <th>Fastest CPU point reads</th>
+                  <td><code>OctreeLookup</code></td>
+                  <td>Immutable predecoded 32-bit child index table (<code>tree.CreateLookup()</code>); lock-free concurrent reads with leaf LOD reporting.</td>
+                </tr>
+                <tr>
+                  <th>Multi-attribute chunk</th>
+                  <td><code>OctreeChunk</code> / <code>OctreeChunk&lt;T&gt;</code>, <code>OctreeChunkSpan&lt;T&gt;</code></td>
+                  <td>Independent immutable voxel channels + optional mutable chunk-level side channels; selective single-channel rebuilds via <code>WithDenseChannel</code>.</td>
+                </tr>
+                <tr>
+                  <th>Intensive chunk edits</th>
+                  <td><code>HotOctreeChunk</code> / <code>HotOctreeChunk&lt;T&gt;</code></td>
+                  <td>Channel-major dense Morton working buffer; decode once, edit repeatedly, encode once on <code>Commit()</code> / <code>UnmarkHot()</code>.</td>
+                </tr>
+                <tr>
+                  <th>Sparse point edits</th>
+                  <td><code>DeferredOctreeChunk&lt;T&gt;</code>, <code>DeferredChunkStore&lt;T&gt;</code></td>
+                  <td>Pooled sparse overlay with incremental <code>O(edits × levels)</code> subtree patching; channel-local overflow promotion; lock-free flat-table thread-safe store.</td>
+                </tr>
+                <tr>
+                  <th>Unbounded streamed world</th>
+                  <td><code>WorldEntity</code> / <code>WorldEntity&lt;T&gt;</code></td>
+                  <td>Signed 64-bit coordinates routed via bit-shift; L0 MRU + 64-slot 2-way cache; atomic CRC32 sharded disk files, LRU soft byte budget, caller-generated LOD layers.</td>
+                </tr>
+                <tr>
+                  <th>Bounded sparse world</th>
+                  <td><code>OctreeWorld</code> / <code>OctreeWorld&lt;T&gt;</code></td>
+                  <td>Depths up to 20 (<code>1,048,576³</code>); distinguishes <code>Unloaded</code>, <code>Empty</code>, and <code>Loaded</code>; SeqLock + 64 striped reader locks; caller-owned workspace.</td>
+                </tr>
+                <tr>
+                  <th>CPU / GPU ray-tracing &amp; SSBOs</th>
+                  <td><code>Tree64</code> / <code>Tree64&lt;T&gt;</code>, <code>Tree64Span&lt;T&gt;</code>, <code>MutableTree64&lt;T&gt;</code>, <code>Tree64GpuShaders</code></td>
+                  <td>Word-aligned <code>4×4×4</code> 64-trees (Format v1 &amp; cache-line-aligned v2), levels <code>0..10</code> (<code>1024³</code>), AVX2 <code>RaycastBatch</code>, <code>TryFlushInPlace</code> (~774 ns), and GLSL 4.60 shaders.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 3. DATA MODEL & DENSE LAYOUTS -->
+        <section class="docs-section" id="dense-layouts">
+          <p class="eyebrow">Memory Contracts</p>
+          <h2>
+            Data Model &amp; Dense Layouts
+            <a class="heading-anchor" href="#dense-layouts" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            A cubic channel has a power-of-two side length determined by
+            <code>levels</code>:
+          </p>
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Dimension invariants</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">Formula</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code>side  = 1 &lt;&lt; levels             <span class="cmt">// Octree: 0..9 (1..512), Tree64: 0..10 (1..1024)</span>
+count = side * side * side      <span class="cmt">// Dense source must contain exactly count voxels</span></code></pre>
+          </div>
+          <p>
+            Every dense constructor, <code>Build</code>, <code>CopyTo</code>,
+            <code>CopyBlockTo</code>, and <code>DenseVoxel.Convert</code>
+            accepts all <strong>eight</strong> distinct
+            <code>DenseVoxelLayout</code> orders. Axis names run from slowest to
+            fastest changing coordinate; the final axis is contiguous in memory.
+          </p>
+
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th><code>DenseVoxelLayout</code></th>
+                  <th>Typed <code>IVoxelLayout</code></th>
+                  <th>Index formula (side <code>s</code>)</th>
+                  <th>Best suited for</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>Linear</code> / <code>LinearXYZ</code></th>
+                  <td><code>LinearXYZ</code></td>
+                  <td><code>(x * s + y) * s + z</code></td>
+                  <td>Default layout; contiguous Z rows</td>
+                </tr>
+                <tr>
+                  <th><code>LinearXZY</code></th>
+                  <td><code>LinearXZY</code></td>
+                  <td><code>(x * s + z) * s + y</code></td>
+                  <td>Vertical Y column scans (heightmaps, sunlight)</td>
+                </tr>
+                <tr>
+                  <th><code>LinearYXZ</code></th>
+                  <td><code>LinearYXZ</code></td>
+                  <td><code>(y * s + x) * s + z</code></td>
+                  <td>Y-up horizontal XZ slices, Z contiguous</td>
+                </tr>
+                <tr>
+                  <th><code>LinearYZX</code></th>
+                  <td><code>LinearYZX</code></td>
+                  <td><code>(y * s + z) * s + x</code></td>
+                  <td>Y-up horizontal XZ slices, X contiguous</td>
+                </tr>
+                <tr>
+                  <th><code>LinearZXY</code></th>
+                  <td><code>LinearZXY</code></td>
+                  <td><code>(z * s + x) * s + y</code></td>
+                  <td>Vertical Y columns grouped by Z</td>
+                </tr>
+                <tr>
+                  <th><code>LinearZYX</code></th>
+                  <td><code>LinearZYX</code></td>
+                  <td><code>(z * s + y) * s + x</code></td>
+                  <td>Contiguous X rows (matches X-major graphics arrays)</td>
+                </tr>
+                <tr>
+                  <th><code>Morton</code></th>
+                  <td><code>MortonLayout</code></td>
+                  <td>Interleaved bits (X bit 0, Y bit 1, Z bit 2)</td>
+                  <td>3D spatial cache locality &amp; zero-scratch Octree builds</td>
+                </tr>
+                <tr>
+                  <th><code>Brick4x4x4</code></th>
+                  <td><code>Brick4x4x4Layout</code></td>
+                  <td><code>(brickIdx &lt;&lt; 6) | ((x&amp;3)&lt;&lt;4) | ((y&amp;3)&lt;&lt;2) | (z&amp;3)</code></td>
+                  <td>Zero-transpose AVX2 <code>Tree64</code> builds/decodes &amp; GPU uploads</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Zero-overhead typed indexing &amp; layout conversion</h3>
+          <p>
+            Select a layout once before an inner loop. In hot loops with
+            validated coordinates, generic <code>where TLayout : struct, IVoxelLayout</code>
+            generates the exact same x64 instructions as the handwritten formula
+            with no enum jump table.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">DenseVoxel conversion &amp; typed indexing</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using</span> Tedd.Voxtree;
+
+<span class="kw">const int</span> levels = <span class="num">5</span>;
+<span class="kw">const int</span> side = <span class="num">1</span> &lt;&lt; levels;
+<span class="kw">var</span> linear = <span class="kw">new uint</span>[side * side * side];
+<span class="kw">var</span> morton = <span class="kw">new uint</span>[linear.Length];
+
+<span class="cmt">// Checked typed index (takes levels):</span>
+<span class="kw">int</span> idx = <span class="type">DenseVoxel</span>.GetIndex&lt;<span class="type">LinearYXZ</span>&gt;(x: <span class="num">1</span>, y: <span class="num">2</span>, z: <span class="num">3</span>, levels);
+linear[idx] = <span class="num">42u</span>;
+
+<span class="cmt">// Unchecked inner-loop index (takes side):</span>
+<span class="kw">int</span> fast = <span class="kw">default</span>(<span class="type">Brick4x4x4Layout</span>).Index(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, side);
+
+<span class="cmt">// AVX2 cache-tiled layout conversion (0 B allocation):</span>
+<span class="type">DenseVoxel</span>.Convert(linear, morton, levels,
+    <span class="type">DenseVoxelLayout</span>.LinearYXZ, <span class="type">DenseVoxelLayout</span>.Morton);</code></pre>
+          </div>
+        </section>
+
+        <!-- 4. GENERIC VALUES -->
+        <section class="docs-section" id="generic-values">
+          <p class="eyebrow">Exact-Width Generics</p>
+          <h2>
+            Generic Voxel Values (<code>T : unmanaged</code>)
+            <a class="heading-anchor" href="#generic-values" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            Every core container — <code>Octree&lt;T&gt;</code>,
+            <code>OctreeSpan&lt;T&gt;</code>, <code>OctreeChunk&lt;T&gt;</code>,
+            <code>OctreeWorld&lt;T&gt;</code>, <code>WorldEntity&lt;T&gt;</code>,
+            <code>Tree64&lt;T&gt;</code>, <code>Tree64Span&lt;T&gt;</code>,
+            <code>MutableTree64&lt;T&gt;</code>, and neighborhood/filter types —
+            accepts any <code>unmanaged</code> type whose runtime byte width is
+            exactly <strong>1, 2, 4, 8, or 16 bytes</strong>.
+          </p>
+          <ul>
+            <li>
+              Supported primitives: <code>byte</code>, <code>sbyte</code>,
+              <code>ushort</code>, <code>short</code>, <code>uint</code>,
+              <code>int</code>, <code>ulong</code>, <code>long</code>,
+              <code>Int128</code>, <code>UInt128</code>, <code>nint</code>,
+              <code>nuint</code>, enums, and deterministic packed structs.
+            </li>
+            <li>
+              Values are reinterpreted via <code>MemoryMarshal.Cast</code> and
+              <code>Unsafe.As</code> with zero boxing or numeric conversion;
+              all raw bits participate in equality, zero detection, masking, and
+              serialization.
+            </li>
+            <li>
+              Unsupported sizes (such as 3-byte or 12-byte structs) throw
+              <code>NotSupportedException</code> — widths are never silently
+              padded.
+            </li>
+          </ul>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Custom 16-byte struct &amp; UInt128 octree</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using</span> System.Runtime.InteropServices;
+<span class="kw">using</span> Tedd.Voxtree;
+
+[<span class="type">StructLayout</span>(<span class="type">LayoutKind</span>.Sequential, Pack = <span class="num">1</span>)]
+<span class="kw">readonly record struct</span> <span class="type">VoxelMaterial</span>(<span class="kw">ulong</span> Low, <span class="kw">ulong</span> High);
+
+<span class="kw">const int</span> levels = <span class="num">5</span>;
+<span class="kw">var</span> materials = <span class="kw">new</span> <span class="type">VoxelMaterial</span>[<span class="num">1</span> &lt;&lt; (levels * <span class="num">3</span>)];
+materials[<span class="type">DenseVoxel</span>&lt;<span class="type">VoxelMaterial</span>&gt;.GetIndex(<span class="num">3</span>, <span class="num">7</span>, <span class="num">11</span>, levels)] = <span class="kw">new</span>(<span class="num">1</span>, <span class="num">99</span>);
+
+<span class="kw">var</span> tree = <span class="kw">new</span> <span class="type">Octree</span>&lt;<span class="type">VoxelMaterial</span>&gt;(levels, materials);
+<span class="type">VoxelMaterial</span> hit = tree.Get(<span class="num">3</span>, <span class="num">7</span>, <span class="num">11</span>);</code></pre>
+          </div>
+
+          <div class="callout warn">
+            <p class="callout-title">Deterministic struct layout &amp; format versions</p>
+            <p>
+              Avoid uninitialized padding bytes in custom structs by using
+              <code>[StructLayout(LayoutKind.Sequential, Pack = 1)]</code> or
+              explicit layout. Non-generic <code>Octree</code> uses
+              <strong>format version 1</strong>; generic
+              <code>Octree&lt;T&gt;</code> uses <strong>format version 2</strong>
+              which embeds the element width in its 3-byte header.
+            </p>
+          </div>
+        </section>
+
+        <!-- 5. SINGLE-CHANNEL OCTREES -->
+        <section class="docs-section" id="octree">
+          <p class="eyebrow">Octree Engine</p>
+          <h2>
+            Single-Channel Octrees, Spans &amp; Lookup
+            <a class="heading-anchor" href="#octree" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            An <code>Octree</code> stores one cubic channel as a contiguous,
+            pointer-free byte sequence. Homogeneous octants collapse into value
+            leaves; if the tree would not beat raw storage, the encoder selects
+            a direct little-endian dense payload capped at
+            <code>GetMaximumSize(levels)</code>.
+          </p>
+
+          <div class="code-tabs">
+            <div class="code-tab-list" role="tablist" aria-label="Octree construction modes">
+              <button type="button" class="code-tab-btn" role="tab" aria-selected="true">Owned Octree</button>
+              <button type="button" class="code-tab-btn" role="tab" aria-selected="false">Zero-Alloc Span</button>
+              <button type="button" class="code-tab-btn" role="tab" aria-selected="false">Uniform &amp; LOD</button>
+              <button type="button" class="code-tab-btn" role="tab" aria-selected="false">Compiled OctreeLookup</button>
+            </div>
+            <div class="code-tab-panel active" role="tabpanel">
+              <div class="docs-code">
+                <div class="docs-code-bar">
+                  <span class="code-title">Owned Octree build, query &amp; decode</span>
+                  <span class="docs-code-actions">
+                    <span class="code-lang">C#</span>
+                    <button type="button" class="code-copy-btn">Copy</button>
+                  </span>
+                </div>
+                <pre><code><span class="kw">const int</span> levels = <span class="num">5</span>;
+<span class="kw">const int</span> side = <span class="num">1</span> &lt;&lt; levels;
+<span class="kw">var</span> values = <span class="kw">new uint</span>[side * side * side];
+values[(<span class="num">1</span> * side + <span class="num">2</span>) * side + <span class="num">3</span>] = <span class="num">42u</span>;
+
+<span class="kw">var</span> tree = <span class="kw">new</span> <span class="type">Octree</span>(levels, values);
+<span class="kw">uint</span> v = tree[<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>];               <span class="cmt">// 42</span>
+<span class="kw">bool</span> ok = tree.TryGet(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, <span class="kw">out uint</span> found);
+
+<span class="cmt">// Validate and load from persisted bytes:</span>
+<span class="type">Octree</span> restored = <span class="type">Octree</span>.FromEncoded(tree.Data.Span);
+
+<span class="cmt">// Decode directly into any DenseVoxelLayout:</span>
+<span class="kw">var</span> mortonOut = <span class="kw">new uint</span>[tree.Count];
+restored.CopyTo(mortonOut, <span class="type">DenseVoxelLayout</span>.Morton);</code></pre>
+              </div>
+            </div>
+            <div class="code-tab-panel" role="tabpanel">
+              <div class="docs-code">
+                <div class="docs-code-bar">
+                  <span class="code-title">Caller-owned buffer &amp; OctreeSpan (0 B allocation)</span>
+                  <span class="docs-code-actions">
+                    <span class="code-lang">C#</span>
+                    <button type="button" class="code-copy-btn">Copy</button>
+                  </span>
+                </div>
+                <pre><code><span class="kw">const int</span> levels = <span class="num">3</span>;
+<span class="type">Span</span>&lt;<span class="kw">uint</span>&gt; values = <span class="kw">stackalloc uint</span>[<span class="num">1</span> &lt;&lt; (levels * <span class="num">3</span>)];
+values.Clear();
+values[<span class="type">DenseVoxel</span>.GetIndex(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, levels)] = <span class="num">42u</span>;
+
+<span class="cmt">// Size exactly, or reuse one GetMaximumSize(levels) buffer across builds:</span>
+<span class="type">Span</span>&lt;<span class="kw">byte</span>&gt; storage = <span class="kw">stackalloc byte</span>[<span class="type">Octree</span>.GetRequiredSize(values, levels)];
+<span class="kw">if</span> (!<span class="type">Octree</span>.TryBuild(values, levels, storage, <span class="kw">out int</span> written))
+    <span class="kw">throw new</span> <span class="type">InvalidOperationException</span>(<span class="str">"Destination too small."</span>);
+
+<span class="cmt">// Slice to exact written length; validate untrusted packets with IsWellFormed():</span>
+<span class="kw">if</span> (<span class="type">OctreeSpan</span>.TryCreate(storage[..written], <span class="kw">out var</span> view) &amp;&amp; view.IsWellFormed())
+{
+    <span class="kw">uint</span> v = view.Get(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>);
+}</code></pre>
+              </div>
+            </div>
+            <div class="code-tab-panel" role="tabpanel">
+              <div class="docs-code">
+                <div class="docs-code-bar">
+                  <span class="code-title">Uniform initialization &amp; compressed leaf LOD queries</span>
+                  <span class="docs-code-actions">
+                    <span class="code-lang">C#</span>
+                    <button type="button" class="code-copy-btn">Copy</button>
+                  </span>
+                </div>
+                <pre><code><span class="cmt">// Constant-size uniform volumes without scanning dense buffers:</span>
+<span class="kw">var</span> air = <span class="kw">new</span> <span class="type">Octree</span>(levels: <span class="num">5</span>, value: <span class="num">0u</span>);
+<span class="kw">var</span> water = <span class="kw">new</span> <span class="type">Octree</span>&lt;<span class="kw">ushort</span>&gt;(levels: <span class="num">5</span>, value: (<span class="kw">ushort</span>)<span class="num">7</span>);
+
+<span class="type">Span</span>&lt;<span class="kw">byte</span>&gt; buf = <span class="kw">stackalloc byte</span>[<span class="type">Octree</span>.GetUniformSize(<span class="num">7u</span>, levels: <span class="num">5</span>)];
+<span class="kw">int</span> len = <span class="type">Octree</span>.BuildUniform(<span class="num">7u</span>, levels: <span class="num">5</span>, buf);
+
+<span class="cmt">// Read both voxel value and compressed leaf LOD level (0 = 1³, 1 = 2³, 2 = 4³...):</span>
+<span class="kw">uint</span> val = air.Get(<span class="num">4</span>, <span class="num">8</span>, <span class="num">12</span>, <span class="kw">out int</span> lodLevel); <span class="cmt">// lodLevel == 5 for uniform 32³</span>
+<span class="kw">int</span> sameLod = air.GetLod(<span class="num">4</span>, <span class="num">8</span>, <span class="num">12</span>, <span class="kw">out uint</span> sameVal);</code></pre>
+              </div>
+            </div>
+            <div class="code-tab-panel" role="tabpanel">
+              <div class="docs-code">
+                <div class="docs-code-bar">
+                  <span class="code-title">Predecoded immutable OctreeLookup snapshot</span>
+                  <span class="docs-code-actions">
+                    <span class="code-lang">C#</span>
+                    <button type="button" class="code-copy-btn">Copy</button>
+                  </span>
+                </div>
+                <pre><code><span class="cmt">// Predecodes compressed varint child offsets into 36-byte 32-bit-indexed nodes:</span>
+<span class="type">OctreeLookup</span> lookup = tree.CreateLookup(); <span class="cmt">// or chunk.GetChannel(0).CreateLookup()</span>
+
+<span class="kw">uint</span> v = lookup.Get(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, <span class="kw">out int</span> lod);
+<span class="kw">int</span> retainedBytes = lookup.StorageBytes;   <span class="cmt">// Payload size excluding CLR headers</span>
+<span class="cmt">// Safe for lock-free concurrent reads even after source tree is rebuilt.</span></code></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. SPATIAL QUERIES & NEIGHBORHOOD CACHES -->
+        <section class="docs-section" id="spatial-queries">
+          <p class="eyebrow">Query Engine</p>
+          <h2>
+            Spatial Queries &amp; Neighborhood Caches
+            <a class="heading-anchor" href="#spatial-queries" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>Octree</code>, <code>Octree&lt;T&gt;</code>,
+            <code>OctreeSpan</code>, and <code>OctreeSpan&lt;T&gt;</code>
+            provide allocation-free spatial queries that prune disjoint octants
+            and evaluate uniform regions in bulk without expanding the volume.
+          </p>
+
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>Any(box, filter)</code></th>
+                  <td>Short-circuits at the first matching voxel; uses a fast point-query path for tiny ≤4-voxel footprints.</td>
+                </tr>
+                <tr>
+                  <th><code>CountMatches(box, filter)</code></th>
+                  <td>Counts homogeneous regions in O(1) and uses 4-accumulator AVX2 SIMD over dense spans.</td>
+                </tr>
+                <tr>
+                  <th><code>Query(box, filter, dest, out written)</code></th>
+                  <td>Fills caller-owned <code>Span&lt;VoxelHit&gt;</code>; returns <code>false</code> if additional matches were truncated.</td>
+                </tr>
+                <tr>
+                  <th><code>CopyRegionTo(box, dest)</code></th>
+                  <td>Decodes an arbitrary half-open <code>VoxelBox</code> into packed XYZ-major output.</td>
+                </tr>
+                <tr>
+                  <th><code>CopyBlockTo(x, y, z, levels, dest, layout)</code></th>
+                  <td>Extracts a power-of-two sub-cube (aligned or unaligned) into any <code>DenseVoxelLayout</code>.</td>
+                </tr>
+                <tr>
+                  <th><code>TryFindNearest(x, y, z, radius, filter, out hit)</code></th>
+                  <td>Prunes octants by closest possible Euclidean distance; deterministic tie-breaking by ascending X, Y, Z.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>
+            Filters avoid delegates and boxing:
+            <code>VoxelFilter.Any</code>, <code>VoxelFilter.NonZero</code>,
+            <code>VoxelFilter.EqualTo(v)</code>,
+            <code>VoxelFilter.NotEqualTo(v)</code>, and
+            <code>VoxelFilter.Masked(mask, expected)</code> (plus generic
+            <code>VoxelFilter&lt;T&gt;</code> equivalents).
+            <code>VoxelBox</code> uses inclusive minima and exclusive maxima
+            <code>[Min, Max)</code>.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Area queries, nearest search &amp; sliding neighborhood cache</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="cmt">// Support check under a 2×2 footprint:</span>
+<span class="kw">var</span> feet = <span class="kw">new</span> <span class="type">VoxelBox</span>(x, y - <span class="num">1</span>, z, x + <span class="num">2</span>, y, z + <span class="num">2</span>);
+<span class="kw">bool</span> hasSupport = collisionChannel.Any(feet, <span class="type">VoxelFilter</span>.NonZero);
+
+<span class="cmt">// Masked bitfield count and nearest water search:</span>
+<span class="kw">int</span> solidCount = blocks.CountMatches(searchBox, <span class="type">VoxelFilter</span>.Masked(<span class="num">0x0Fu</span>, <span class="num">0x07u</span>));
+<span class="kw">if</span> (blocks.TryFindNearest(x, y, z, radius: <span class="num">8</span>, <span class="type">VoxelFilter</span>.EqualTo(waterId), <span class="kw">out var</span> water))
+{
+    <span class="cmt">// water.X, water.Y, water.Z, water.Value</span>
+}
+
+<span class="cmt">// Bounded hit enumeration into stack memory (0 B allocation):</span>
+<span class="type">Span</span>&lt;<span class="type">VoxelHit</span>&gt; hits = <span class="kw">stackalloc</span> <span class="type">VoxelHit</span>[<span class="num">64</span>];
+<span class="kw">bool</span> complete = blocks.Query(searchBox, <span class="type">VoxelFilter</span>.NonZero, hits, <span class="kw">out int</span> written);
+
+<span class="cmt">// Sliding ring-indexed neighborhood window (refreshes only newly entering slabs):</span>
+<span class="kw">var</span> cache = <span class="kw">new</span> <span class="type">OctreeNeighborhoodCache</span>(side: <span class="num">8</span>); <span class="cmt">// or OctreeNeighborhoodSpan over stackalloc</span>
+<span class="kw">int</span> refreshed = cache.Update(collisionChannel, entityX, entityY, entityZ);
+<span class="kw">bool</span> solidBelow = cache.Get(entityX, entityY - <span class="num">1</span>, entityZ) != <span class="num">0</span>;</code></pre>
+          </div>
+        </section>
+
+        <!-- 7. MULTI-CHANNEL CHUNKS & SIDE CHANNELS -->
+        <section class="docs-section" id="chunks">
+          <p class="eyebrow">Composition</p>
+          <h2>
+            Multi-Channel Chunks &amp; Side Channels
+            <a class="heading-anchor" href="#chunks" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>OctreeChunk</code> and <code>OctreeChunk&lt;T&gt;</code>
+            compose independently encoded voxel channels (material, collision,
+            light, fluid, etc.) under one depth. Updating one channel via
+            <code>WithDenseChannel</code> shares every unchanged channel array
+            without re-encoding.
+          </p>
+          <p>
+            <code>OctreeChunkSpan</code> and
+            <code>OctreeChunkSpan&lt;T&gt;</code> provide zero-copy,
+            stack-bound access directly over serialized chunk packets.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Multi-channel chunk packets, OctreeChunkSpan &amp; side channels</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">const int</span> levels = <span class="num">5</span>, channels = <span class="num">4</span>;
+<span class="kw">var</span> denseValues = <span class="kw">new uint</span>[(<span class="num">1</span> &lt;&lt; (levels * <span class="num">3</span>)) * channels];
+<span class="kw">var</span> dense = <span class="kw">new</span> <span class="type">DenseVoxelBlockSpan</span>(denseValues, levels, channels, <span class="type">DenseVoxelLayout</span>.Morton);
+dense[channel: <span class="num">0</span>, <span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>] = <span class="num">42u</span>; <span class="cmt">// Material</span>
+dense[channel: <span class="num">1</span>, <span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>] = <span class="num">1u</span>;  <span class="cmt">// Collision</span>
+
+<span class="type">OctreeChunk</span> chunk = <span class="type">OctreeChunk</span>.FromDense(levels, channels, denseValues, <span class="type">DenseVoxelLayout</span>.Morton);
+
+<span class="cmt">// Selective single-channel rebuild; channels 0..2 remain shared:</span>
+dense.GetChannelSpan(<span class="num">3</span>).Fill(<span class="num">12u</span>);
+chunk = chunk.WithDenseChannel(<span class="num">3</span>, dense.GetChannelSpan(<span class="num">3</span>), <span class="type">DenseVoxelLayout</span>.Morton);
+
+<span class="cmt">// Chunk-level side channels (non-voxel payloads like navmesh or metadata):</span>
+<span class="kw">const int</span> navId = <span class="num">100</span>;
+chunk.CreateSideChannel(navId, byteLength: <span class="num">16</span> * <span class="kw">sizeof</span>(<span class="kw">float</span>));
+<span class="type">Span</span>&lt;<span class="kw">float</span>&gt; nav = chunk.GetSideChannel&lt;<span class="kw">float</span>&gt;(navId);
+nav[<span class="num">0</span>] = <span class="num">1.5f</span>;
+
+<span class="cmt">// Serialize into a reusable buffer and read zero-copy with OctreeChunkSpan:</span>
+<span class="kw">var</span> packet = <span class="kw">new byte</span>[chunk.SerializedLength];
+<span class="kw">if</span> (chunk.TryCopyEncodedTo(packet, <span class="kw">out int</span> used) &amp;&amp;
+    <span class="type">OctreeChunkSpan</span>.TryCreateValidated(packet.AsSpan(<span class="num">0</span>, used), <span class="kw">out var</span> view))
+{
+    <span class="kw">uint</span> material = view.GetChannel(<span class="num">0</span>).Get(<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>);
+    <span class="kw">foreach</span> (<span class="type">ReadOnlySpan</span>&lt;<span class="kw">byte</span>&gt; chBytes <span class="kw">in</span> view.EnumerateChannelData()) { }
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- 8. EDITING: HOT & DEFERRED CHUNKS -->
+        <section class="docs-section" id="editing">
+          <p class="eyebrow">Mutation Workflows</p>
+          <h2>
+            Editing: Hot &amp; Deferred Chunks
+            <a class="heading-anchor" href="#editing" aria-label="Permalink">#</a>
+          </h2>
+          <div class="docs-card-grid">
+            <div class="docs-card">
+              <h4><code>HotOctreeChunk&lt;T&gt;</code></h4>
+              <p>
+                Decodes all channels once into an exclusively owned Morton
+                buffer for bulk sculpting or fluid simulation, then encodes once
+                on <code>Commit()</code> / <code>UnmarkHot()</code>.
+              </p>
+            </div>
+            <div class="docs-card">
+              <h4><code>DeferredOctreeChunk&lt;T&gt;</code></h4>
+              <p>
+                Stores sparse point writes beside the compressed snapshot and
+                patches touched octree branches incrementally in
+                <code>O(edits × levels)</code>. Overflow materializes only
+                affected channels.
+              </p>
+            </div>
+            <div class="docs-card">
+              <h4><code>DeferredChunkStore&lt;T&gt;</code></h4>
+              <p>
+                Synchronized multi-chunk overlay backed by a lock-free
+                open-addressed flat table with 128 B-padded per-chunk slots and
+                bounded parallel <code>Repackage(maxChunks)</code>.
+              </p>
+            </div>
+          </div>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Hot chunk editing &amp; DeferredChunkStore batch repackaging</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="cmt">// 1. Intensive edits via HotOctreeChunk:</span>
+<span class="type">HotOctreeChunk</span> hot = chunk.MarkHot();
+hot[channel: <span class="num">0</span>, <span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>] = <span class="num">43u</span>;
+<span class="type">OctreeChunk</span> hotSnapshot = hot.UnmarkHot();
+
+<span class="cmt">// 2. Sparse point writes with scheduled multi-chunk repackaging:</span>
+<span class="kw">using var</span> store = <span class="kw">new</span> <span class="type">DeferredChunkStore</span>(capacity: <span class="num">256</span>, deferredWritesEnabled: <span class="kw">true</span>);
+<span class="kw">var</span> addr = <span class="kw">new</span> <span class="type">ChunkAddress</span>(lodLevel: <span class="num">0</span>, chunkX: -<span class="num">1</span>, chunkY: <span class="num">0</span>, chunkZ: <span class="num">2</span>);
+store.SetChunk(addr, hotSnapshot);
+store.Set(addr, channel: <span class="num">0</span>, x: <span class="num">1</span>, y: <span class="num">2</span>, z: <span class="num">3</span>, value: <span class="num">44u</span>);
+
+<span class="kw">uint</span> immediateRead = store.Get(addr, <span class="num">0</span>, <span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>); <span class="cmt">// Read-your-writes: 44</span>
+<span class="type">ChunkAddress</span>[] pending = store.GetPendingRepackageChunks();
+<span class="kw">int</span> processed = store.Repackage(maxChunks: <span class="num">4</span>);
+<span class="type">OctreeChunk</span> published = store.GetChunk(addr);</code></pre>
+          </div>
+        </section>
+
+        <!-- 9. UNBOUNDED WORLDENTITY & STORAGE -->
+        <section class="docs-section" id="world-entity">
+          <p class="eyebrow">Worlds &amp; Persistence</p>
+          <h2>
+            Unbounded <code>WorldEntity</code>, Disk Storage &amp; LOD
+            <a class="heading-anchor" href="#world-entity" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>WorldEntity</code> and <code>WorldEntity&lt;T&gt;</code>
+            provide an unbounded signed 64-bit coordinate space backed by a
+            zero-write-barrier L0 MRU slot, an O(1) 64-slot 2-way cache, and a
+            chunk dictionary. Power-of-two chunk sizes route signed global
+            coordinates by arithmetic bit-shift (<code>ChunkShift</code>).
+          </p>
+          <p>
+            When configured with <code>ChunkStorageOptions</code>, chunks
+            persist in two-level hex-sharded <code>.vxc</code> files with a
+            48-byte checked header (coordinates, LOD level, codec, lengths, and
+            4-lane <code>PCLMULQDQ</code> IEEE CRC-32) written atomically via
+            same-directory temporary file replacement.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Disk-backed streaming, LRU residency target &amp; caller-generated LOD</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using</span> System.IO.Compression;
+<span class="kw">using</span> Tedd.Voxtree;
+
+<span class="kw">var</span> storage = <span class="kw">new</span> <span class="type">ChunkStorageOptions</span>(<span class="str">"world/chunks"</span>)
+{
+    Compression = <span class="type">ChunkCompression</span>.Zstandard, <span class="cmt">// Native on .NET 11; use Brotli on .NET 10/NS2.1</span>
+    CompressionLevel = <span class="type">CompressionLevel</span>.Fastest,
+    MaximumSideChannelBytes = <span class="num">64</span> * <span class="num">1024</span> * <span class="num">1024</span>
+};
+
+<span class="kw">var</span> world = <span class="kw">new</span> <span class="type">WorldEntity</span>(
+    chunkSize: <span class="num">32</span>,
+    channelCount: <span class="num">4</span>,
+    storage,
+    maxResidentBytes: <span class="num">512L</span> * <span class="num">1024</span> * <span class="num">1024</span>);
+
+world.SetChunk(chunkX: -<span class="num">1</span>, chunkY: <span class="num">0</span>, chunkZ: <span class="num">2</span>, chunk); <span class="cmt">// Marks dirty</span>
+world.SaveAllChunks();                                   <span class="cmt">// Parallel pooled save of dirty chunks</span>
+world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span class="num">2</span>);                             <span class="cmt">// Flushes if dirty, then unloads</span>
+
+<span class="cmt">// Automatic on-demand reload; absent files materialize as clean implicit-zero chunks:</span>
+<span class="kw">uint</span> material = world.Get(channel: <span class="num">0</span>, x: -<span class="num">1</span>, y: <span class="num">7</span>, z: <span class="num">64</span>);
+
+<span class="cmt">// Dynamic soft memory budget (EstimatedResidentBytes counts serialized packet bytes):</span>
+world.MaxResidentBytes = <span class="num">256L</span> * <span class="num">1024</span> * <span class="num">1024</span>;
+<span class="kw">int</span> evicted = world.TrimToMemoryTarget(); <span class="cmt">// Saves dirty LRU chunks before eviction</span>
+
+<span class="cmt">// Caller-generated LOD layers (LOD N covers chunkSize &lt;&lt; N base voxels per axis):</span>
+<span class="type">ChunkAddress</span> lod2 = world.GetChunkAddress(lodLevel: <span class="num">2</span>, x: -<span class="num">1</span>, y: <span class="num">7</span>, z: <span class="num">128</span>);
+world.SetChunk(lod2, externallyGeneratedLodChunk);
+world.SaveChunk(lod2);
+<span class="kw">uint</span> coarse = world.GetLod(lodLevel: <span class="num">2</span>, channel: <span class="num">0</span>, x: -<span class="num">1</span>, y: <span class="num">7</span>, z: <span class="num">128</span>);</code></pre>
+          </div>
+
+          <div class="callout warn">
+            <p class="callout-title">Side-channel dirty tracking &amp; thread safety</p>
+            <p>
+              <code>WorldEntity</code> is not thread-safe and performs
+              synchronous I/O. Mutating bytes directly through
+              <code>chunk.GetSideChannel&lt;T&gt;(id)</code> cannot notify the
+              world's dirty tracker — call <code>SetChunk</code> again or
+              <code>SaveChunk</code> explicitly after modifying a side channel.
+            </p>
+          </div>
+        </section>
+
+        <!-- 10. BOUNDED SPARSE OCTREEWORLD -->
+        <section class="docs-section" id="octree-world">
+          <p class="eyebrow">Sparse Outer Arena</p>
+          <h2>
+            Bounded Sparse <code>OctreeWorld</code>
+            <a class="heading-anchor" href="#octree-world" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>OctreeWorld</code> and <code>OctreeWorld&lt;T&gt;</code>
+            represent a finite power-of-two region up to depth
+            <strong>20</strong> (<code>1,048,576³</code> voxels) using a
+            fixed-capacity recyclable outer octree arena. Unlike
+            <code>WorldEntity</code>, <code>OctreeWorld</code> explicitly
+            distinguishes <strong>Unloaded</strong>, <strong>Empty</strong>
+            (known air), and <strong>Loaded</strong> regions, and is
+            thread-safe via optimistic SeqLock reads plus 64 padded reader
+            stripes.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Streaming regions, manifests &amp; caller-owned arena workspace</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using var</span> world = <span class="kw">new</span> <span class="type">OctreeWorld</span>(
+    levels: <span class="num">10</span>, chunkLevels: <span class="num">5</span>, channelCount: <span class="num">4</span>,
+    chunkCapacity: <span class="num">256</span>, branchCapacity: <span class="num">2048</span>);
+
+<span class="cmt">// Distinguish known air from unloaded space:</span>
+world.TrySetEmptyRegion(x: <span class="num">32</span>, y: <span class="num">0</span>, z: <span class="num">0</span>, levels: <span class="num">5</span>);
+world.LoadChunk(chunkX: <span class="num">0</span>, chunkY: <span class="num">0</span>, chunkZ: <span class="num">0</span>, chunk);
+
+<span class="kw">var</span> queryBox = <span class="kw">new</span> <span class="type">VoxelBox</span>(<span class="num">0</span>, <span class="num">0</span>, <span class="num">0</span>, <span class="num">64</span>, <span class="num">32</span>, <span class="num">32</span>);
+<span class="kw">if</span> (world.TryAny(queryBox, channel: <span class="num">1</span>, <span class="type">VoxelFilter</span>.NonZero, <span class="kw">out bool</span> hit))
+{
+    <span class="cmt">// Conclusive: either a match was found, or the entire box is known.</span>
+}
+
+<span class="cmt">// Export and translate a region manifest into a larger world (depth 16 = 65536³):</span>
+<span class="kw">var</span> manifest = <span class="kw">new</span> <span class="type">OctreeWorldRegion</span>[<span class="num">1</span> + <span class="num">7</span> * world.BranchCount];
+world.QueryRegions(<span class="kw">new</span> <span class="type">VoxelBox</span>(<span class="num">0</span>, <span class="num">0</span>, <span class="num">0</span>, <span class="num">1024</span>, <span class="num">1024</span>, <span class="num">1024</span>), manifest, <span class="kw">out int</span> count);
+
+<span class="cmt">// Optional zero-allocation caller-owned arena backing memory:</span>
+<span class="kw">var</span> workspace = <span class="kw">new int</span>[<span class="type">OctreeWorld</span>.GetRequiredWorkspaceLength(<span class="num">2048</span>, <span class="num">256</span>)];
+<span class="kw">var</span> slots = <span class="kw">new</span> <span class="type">OctreeChunk</span>?[<span class="num">256</span>];
+<span class="kw">using var</span> pooledWorld = <span class="kw">new</span> <span class="type">OctreeWorld</span>(<span class="num">10</span>, <span class="num">5</span>, <span class="num">4</span>, workspace, slots, branchCapacity: <span class="num">2048</span>);</code></pre>
+          </div>
+        </section>
+
+        <!-- 11. TREE64 FORMATS V1 & V2 -->
+        <section class="docs-section" id="tree64">
+          <p class="eyebrow">Tree64 &amp; GPU</p>
+          <h2>
+            <code>Tree64</code> Formats (v1 &amp; v2) &amp; Trusted Views
+            <a class="heading-anchor" href="#tree64" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>Tree64</code>, <code>Tree64&lt;T&gt;</code>,
+            <code>Tree64Span</code>, and <code>Tree64Span&lt;T&gt;</code> encode
+            a cubic voxel channel (levels <code>0..10</code>, up to
+            <code>1024³</code>) as a 32-bit word-aligned <strong>64-tree</strong>
+            (<code>4×4×4</code> branching factor per level with 64-bit
+            <code>ChildMask</code> and <code>LeafMask</code> bitmasks). Every
+            packet can be queried on CPU and bound directly as a GPU storage
+            buffer (Vulkan / OpenGL / WebGPU SSBO).
+          </p>
+
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Attribute</th>
+                  <th>Format v1 (<code>Tree64FormatVersion.V1</code>, default)</th>
+                  <th>Format v2 (<code>Tree64FormatVersion.V2</code>, opt-in)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th>Header size</th>
+                  <td>16 bytes (4 <code>uint</code> words)</td>
+                  <td>32 bytes (8 <code>uint</code> words)</td>
+                </tr>
+                <tr>
+                  <th>Internal node</th>
+                  <td>24 bytes (<code>Tree64Node</code>, shared for internal &amp; leaf)</td>
+                  <td>32 bytes (<code>Tree64InternalNodeV2</code>, 2 per 64 B cache line, zero splits)</td>
+                </tr>
+                <tr>
+                  <th>Leaf node (<code>4×4×4</code>)</th>
+                  <td>24 bytes (<code>Tree64Node</code>)</td>
+                  <td>16 bytes (<code>Tree64LeafNodeV2</code>, 4 per 64 B cache line, ~31% smaller node table)</td>
+                </tr>
+                <tr>
+                  <th>Value table alignment</th>
+                  <td>4-byte / natural aligned</td>
+                  <td>16-byte aligned (<code>std430</code> &amp; SIMD friendly)</td>
+                </tr>
+                <tr>
+                  <th>GPU shaders</th>
+                  <td>Custom shader reader</td>
+                  <td>Built-in zero-dependency GLSL 4.60 shaders (<code>Tree64GpuShaders</code>)</td>
+                </tr>
+                <tr>
+                  <th>Auto-dispatch</th>
+                  <td colspan="2">All readers, validators, <code>CopyTo</code>, <code>ToOctree</code>, <code>WithVoxel</code>, and <code>MutableTree64</code> transparently dispatch on both v1 and v2 headers (check <code>EncodingVersion</code>).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Trusted &amp; zero-copy wrappers</h3>
+          <p>
+            When working with already-verified engine buffers, mapped GPU
+            readbacks, or memory-mapped files, bypass the O(nodes) topology
+            walk with O(1) header-only trusted wrappers:
+          </p>
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Tree64BuildOptions &amp; zero-copy trusted wrappers</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="cmt">// Select Format v2 and optional concurrency cap:</span>
+<span class="kw">var</span> opts = <span class="type">Tree64BuildOptions</span>.FormatV2; <span class="cmt">// or new Tree64BuildOptions(maxDegreeOfParallelism: 1, Tree64FormatVersion.V2)</span>
+
+<span class="kw">var</span> tree = <span class="kw">new</span> <span class="type">Tree64</span>(levels: <span class="num">6</span>);
+tree.Build(denseVoxels, opts, <span class="type">DenseVoxelLayout</span>.Brick4x4x4);
+
+<span class="cmt">// Zero-copy 32-bit word view for Vulkan/DX12 SSBO upload:</span>
+<span class="type">ReadOnlySpan</span>&lt;<span class="kw">uint</span>&gt; ssboWords = tree.AsWords();
+
+<span class="cmt">// O(1) header-only trusted span (66× faster single-shot reads vs untrusted validation):</span>
+<span class="type">Tree64Span</span> trustedView = <span class="type">Tree64Span</span>.CreateTrusted(ssboWords);
+
+<span class="cmt">// Zero-copy owned wrappers (308× faster vs FromEncoded, -561 KB/op):</span>
+<span class="type">Tree64</span> ownedFromArray  = <span class="type">Tree64</span>.FromTrustedBuffer(encodedBytes);
+<span class="type">Tree64</span> ownedFromMemory = <span class="type">Tree64</span>.FromTrustedMemory(mappedMemory);</code></pre>
+          </div>
+        </section>
+
+        <!-- 12. DIRECT CONVERTERS & CONVERTBATCH -->
+        <section class="docs-section" id="tree64-converters">
+          <p class="eyebrow">Direct GPU Buffer Streaming</p>
+          <h2>
+            Converters, Scratch Workspaces &amp; <code>ConvertBatch</code>
+            <a class="heading-anchor" href="#tree64-converters" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>Tree64FullConverter</code> (full density) and
+            <code>Tree64ShellConverter</code> (6-connected or 26-connected AVX2
+            bitwise interior culling) stream directly from
+            <code>Octree</code> / <code>Octree&lt;T&gt;</code> /
+            <code>OctreeSpan</code> or any of the eight dense layouts straight
+            into caller-owned <code>Span&lt;uint&gt;</code> or
+            <code>Span&lt;byte&gt;</code> staging buffers with zero intermediate
+            copies and atomic undersized-buffer rejection.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Direct-buffer streaming, reusable scratch, ConvertBatch &amp; TryToOctree</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="cmt">// Per-worker reusable scratch eliminates ArrayPool traffic in steady state:</span>
+<span class="kw">using var</span> scratch = <span class="kw">new</span> <span class="type">Tree64ConverterScratch</span>&lt;<span class="kw">uint</span>&gt;(initialLevels: <span class="num">6</span>);
+<span class="kw">var</span> v2Single = <span class="kw">new</span> <span class="type">Tree64BuildOptions</span>(maxDegreeOfParallelism: <span class="num">1</span>, <span class="type">Tree64FormatVersion</span>.V2);
+
+<span class="cmt">// Stream exposed 6-connected shell straight into a mapped Vulkan staging buffer:</span>
+<span class="type">Span</span>&lt;<span class="kw">byte</span>&gt; gpuBytes = GetMappedStagingBytes();
+<span class="kw">bool</span> ok = <span class="type">Tree64ShellConverter</span>.TryConvert(
+    sourceOctree, gpuBytes, <span class="kw">out int</span> bytesWritten,
+    scratch, v2Single, <span class="type">Tree64ShellConnectivity</span>.SixConnected);
+
+<span class="cmt">// Outer-parallel batch conversion (1 chunk per core, zero inner barriers):</span>
+<span class="type">Tree64</span>[] fullBatch  = <span class="type">Tree64FullConverter</span>.ConvertBatch(octreeBatch, <span class="type">Tree64BuildOptions</span>.FormatV2);
+<span class="type">Tree64</span>[] shellBatch = <span class="type">Tree64ShellConverter</span>.ConvertBatch(
+    octreeBatch, <span class="type">Tree64ShellConnectivity</span>.TwentySixConnected, <span class="type">Tree64BuildOptions</span>.FormatV2);
+
+<span class="cmt">// Zero-allocation Tree64 (v1 or v2) -&gt; Octree&lt;T&gt; v2 conversion:</span>
+<span class="kw">var</span> octBuf = <span class="kw">new byte</span>[<span class="type">Octree</span>&lt;<span class="kw">uint</span>&gt;.GetMaximumSize(levels: <span class="num">6</span>)];
+fullBatch[<span class="num">0</span>].TryToOctree(octBuf, <span class="kw">out int</span> octBytes);</code></pre>
+          </div>
+        </section>
+
+        <!-- 13. PROCEDURAL SAMPLERS -->
+        <section class="docs-section" id="tree64-samplers">
+          <p class="eyebrow">Procedural Generation</p>
+          <h2>
+            Top-Down Samplers &amp; <code>ITree64BatchSampler&lt;T&gt;</code>
+            <a class="heading-anchor" href="#tree64-samplers" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            Build procedural terrain, SDFs, or CSG volumes directly into a
+            compressed <code>Tree64</code> without allocating a dense voxel
+            array. Voxtree provides three struct-constrained sampler tiers:
+          </p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Interface</th>
+                  <th>Builder Methods</th>
+                  <th>When to use</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>ITree64Sampler&lt;T&gt;</code></th>
+                  <td><code>BuildTopDown</code>, <code>BuildTopDownParallel</code>, <code>TryBuildTopDown*</code></td>
+                  <td>Simple per-node <code>ClassifyNode</code> with 64-slot output span.</td>
+                </tr>
+                <tr>
+                  <th><code>ITree64FastSampler&lt;T&gt;</code></th>
+                  <td><code>BuildTopDownFast</code>, <code>BuildTopDownFastParallel</code>, <code>TryBuildTopDownFast*</code></td>
+                  <td>Adds O(1) <code>TryClassifySubcube</code> pruning and pre-compacted leaf output.</td>
+                </tr>
+                <tr>
+                  <th><code>ITree64BatchSampler&lt;T&gt;</code> <span class="badge aqua">New in 3.6</span></th>
+                  <td><code>BuildTopDownBatch</code>, <code>BuildTopDownBatchParallel</code>, <code>TryBuildTopDownBatch*</code></td>
+                  <td>Evaluates entire <code>4×4×4</code> leaf bricks in straight-line SIMD into <code>brick64</code>; codec runs AVX2 leaf compression &amp; zero-BFS parallel Format v2 emission (<strong>7.46×</strong> seq / <strong>2.93×</strong> par V2).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Implementing ITree64BatchSampler&lt;uint&gt; for Format v2 parallel builds</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">struct</span> <span class="type">SphereBatchSampler</span> : <span class="type">ITree64BatchSampler</span>&lt;<span class="kw">uint</span>&gt;
+{
+    <span class="kw">public float</span> CenterX, CenterY, CenterZ, Radius;
+    <span class="kw">public uint</span> Material;
+
+    <span class="kw">public</span> <span class="type">Tree64SubcubeClassification</span> TryClassifySubcube(
+        <span class="kw">int</span> x, <span class="kw">int</span> y, <span class="kw">int</span> z, <span class="kw">int</span> shift, <span class="kw">out uint</span> uniformValue)
+    {
+        <span class="kw">float</span> half = (<span class="num">1</span> &lt;&lt; shift) * <span class="num">0.5f</span>;
+        <span class="kw">float</span> diag = half * <span class="num">1.7320508f</span>;
+        <span class="kw">float</span> dx = (x + half) - CenterX, dy = (y + half) - CenterY, dz = (z + half) - CenterZ;
+        <span class="kw">float</span> dist = <span class="type">MathF</span>.Sqrt(dx * dx + dy * dy + dz * dz);
+        <span class="kw">if</span> (dist - diag &gt; Radius) { uniformValue = <span class="num">0u</span>; <span class="kw">return</span> <span class="type">Tree64SubcubeClassification</span>.Empty; }
+        <span class="kw">if</span> (dist + diag &lt;= Radius) { uniformValue = Material; <span class="kw">return</span> <span class="type">Tree64SubcubeClassification</span>.Uniform; }
+        uniformValue = <span class="num">0u</span>;
+        <span class="kw">return</span> <span class="type">Tree64SubcubeClassification</span>.Mixed;
+    }
+
+    <span class="kw">public void</span> ClassifyInternalNode(
+        <span class="kw">int</span> px, <span class="kw">int</span> py, <span class="kw">int</span> pz, <span class="kw">int</span> childShift, <span class="kw">ulong</span> activeMask,
+        <span class="kw">out ulong</span> subdivideMask, <span class="kw">out ulong</span> leafMask, <span class="type">Span</span>&lt;<span class="kw">uint</span>&gt; slotValues)
+    {
+        subdivideMask = <span class="num">0</span>; leafMask = <span class="num">0</span>;
+        <span class="kw">int</span> step = <span class="num">1</span> &lt;&lt; childShift;
+        <span class="kw">for</span> (<span class="kw">ulong</span> rem = activeMask; rem != <span class="num">0</span>; rem &amp;= rem - <span class="num">1</span>)
+        {
+            <span class="kw">int</span> b = <span class="type">BitOperations</span>.TrailingZeroCount(rem);
+            <span class="kw">var</span> kind = TryClassifySubcube(
+                px + ((b &gt;&gt; <span class="num">4</span>) &amp; <span class="num">3</span>) * step,
+                py + ((b &gt;&gt; <span class="num">2</span>) &amp; <span class="num">3</span>) * step,
+                pz + (b &amp; <span class="num">3</span>) * step, childShift, <span class="kw">out uint</span> u);
+            <span class="kw">if</span> (kind == <span class="type">Tree64SubcubeClassification</span>.Uniform) { leafMask |= <span class="num">1UL</span> &lt;&lt; b; slotValues[b] = u; }
+            <span class="kw">else if</span> (kind == <span class="type">Tree64SubcubeClassification</span>.Mixed) { subdivideMask |= <span class="num">1UL</span> &lt;&lt; b; }
+        }
+    }
+
+    <span class="kw">public</span> <span class="type">Tree64SubcubeClassification</span> FillLeafBrick4x4x4(
+        <span class="kw">int</span> bx, <span class="kw">int</span> by, <span class="kw">int</span> bz, <span class="type">Span</span>&lt;<span class="kw">uint</span>&gt; brick64, <span class="kw">out uint</span> uniformValue)
+    {
+        <span class="kw">var</span> coarse = TryClassifySubcube(bx, by, bz, <span class="num">2</span>, <span class="kw">out</span> uniformValue);
+        <span class="kw">if</span> (coarse != <span class="type">Tree64SubcubeClassification</span>.Mixed) <span class="kw">return</span> coarse;
+
+        <span class="kw">float</span> rSq = Radius * Radius;
+        <span class="kw">for</span> (<span class="kw">int</span> lx = <span class="num">0</span>; lx &lt; <span class="num">4</span>; lx++)
+        <span class="kw">for</span> (<span class="kw">int</span> ly = <span class="num">0</span>; ly &lt; <span class="num">4</span>; ly++)
+        <span class="kw">for</span> (<span class="kw">int</span> lz = <span class="num">0</span>; lz &lt; <span class="num">4</span>; lz++)
+        {
+            <span class="kw">float</span> dx = (bx + lx + <span class="num">0.5f</span>) - CenterX;
+            <span class="kw">float</span> dy = (by + ly + <span class="num">0.5f</span>) - CenterY;
+            <span class="kw">float</span> dz = (bz + lz + <span class="num">0.5f</span>) - CenterZ;
+            brick64[(lx &lt;&lt; <span class="num">4</span>) | (ly &lt;&lt; <span class="num">2</span>) | lz] = (dx*dx + dy*dy + dz*dz &lt;= rSq) ? Material : <span class="num">0u</span>;
+        }
+        <span class="kw">return</span> <span class="type">Tree64SubcubeClassification</span>.Mixed;
+    }
+}
+
+<span class="kw">var</span> sampler = <span class="kw">new</span> <span class="type">SphereBatchSampler</span> { CenterX = <span class="num">32</span>, CenterY = <span class="num">32</span>, CenterZ = <span class="num">32</span>, Radius = <span class="num">24</span>, Material = <span class="num">7u</span> };
+<span class="kw">var</span> planet = <span class="kw">new</span> <span class="type">Tree64</span>(levels: <span class="num">6</span>);
+planet.BuildTopDownBatchParallel(sampler, <span class="type">Tree64BuildOptions</span>.FormatV2);
+
+<span class="cmt">// Or write directly into a caller-owned GPU word buffer with 0 B allocation:</span>
+<span class="type">Tree64</span>.TryBuildTopDownBatchParallel(<span class="num">6</span>, sampler, gpuWords, <span class="kw">out int</span> wordsWritten, <span class="type">Tree64BuildOptions</span>.FormatV2);</code></pre>
+          </div>
+        </section>
+
+        <!-- 14. BATCHED QUERIES & RAYCASTING -->
+        <section class="docs-section" id="tree64-queries">
+          <p class="eyebrow">Real-Time Raytracing</p>
+          <h2>
+            Batched Queries, Region Decode &amp; AVX2 Raycasting
+            <a class="heading-anchor" href="#tree64-queries" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>Tree64</code> and <code>Tree64Span</code> expose single-ray
+            and batched hierarchical 3D DDA traversal (<code>Raycast</code>,
+            <code>RaycastBatch</code> in AoS <code>Vector3</code> and SoA
+            <code>float</code> lane forms), coherent 4-wide SIMD
+            <code>GetBatch</code> with a <code>shift == 2</code>
+            (<code>16³</code>) parent-node cache, and AVX2-accelerated
+            AABB-pruned <code>CopyRegion</code>.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">GetBatch, CopyRegion &amp; RaycastBatch (AoS / SoA)</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using</span> System.Numerics;
+
+<span class="cmt">// Single hierarchical DDA raycast:</span>
+<span class="kw">if</span> (tree.Raycast(<span class="kw">new</span> <span class="type">Vector3</span>(<span class="num">0.5f</span>, <span class="num">32f</span>, -<span class="num">5f</span>), <span class="kw">new</span> <span class="type">Vector3</span>(<span class="num">0</span>, <span class="num">0</span>, <span class="num">1</span>), maxDistance: <span class="num">256f</span>, <span class="kw">out var</span> hit))
+{
+    <span class="cmt">// hit.Distance, hit.X/Y/Z, hit.LodLevel, hit.LeafSize, hit.NormalX/Y/Z, hit.Value, hit.Steps</span>
+}
+
+<span class="cmt">// Batched AoS raycasting with 8-wide AVX2 AABB slab pre-culling + parallel chunking:</span>
+<span class="kw">int</span> hitCount = tree.RaycastBatch(origins, directions, maxDistance: <span class="num">256f</span>, hits, hitMask);
+
+<span class="cmt">// Structure-of-Arrays (SoA) batch raycasting (zero AoS gather overhead):</span>
+<span class="kw">int</span> soaHits = tree.RaycastBatch(ox, oy, oz, dx, dy, dz, maxDistance: <span class="num">256f</span>, hits, hitMask);
+
+<span class="cmt">// Coherent 4-wide Vector128 SIMD batch point queries (and optional leaf LOD output):</span>
+tree.GetBatch(xs, ys, zs, valuesOut);
+tree.GetBatch(xs, ys, zs, valuesOut, lodOut);
+
+<span class="cmt">// AABB-pruned sparse sub-box extraction (AVX2 CopyRegionLeaf4):</span>
+tree.CopyRegion(minX: <span class="num">16</span>, minY: <span class="num">8</span>, minZ: <span class="num">16</span>, sizeX: <span class="num">16</span>, sizeY: <span class="num">16</span>, sizeZ: <span class="num">16</span>, subBoxOut);</code></pre>
+          </div>
+        </section>
+
+        <!-- 15. INCREMENTAL EDITS & TRYFLUSHINPLACE -->
+        <section class="docs-section" id="mutable-tree64">
+          <p class="eyebrow">Sub-Microsecond GPU Updates</p>
+          <h2>
+            Incremental Edits: <code>WithVoxel</code>, <code>MutableTree64</code> &amp; <code>TryFlushInPlace</code>
+            <a class="heading-anchor" href="#mutable-tree64" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            For single immutable edits, <code>WithVoxel(x, y, z, value)</code>
+            and <code>WithBrick4x4x4(bx, by, bz, brick64)</code> patch only the
+            root-to-leaf path via direct single-copy splices across both Format
+            v1 and v2.
+          </p>
+          <p>
+            For frame-by-frame voxel editing targeting a mapped GPU staging
+            buffer, <code>MutableTree64&lt;T&gt;</code> /
+            <code>MutableTree64</code> maintains a pooled
+            <code>Brick4x4x4</code> grid with a <code>ulong[]</code> dirty
+            bitmap:
+          </p>
+          <ul>
+            <li>
+              <code>Set</code> / <code>SetBrick4x4x4</code> run in O(1) and mark
+              only the modified <code>4×4×4</code> brick.
+            </li>
+            <li>
+              <code>TryFlush(buffer, out written, options)</code> re-encodes
+              only dirty bricks with <strong>0 B/op</strong> steady-state
+              allocations across all targets (Format v1 and Format v2).
+            </li>
+            <li>
+              <code>TryFlushInPlace(buffer, ref written, options)</code> patches
+              modified leaf masks and value slices <strong>directly inside</strong>
+              the caller-owned GPU staging buffer in <strong>~774 ns</strong>
+              (0 B/op, 12.1× faster than full <code>TryFlush</code>) whenever
+              topology and value counts are preserved, seamlessly falling back
+              to full <code>TryFlush</code> on structural splits or collapses.
+            </li>
+          </ul>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Sub-microsecond in-place GPU buffer patching</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using var</span> editable = <span class="kw">new</span> <span class="type">MutableTree64</span>(sourceTree);
+<span class="type">Span</span>&lt;<span class="kw">uint</span>&gt; stagingWords = GetMappedGpuBuffer();
+<span class="kw">int</span> wordsWritten = <span class="num">0</span>;
+
+<span class="cmt">// First flush emits the full Format v2 packet and records brick offsets:</span>
+editable.TryFlushInPlace(stagingWords, <span class="kw">ref</span> wordsWritten, <span class="type">Tree64BuildOptions</span>.FormatV2);
+
+<span class="cmt">// Frame edits: O(1) writes into Brick4x4x4 backing grid:</span>
+editable[<span class="num">12</span>, <span class="num">24</span>, <span class="num">36</span>] = <span class="num">9u</span>;
+editable.SetBrick4x4x4(brickX: <span class="num">1</span>, brickY: <span class="num">2</span>, brickZ: <span class="num">3</span>, brick64);
+
+<span class="cmt">// Patches only modified bricks in place (~774 ns, 0 B/op):</span>
+editable.TryFlushInPlace(stagingWords, <span class="kw">ref</span> wordsWritten, <span class="type">Tree64BuildOptions</span>.FormatV2);
+
+<span class="cmt">// Immutable snapshot alternative for isolated edits:</span>
+<span class="type">Tree64</span> updated = sourceTree.WithVoxel(<span class="num">12</span>, <span class="num">24</span>, <span class="num">36</span>, <span class="num">9u</span>);</code></pre>
+          </div>
+        </section>
+
+        <!-- 16. GLSL 4.60 GPU COMPUTE SHADERS -->
+        <section class="docs-section" id="gpu-shaders">
+          <p class="eyebrow">New in 3.6.0 · Zero-Dependency GLSL 4.60</p>
+          <h2>
+            <code>Tree64GpuShaders</code> (Vulkan / OpenGL / WebGPU)
+            <a class="heading-anchor" href="#gpu-shaders" aria-label="Permalink">#</a>
+          </h2>
+          <p>
+            <code>Tree64GpuShaders</code> exports eight self-contained
+            <strong>GLSL 4.60 <code>std430</code></strong> compute shader
+            sources, layout constants, and packet-length helpers for building,
+            decoding, and DDA-raycasting Binary Format v2 <code>uint</code>
+            <code>Tree64</code> packets directly on the GPU. Every shader
+            produces canonical Format v2 packets that pass
+            <code>Tree64Span.IsWellFormed()</code> on the CPU and match
+            <code>Tree64.Raycast</code> bit-for-bit (verified 100% parity on
+            RTX 4090).
+          </p>
+
+          <div class="pipeline-steps">
+            <div class="pipeline-step">
+              <span>Pass 1 · Classify</span>
+              <strong>4,096 Bricks (<code>64³</code>)</strong>
+              <p>
+                <code>subgroupBallot</code>/<code>subgroupAll</code> (64-wide,
+                32-wide, and portable atomic fallback) classifies each
+                <code>4×4×4</code> brick into <code>brickMeta[]</code> (64 KiB /
+                chunk).
+              </p>
+            </div>
+            <div class="pipeline-step">
+              <span>Pass 2 · Pack Topology</span>
+              <strong>Header, Nodes &amp; Offsets</strong>
+              <p>
+                One 64-thread workgroup per chunk emits the monotonic Format v2
+                header, internal &amp; leaf nodes, coarse values, and per-brick
+                <code>brickValOff[]</code> (16 KiB / chunk).
+              </p>
+            </div>
+            <div class="pipeline-step">
+              <span>Pass 3 · Scatter Values</span>
+              <strong>Compact Non-Zero Voxels</strong>
+              <p>
+                Only mixed bricks execute; active lanes compute prefix popcount
+                rank and scatter non-zero voxel IDs directly into the Format v2
+                value table.
+              </p>
+            </div>
+          </div>
+
+          <h3>Shader reference, bindings &amp; dispatch dimensions</h3>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Constant (<code>Tree64GpuShaders.*</code>)</th>
+                  <th>SSBO Bindings (<code>set = 0</code>)</th>
+                  <th>Push Constants</th>
+                  <th>Dispatch (<code>local_size_x = 64</code>)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>DecodeV2ToDenseLinearGlsl</code></th>
+                  <td><code>0</code>: ro <code>treeWords[]</code><br /><code>1</code>: wo <code>dense[]</code> (Linear XYZ)</td>
+                  <td><code>uvec4(treeStrideWords, denseStrideVoxels, levels, chunkCount)</code></td>
+                  <td><code>(brickSide, brickSide, brickSide * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>DecodeV2ToBrick4x4x4Glsl</code></th>
+                  <td><code>0</code>: ro <code>treeWords[]</code><br /><code>1</code>: wo <code>dense[]</code> (256 B coalesced Brick4x4x4)</td>
+                  <td><code>uvec4(treeStrideWords, denseStrideVoxels, levels, chunkCount)</code> (<code>levels &gt;= 2</code>)</td>
+                  <td><code>(brickSide, brickSide, brickSide * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>BuildV2Dense64Pass1BricksGlsl</code></th>
+                  <td><code>0</code>: ro <code>dense[]</code><br /><code>1</code>: wo <code>uvec4 brickMeta[]</code></td>
+                  <td><code>uvec4(denseStrideVoxels, layoutMode [0=Linear, 1=Brick4x4x4], chunkCount, 0)</code></td>
+                  <td><code>(16, 16, 16 * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>BuildV2ProceduralSphere64Pass1Glsl</code></th>
+                  <td><code>0</code>: wo <code>uvec4 brickMeta[]</code> (zero dense VRAM)</td>
+                  <td><code>vec4(cx, cy, cz, radius)</code>, <code>uvec4(insideMat, surfMask, chunkCount, 0)</code></td>
+                  <td><code>(16, 16, 16 * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>BuildV2FromBricks64Pass2PackGlsl</code></th>
+                  <td><code>0</code>: ro <code>brickMeta[]</code><br /><code>1</code>: wo <code>treeWords[]</code><br /><code>2</code>: wo <code>brickValOff[]</code></td>
+                  <td><code>uvec4(treeStrideWords, chunkCount, 0, 0)</code></td>
+                  <td><code>(chunkCount, 1, 1)</code></td>
+                </tr>
+                <tr>
+                  <th><code>BuildV2Dense64Pass3ScatterValuesGlsl</code></th>
+                  <td><code>0</code>: ro <code>dense[]</code>, <code>1</code>: ro <code>brickMeta[]</code><br /><code>2</code>: ro <code>brickValOff[]</code>, <code>3</code>: rw <code>treeWords[]</code></td>
+                  <td><code>uvec4(denseStrideVoxels, treeStrideWords, layoutMode, chunkCount)</code></td>
+                  <td><code>(16, 16, 16 * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>BuildV2ProceduralSphere64Pass3ScatterValuesGlsl</code></th>
+                  <td><code>0</code>: ro <code>brickMeta[]</code>, <code>1</code>: ro <code>brickValOff[]</code><br /><code>2</code>: rw <code>treeWords[]</code></td>
+                  <td><code>vec4(cx, cy, cz, radius)</code>, <code>uvec4(insideMat, surfMask, treeStrideWords, chunkCount)</code></td>
+                  <td><code>(16, 16, 16 * chunkCount)</code></td>
+                </tr>
+                <tr>
+                  <th><code>RaycastV2BatchGlsl</code></th>
+                  <td><code>0</code>: ro <code>treeWords[]</code>, <code>1</code>: ro <code>vec4 rays[]</code> (32 B/ray)<br /><code>2</code>: wo <code>Tree64GpuHit hits[]</code> (32 B/ray)</td>
+                  <td><code>uvec4(rayCount, treeWordOffset, 0, 0)</code></td>
+                  <td><code>((rayCount + 63) / 64, 1, 1)</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Layout constants, hit struct &amp; readback sizing</h3>
+          <p>
+            Compile any GLSL string at build time or runtime with
+            <code>glslangValidator</code> / <code>shaderc</code> /
+            <code>naga</code> to SPIR-V (or directly in OpenGL 4.6). When
+            reading a GPU-built packet back from a fixed-stride SSBO slot, use
+            <code>GetEncodedByteLengthV2UInt32</code> or
+            <code>GetEncodedWordCountV2UInt32</code> to slice the exact packet
+            length before wrapping with <code>Tree64Span.CreateTrusted</code> or
+            <code>Tree64.FromEncodedWords</code>.
+          </p>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Host-side SSBO sizing, ray/hit records &amp; GPU readback parity</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="cmt">// Compile GLSL 4.60 sources with shaderc / glslangValidator / Silk.NET / Veldrid / Vulkan:</span>
+<span class="kw">string</span> buildP1 = <span class="type">Tree64GpuShaders</span>.BuildV2Dense64Pass1BricksGlsl;
+<span class="kw">string</span> buildP2 = <span class="type">Tree64GpuShaders</span>.BuildV2FromBricks64Pass2PackGlsl;
+<span class="kw">string</span> buildP3 = <span class="type">Tree64GpuShaders</span>.BuildV2Dense64Pass3ScatterValuesGlsl;
+<span class="kw">string</span> raycast = <span class="type">Tree64GpuShaders</span>.RaycastV2BatchGlsl;
+
+<span class="cmt">// Exact per-chunk scratch SSBO sizes for 64³ builds:</span>
+<span class="kw">int</span> metaBytes   = chunkCount * <span class="type">Tree64GpuShaders</span>.Build64BrickMetaBytesPerChunk;     <span class="cmt">// 64 KiB/chunk</span>
+<span class="kw">int</span> offsetBytes = chunkCount * <span class="type">Tree64GpuShaders</span>.Build64BrickValOffsetBytesPerChunk; <span class="cmt">// 16 KiB/chunk</span>
+<span class="kw">int</span> rayBufBytes = rayCount   * <span class="type">Tree64GpuShaders</span>.RayRecordByteSize;                  <span class="cmt">// 32 B/ray</span>
+<span class="kw">int</span> hitBufBytes = rayCount   * <span class="type">Tree64GpuShaders</span>.RayHitRecordByteSize;               <span class="cmt">// 32 B/ray</span>
+
+<span class="cmt">// Exact packet slice from a fixed-stride GPU readback slot:</span>
+<span class="type">ReadOnlySpan</span>&lt;<span class="kw">uint</span>&gt; gpuSlot = ReadChunkSlotWords(chunkIndex);
+<span class="kw">int</span> exactWords = <span class="type">Tree64GpuShaders</span>.GetEncodedWordCountV2UInt32(gpuSlot);
+<span class="type">Tree64</span> cpuTree = <span class="type">Tree64</span>.FromEncodedWords(gpuSlot[..exactWords]);
+
+<span class="cmt">// std430 Tree64GpuHit output struct (32 bytes):</span>
+[<span class="type">StructLayout</span>(<span class="type">LayoutKind</span>.Sequential)]
+<span class="kw">struct</span> <span class="type">Tree64GpuHit</span>
+{
+    <span class="kw">public float</span> Distance;
+    <span class="kw">public uint</span>  Value;
+    <span class="kw">public int</span>   X, Y, Z, LodLevel;
+    <span class="kw">public int</span>   NormalPacked; <span class="cmt">// byte0=nx (sbyte), byte1=ny (sbyte), byte2=nz (sbyte)</span>
+    <span class="kw">public uint</span>  HitAndSteps;  <span class="cmt">// bit31=hit flag, bits0..30=DDA step count</span>
+
+    <span class="kw">public bool</span>  IsHit =&gt; (HitAndSteps &amp; <span class="num">0x80000000u</span>) != <span class="num">0</span>;
+    <span class="kw">public int</span>   Steps =&gt; (<span class="kw">int</span>)(HitAndSteps &amp; <span class="num">0x7FFFFFFFu</span>);
+    <span class="kw">public sbyte</span> NormalX =&gt; (<span class="kw">sbyte</span>)(NormalPacked &amp; <span class="num">0xFF</span>);
+    <span class="kw">public sbyte</span> NormalY =&gt; (<span class="kw">sbyte</span>)((NormalPacked &gt;&gt; <span class="num">8</span>) &amp; <span class="num">0xFF</span>);
+    <span class="kw">public sbyte</span> NormalZ =&gt; (<span class="kw">sbyte</span>)((NormalPacked &gt;&gt; <span class="num">16</span>) &amp; <span class="num">0xFF</span>);
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- 17. CONCURRENCY & L3 PARALLELISM -->
+        <section class="docs-section" id="concurrency">
+          <p class="eyebrow">Operations</p>
+          <h2>
+            Concurrency &amp; L3-Aware Parallelism
+            <a class="heading-anchor" href="#concurrency" aria-label="Permalink">#</a>
+          </h2>
+
+          <h3>Thread-safety matrix</h3>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Thread Safety</th>
+                  <th>Synchronization Mechanism</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>Octree&lt;T&gt;</code>, <code>Tree64&lt;T&gt;</code></th>
+                  <td><span class="badge aqua">Concurrent reads &amp; rebuilds</span></td>
+                  <td>Atomic immutable snapshot publication (<code>Volatile.Read</code>/<code>Write</code>).</td>
+                </tr>
+                <tr>
+                  <th><code>OctreeLookup</code></th>
+                  <td><span class="badge aqua">Lock-free concurrent reads</span></td>
+                  <td>Immutable predecoded snapshot.</td>
+                </tr>
+                <tr>
+                  <th><code>OctreeChunk&lt;T&gt;</code></th>
+                  <td><span class="badge aqua">Voxel channels immutable</span></td>
+                  <td>Side-channel buffers are mutable and require exclusive worker ownership.</td>
+                </tr>
+                <tr>
+                  <th><code>OctreeWorld&lt;T&gt;</code></th>
+                  <td><span class="badge aqua">Thread-safe</span></td>
+                  <td>Single-load optimistic SeqLock reads + 64 padded reader lock stripes + exclusive write lock; <code>BeginReadBatch()</code> / <code>BeginWriteBatch()</code>.</td>
+                </tr>
+                <tr>
+                  <th><code>DeferredChunkStore&lt;T&gt;</code></th>
+                  <td><span class="badge aqua">Thread-safe</span></td>
+                  <td>Lock-free open-addressed flat table with 128 B-padded per-chunk slots.</td>
+                </tr>
+                <tr>
+                  <th><code>WorldEntity&lt;T&gt;</code>, <code>HotOctreeChunk&lt;T&gt;</code>, <code>DeferredOctreeChunk&lt;T&gt;</code>, <code>MutableTree64&lt;T&gt;</code>, <code>Tree64ConverterScratch&lt;T&gt;</code>, <code>OctreeNeighborhoodCache&lt;T&gt;</code></th>
+                  <td><span class="badge orange">Not thread-safe</span></td>
+                  <td>Give each worker thread an exclusive instance or synchronize externally.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3><code>OctreeWorld</code> read &amp; write batches</h3>
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Consistent multi-call batches (0 B after lock warmup)</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">using</span> (world.BeginReadBatch())
+{
+    <span class="kw">uint</span> material  = world.Get(<span class="num">0</span>, x, y, z);
+    <span class="kw">uint</span> collision = world.Get(<span class="num">1</span>, x, y, z);
+    <span class="cmt">// Guaranteed from the same world revision; other readers proceed concurrently.</span>
+}
+
+<span class="cmt">// Encode replacement chunks outside the write lock, then publish atomically:</span>
+<span class="kw">using</span> (world.BeginWriteBatch())
+{
+    world.LoadChunk(<span class="num">0</span>, <span class="num">0</span>, <span class="num">0</span>, chunkA);
+    world.LoadChunk(<span class="num">1</span>, <span class="num">0</span>, <span class="num">0</span>, chunkB);
+}</code></pre>
+          </div>
+
+          <h3>Hardware L3 topology discovery &amp; <code>VoxelParallelOptions</code></h3>
+          <p>
+            Bulk parallel operations (<code>Octree</code> <code>levels &gt;= 6</code>,
+            multi-channel <code>OctreeChunk.FromDense</code>,
+            <code>DenseVoxel.Convert</code>, <code>Tree64</code> parallel
+            builders/decoders/converters, <code>ToOctree</code>,
+            <code>MutableTree64.TryFlush</code>, and
+            <code>WorldEntity.SaveAllChunks</code>) execute on Voxtree's
+            persistent zero-allocation worker pool.
+          </p>
+          <ul>
+            <li>
+              <code>VoxelHardwareTopology.Current</code> discovers L3 cache
+              domains, physical cores, SMT siblings, hybrid P/E-core efficiency
+              classes, and asymmetric X3D cache sizes via Windows
+              <code>GetLogicalProcessorInformationEx</code> or Linux
+              <code>/sys/devices/system/cpu</code>.
+            </li>
+            <li>
+              In 3.6.0, L3-resident <code>64³</code> workloads match their
+              worker bank to the <strong>caller thread's CCD</strong> and use
+              single-barrier <code>ExecuteTwoPhase</code> with per-worker
+              L2-private packed slabs to eliminate cross-CCD interconnect
+              bounces.
+            </li>
+            <li>
+              Under <code>VoxelThreadPlacementMode.Adaptive</code> (default),
+              sustained host saturation automatically widens affinity across all
+              L3 domains (<code>IsDynamicallyWidened</code>) and contracts back
+              once load subsides.
+            </li>
+          </ul>
+
+          <div class="docs-code">
+            <div class="docs-code-bar">
+              <span class="code-title">Inspecting topology &amp; controlling parallelism</span>
+              <span class="docs-code-actions">
+                <span class="code-lang">C#</span>
+                <button type="button" class="code-copy-btn">Copy</button>
+              </span>
+            </div>
+            <pre><code><span class="kw">var</span> topo = <span class="type">VoxelHardwareTopology</span>.Current;
+<span class="type">Console</span>.WriteLine(<span class="str">$"Cores: {topo.PhysicalCoreCount}P/{topo.LogicalProcessorCount}L, L3 domains: {topo.L3Domains.Count}"</span>);
+
+<span class="cmt">// Global pool controls:</span>
+<span class="type">VoxelParallelOptions</span>.PlacementMode = <span class="type">VoxelThreadPlacementMode</span>.Adaptive;
+<span class="type">VoxelParallelOptions</span>.DynamicLoadAdaptation = <span class="kw">true</span>;
+
+<span class="cmt">// Force strictly single-threaded inline execution (e.g. inside an outer job system):</span>
+<span class="type">VoxelParallelOptions</span>.MaxDegreeOfParallelism = <span class="num">1</span>;
+<span class="cmt">// Or per-call on Tree64 APIs via Tree64BuildOptions.SingleThreaded.</span></code></pre>
+          </div>
+        </section>
+
+        <!-- 18. VALIDATION, ERRORS & ALLOCATIONS -->
+        <section class="docs-section" id="validation">
+          <p class="eyebrow">Contracts</p>
+          <h2>
+            Validation, Error Contracts &amp; Allocation Guarantees
+            <a class="heading-anchor" href="#validation" aria-label="Permalink">#</a>
+          </h2>
+
+          <h3>Validation rules</h3>
+          <ul>
+            <li>
+              <strong>Depth bounds:</strong> Single-channel <code>Octree</code>
+              levels must be in <code>0..9</code>, <code>Tree64</code> in
+              <code>0..10</code>, <code>MutableTree64</code> in
+              <code>0..9</code>, and <code>OctreeWorld</code> from
+              <code>chunkLevels..20</code>; violations throw
+              <code>ArgumentOutOfRangeException</code>.
+            </li>
+            <li>
+              <strong>Dense buffer lengths:</strong> Must equal
+              <code>(1 &lt;&lt; levels)³</code> (or multiplied by
+              <code>channelCount</code> for block spans); partial volumes throw
+              <code>ArgumentException</code>.
+            </li>
+            <li>
+              <strong>Untrusted input:</strong> Constructing
+              <code>OctreeSpan</code> or <code>Tree64Span</code> validates the
+              header only; call <code>IsWellFormed()</code> or
+              <code>TryCreate(...)</code> before querying untrusted packets.
+              <code>FromEncoded</code> always performs full structural
+              validation and throws <code>FormatException</code> on malformed
+              bytes.
+            </li>
+            <li>
+              <strong>Non-overlapping spans:</strong> Build source and encoded
+              destination spans must not overlap; decode source and dense
+              destination spans must not overlap.
+            </li>
+            <li>
+              <strong><code>Try*</code> semantics:</strong> Return
+              <code>false</code> with zero written count on routine failures
+              (undersized buffer, out-of-range coordinates, malformed untrusted
+              header, unloaded world cells), while still throwing on programmer
+              errors such as invalid levels or null references.
+            </li>
+          </ul>
+
+          <h3>Allocation contract summary</h3>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Operation</th>
+                  <th>Steady-State Managed Allocation</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>Octree.Build</code> / <code>TryBuild</code> into caller <code>Span&lt;byte&gt;</code></th>
+                  <td><strong>0 B</strong> (8³–32³ nonuniform 1-byte Morton may rent temporary pooled scratch)</td>
+                </tr>
+                <tr>
+                  <th><code>OctreeSpan</code> / <code>Tree64Span</code> lookups, queries, <code>CopyTo</code>, <code>Raycast</code>, <code>RaycastBatch</code>, <code>GetBatch</code>, <code>CopyRegion</code></th>
+                  <td><strong>0 B</strong></td>
+                </tr>
+                <tr>
+                  <th><code>Tree64FullConverter.TryConvert</code> / <code>Tree64ShellConverter.TryConvert</code> (with <code>Tree64ConverterScratch&lt;T&gt;</code>)</th>
+                  <td><strong>0 B</strong></td>
+                </tr>
+                <tr>
+                  <th><code>Tree64.TryToOctree</code>, <code>Tree64.TryBuildTopDownBatchParallel</code></th>
+                  <td><strong>0 B</strong></td>
+                </tr>
+                <tr>
+                  <th><code>MutableTree64.TryFlush</code> &amp; <code>TryFlushInPlace</code> (v1 &amp; v2, all TFMs)</th>
+                  <td><strong>0 B</strong></td>
+                </tr>
+                <tr>
+                  <th><code>Tree64.FromTrustedBuffer</code> / <code>FromTrustedMemory</code></th>
+                  <td>Wrapper + snapshot header only (~128 B; zero packet copy)</td>
+                </tr>
+                <tr>
+                  <th><code>DenseVoxel.Convert</code>, <code>OctreeChunk.TryCopyEncodedTo</code></th>
+                  <td><strong>0 B</strong></td>
+                </tr>
+                <tr>
+                  <th><code>OctreeWorld</code> queries, <code>CopyBlockTo</code>, <code>LoadChunk</code>, read/write batches</th>
+                  <td><strong>0 B</strong> after provisioning &amp; per-worker lock warmup</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 19. UPGRADING & RELEASE NOTES -->
+        <section class="docs-section" id="migration">
+          <p class="eyebrow">History</p>
+          <h2>
+            Upgrading &amp; Release Notes
+            <a class="heading-anchor" href="#migration" aria-label="Permalink">#</a>
+          </h2>
+          <ul>
+            <li>
+              <strong>3.6.0:</strong> Added zero-dependency GLSL 4.60
+              <code>Tree64GpuShaders</code> (8 Format v2 compute shaders +
+              readback helpers), SIMD leaf-brick
+              <code>ITree64BatchSampler&lt;T&gt;</code> +
+              <code>BuildTopDownBatch*</code> /
+              <code>TryBuildTopDownBatch*</code>, Round 3 caller-CCD L3
+              locality &amp; single-barrier <code>ExecuteTwoPhase</code> Tree64
+              optimizations, monotonic Tier-1 V1/V2 validation, AVX2
+              <code>Expand8</code> <code>CopyTo</code>, and accelerated
+              <code>OctreeWorld</code> chunk lookup/insertion/match-all counts.
+              100% backward compatible.
+            </li>
+            <li>
+              <strong>3.5.0:</strong> Added sub-microsecond zero-copy
+              <code>MutableTree64.TryFlushInPlace</code>, full Format v2 parity
+              (beating Format v1 across <code>CopyTo</code>,
+              <code>ToOctree</code>, <code>WithVoxel</code>, and
+              <code>TryFlushInPlace</code>), 4-wide SIMD <code>GetBatch</code>,
+              and Dynamic PGO + <code>[InlineArray(4)]</code> raycasting.
+            </li>
+            <li>
+              <strong>3.4.0:</strong> Added opt-in cache-line-aligned
+              <code>Tree64FormatVersion.V2</code>,
+              <code>DenseVoxelLayout.Brick4x4x4</code>,
+              <code>MutableTree64&lt;T&gt;</code>, <code>WithVoxel</code> /
+              <code>WithBrick4x4x4</code>, <code>GetBatch</code> /
+              <code>CopyRegion</code> / <code>RaycastBatch</code>,
+              <code>ConvertBatch</code>, and trusted zero-copy wrappers.
+            </li>
+            <li>
+              <strong>Upgrading from 2.x to 3.x:</strong> All existing binary
+              octree, chunk, and disk formats remain 100% compatible. If your
+              code enumerates <code>DenseVoxelLayout</code>, note that
+              <code>Enum.GetValues&lt;DenseVoxelLayout&gt;().Distinct()</code>
+              now yields 8 distinct layouts (<code>LinearXYZ</code> aliases
+              <code>Linear</code>; <code>Brick4x4x4</code> was added in 3.4.0).
+            </li>
+          </ul>
+          <p>
+            See the complete release history in
+            <a href="https://github.com/tedd/Tedd.Voxtree/blob/main/CHANGELOG.md"
+              >CHANGELOG.md</a
+            >
+            and confirmatory benchmark datasets on the
+            <a href="index.html#benchmarks">Benchmarks page</a>.
+          </p>
+        </section>
+      </main>
+    </div>
+
+    <footer>
+      <a class="brand" href="index.html"
+        ><img
+          src="assets/voxtree-icon.svg"
+          width="28"
+          height="28"
+          alt=""
+        /><span>TEDD/VOXTREE</span></a
+      >
+      <p>Explicit voxel-octree and GPU Tree64 storage for .NET.</p>
+      <div>
+        <a href="index.html">Overview</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="https://www.nuget.org/packages/Tedd.Voxtree">NuGet</a>
+        <a href="https://github.com/tedd/Tedd.Voxtree">Source</a>
+        <a href="https://github.com/tedd/Tedd.Voxtree/blob/main/LICENSE"
+          >Apache-2.0</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>

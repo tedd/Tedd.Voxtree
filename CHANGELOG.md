@@ -2,6 +2,36 @@
 
 All notable changes to Tedd.Voxtree are documented here.
 
+## 3.6.0
+
+### Added
+
+- **Zero-dependency GLSL 4.60 GPU compute shaders (`Tree64GpuShaders`, `717bbdd`):**
+  Added `Tree64GpuShaders` exporting eight canonical GLSL 4.60 `std430` compute shader sources, SSBO layout constants, and packet-length helpers (`GetEncodedByteLengthV2UInt32`, `GetEncodedWordCountV2UInt32`) targeting Binary Format v2 `Tree64` (`uint` voxel) storage buffers on Vulkan, OpenGL, and WebGPU (verified 100% bit-for-bit CPU parity on RTX 4090):
+  - **Decode:** `DecodeV2ToDenseLinearGlsl` and `DecodeV2ToBrick4x4x4Glsl` (256-byte coalesced workgroup writes).
+  - **3-pass dense `64³` build:** `BuildV2Dense64Pass1BricksGlsl` (`GL_KHR_shader_subgroup_*` ballot/vote classification with scalar fallback), `BuildV2FromBricks64Pass2PackGlsl`, and `BuildV2Dense64Pass3ScatterValuesGlsl`.
+  - **3-pass procedural `64³` build:** `BuildV2ProceduralSphere64Pass1Glsl` (zero dense VRAM, O(1) brick bounding-sphere pruning), `BuildV2FromBricks64Pass2PackGlsl`, and `BuildV2ProceduralSphere64Pass3ScatterValuesGlsl`.
+  - **Hierarchical DDA raycast:** `RaycastV2BatchGlsl` with bit-mirrored CPU `Tree64.Raycast` parity and 32-byte `Tree64GpuHit` outputs (`RayRecordByteSize = 32`, `RayHitRecordByteSize = 32`).
+- **SIMD-friendly batched procedural sampler (`ITree64BatchSampler<T>`, `3e60fe8`):**
+  Added `ITree64BatchSampler<T>` (`TryClassifySubcube`, `ClassifyInternalNode`, `FillLeafBrick4x4x4`) along with `BuildTopDownBatch`, `BuildTopDownBatchParallel` (by-value copy and `Func<TSampler>` factory overloads), `TryBuildTopDownBatch`, and `TryBuildTopDownBatchParallel` (`Span<byte>` and `Span<uint>` overloads accepting `Tree64BuildOptions`) on both `Tree64<T>` and `Tree64`. Evaluates contiguous `4×4×4` leaf bricks directly into the codec's AVX2 leaf compressor with zero-BFS parallel Phase 2 Format v2 emission (**7.46×** sequential / **2.93×** parallel Format v2).
+
+### Performance
+
+- **Round 3 L3-cache locality scheduler & deep `Tree64` kernel optimizations (`1c9939f..dc6e27a`):**
+  - Matched `VoxelWorkScheduler` L3 worker banks to the caller's CCD to eliminate cross-CCD bounces (**1.19×** dense, **1.13×** `ToOctree`) and confined `64³` `MutableTree64.TryFlush` to the caller's L3 domain (`1c9939f`, `dc6e27a`).
+  - Added single-barrier `ExecuteTwoPhase` with per-worker L2-private packed slabs and `Phase2Gate` `PAUSE` backoff across parallel builders, `BuildTopDownParallel`, and `ToOctree` (**1.18×–1.39×**, `7532557`, `4c0f9ef`, `9afd637`, `aa6c663`), and eliminated `lvAddrExposed` spills, `localloc`, and scalar packing in `ToOctree` (`2137157`).
+  - Added monotonic Tier-1 fast-path validation for Format v1 and Format v2 packets (**4.28×** V1, **2.36×** cycles V2, `a000baa`) and zero-BFS direct parallel Phase 2 Format v2 emission for `levels == 6` (`7abe848`).
+  - Vectorized `CopyTo` across Morton, Linear, Brick4x4x4, and LinearZYX (Format v1 and v2) using branchless AVX2 `Expand8` and zero-stack `4×4×4` transposes (`5dbb5fa`, `d679825`).
+  - Accelerated Octree-to-Tree64 Full and Shell conversion with `Vector128` LEB128 continuation-mask & branchless 1/2-byte decode (**1.48×** wide full, **1.25×** wide shell, `e0c0719`), 16- and 64-column odd-depth `128³` task decomposition (**1.75×–1.79×** `128³` shell, **1.36×** `octv1-full`, `0b72e68`, `aa6c663`, `1642cc5`, `521ea75`), Tier-1 SWAR `FillOccupancyFromOctree` / `FillOccupancyOctLevel2` (`1c0c7f6`), and caller occupancy bitmap reuse with AVX2 `brickSummary` pruning (`916fc59`).
+  - Optimized top-down builders and region extraction with Tier 1 + AVX2 `BuildLeafTopDown` / `BuildSubtreeTopDown` (`774a9fd`) and AVX2 `CopyRegionLeaf4` with branchless clipped paths and compact `CopyRegionInternal` (`15dbfe7`).
+- **`OctreeWorld` chunk lookup, insertion, and match-all acceleration (`8b6f968`):**
+  Accelerated `OctreeWorld` and `OctreeWorld<T>` chunk lookup, chunk insertion, and `VoxelFilter.Any` match-all region counts.
+
+### Compatibility
+
+- 100% backward compatible with all existing `Octree`, `OctreeChunk`, `OctreeWorld`, `WorldEntity`, and `Tree64` Format v1/v2 APIs and serialized formats.
+- Verified with **1,611 / 1,611** passing tests across `net11.0` (538), `net10.0` (537), and `net8.0` / `netstandard2.1` (536) with 0 warnings and 0 errors in `Tedd.Voxtree`.
+
 ## 3.5.0
 
 ### Added

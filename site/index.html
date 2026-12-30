@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#f7faf9" />
     <meta
       name="description"
-      content="Sparse voxel octrees and GPU-ready Tree64 64-trees (Format v1/v2) for .NET with L3-aware adaptive parallelism, AVX2 raycasting and conversions, Brick4x4x4 dense layout, incremental MutableTree64 updates, lock-free SeqLock world reads, and zero-copy query paths."
+      content="Sparse voxel octrees and GPU-ready Tree64 64-trees (Format v1/v2) with zero-dependency GLSL 4.60 compute shaders, SIMD leaf-brick builders, L3-aware adaptive parallelism, AVX2 raycasting, Brick4x4x4 dense layout, incremental MutableTree64 updates, lock-free SeqLock world reads, and zero-copy query paths."
     />
     <meta
       property="og:title"
@@ -40,7 +40,7 @@
         <a href="#model">Types</a>
         <a href="#capabilities">Capabilities</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="https://github.com/tedd/Tedd.Voxtree">Documentation</a>
+        <a href="docs.html">Documentation</a>
         <a class="nav-cta" href="https://www.nuget.org/packages/Tedd.Voxtree"
           >NuGet</a
         >
@@ -56,11 +56,12 @@
           <p class="lede">
             Tedd.Voxtree encodes cubic voxel channels as compact versioned
             <strong>Octrees</strong> and cache-line-aligned <strong>Tree64</strong>
-            64-trees (Format v1 &amp; v2) for real-time CPU/GPU ray-tracing.
-            Build from linear, Morton, or native <code>Brick4x4x4</code> buffers,
-            stream directly into mapped GPU buffers with zero allocations, apply
-            incremental dirty-brick edits, and scale across multi-channel chunks
-            and unbounded signed 64-bit streamed worlds.
+            64-trees (Format v1 &amp; v2) with built-in <strong>GLSL 4.60</strong>
+            GPU compute shaders for real-time CPU/GPU ray-tracing.
+            Build from linear, Morton, native <code>Brick4x4x4</code>, or SIMD
+            procedural samplers, stream directly into mapped GPU buffers with zero
+            allocations, apply sub-microsecond in-place edits, and scale across
+            multi-channel chunks and unbounded signed 64-bit streamed worlds.
           </p>
           <div class="hero-actions">
             <a
@@ -70,8 +71,8 @@
             >
             <a
               class="button secondary"
-              href="https://github.com/tedd/Tedd.Voxtree#installation"
-              >Read the guide</a
+              href="docs.html"
+              >Read the docs</a
             >
           </div>
           <div
@@ -154,12 +155,12 @@
 
       <section class="proof-strip" aria-label="Technical characteristics">
         <p>
-          <strong>Tree64 GPU 64-trees (v1 &amp; v2)</strong
-          ><span>4×4×4 bitmask trees, 32 B/16 B cache-line-aligned v2 nodes, AVX2 <code>RaycastBatch</code>, and direct Vulkan SSBO streaming</span>
+          <strong>Tree64 GPU 64-trees &amp; GLSL 4.60</strong
+          ><span>4×4×4 bitmask trees, 32 B/16 B cache-line-aligned v2 nodes, AVX2 <code>RaycastBatch</code>, and zero-dependency Vulkan/OpenGL/WebGPU compute shaders</span>
         </p>
         <p>
           <strong>L3-aware adaptive parallelism</strong
-          ><span>Discovers L3 domains, confines shards to last L3, and scales across physical cores for builds, converts, and batches</span>
+          ><span>Matches caller-CCD L3 domains with single-barrier L2-private slabs and scales across physical cores for builds, converts, and batches</span>
         </p>
         <p>
           <strong>Zero-copy &amp; trusted views</strong
@@ -313,27 +314,31 @@
         <div class="feature-grid">
           <article class="feature-card featured reveal">
             <span class="feature-icon">▦</span>
-            <p class="card-kicker">GPU 64-trees &amp; Format v2</p>
-            <h3>Tree64 v1/v2 with direct GPU streaming</h3>
+            <p class="card-kicker">GPU 64-trees, Format v2 &amp; GLSL 4.60</p>
+            <h3>Tree64 v1/v2 &amp; built-in compute shaders</h3>
             <p>
               <code>Tree64&lt;T&gt;</code> and <code>Tree64Span&lt;T&gt;</code> pack
               4×4×4 bitmask nodes directly into caller-owned
               <code>Span&lt;uint&gt;</code> buffers via
               <code>Tree64FullConverter</code>, <code>Tree64ShellConverter</code>
               (6/26-connected AVX2 shell culling), outer-parallel
-              <code>ConvertBatch</code>, and opt-in cache-line-aligned
-              <code>Tree64FormatVersion.V2</code>.
+              <code>ConvertBatch</code>, and cache-line-aligned
+              <code>Tree64FormatVersion.V2</code> — paired with
+              <code>Tree64GpuShaders</code> (8 zero-dependency GLSL 4.60
+              compute shaders for GPU decode, 3-pass 64³ build, and bit-mirrored
+              DDA raycasting).
             </p>
           </article>
           <article class="feature-card reveal">
             <span class="feature-icon">⚡</span>
-            <p class="card-kicker">Batched raycast &amp; in-place GPU edits</p>
-            <h3>AVX2 RaycastBatch &amp; TryFlushInPlace</h3>
+            <p class="card-kicker">Batched raycast, SIMD samplers &amp; GPU edits</p>
+            <h3>AVX2 RaycastBatch, BatchSampler &amp; TryFlushInPlace</h3>
             <p>
               Shoot coherent or arbitrary ray batches with 8-wide AVX2 AABB
               pre-culling (<code>RaycastBatch</code> AoS/SoA), query batches
               with 4-wide SIMD <code>GetBatch</code>, build procedurally via
-              <code>BuildTopDownFastParallel</code>, or patch modified 4×4×4
+              SIMD leaf-brick <code>ITree64BatchSampler&lt;T&gt;</code>
+              (<code>BuildTopDownBatchParallel</code>), or patch modified 4×4×4
               bricks directly inside GPU staging buffers in ~774 ns with
               zero allocations via <code>MutableTree64.TryFlushInPlace</code>
               and direct-splice <code>WithVoxel</code>.
@@ -1308,15 +1313,15 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
             length of 512 and <code>134,217,728</code> dense values. World depth
             and chunk addressing are separate from this per-channel limit.
           </p>
-          <a href="https://github.com/tedd/Tedd.Voxtree#supported-capabilities"
-            >Review the complete capability matrix ↗</a
+          <a href="docs.html#capabilities"
+            >Read the complete documentation &amp; capability matrix →</a
           >
         </div>
       </section>
 
       <section class="final-cta">
         <div class="cta-grid" aria-hidden="true"></div>
-        <p class="eyebrow">Tedd.Voxtree 3.5</p>
+        <p class="eyebrow">Tedd.Voxtree 3.6</p>
         <h2>Start with an explicit<br /><span>storage contract.</span></h2>
         <p>
           Select the dense layout, value width, ownership model, and world
@@ -1327,6 +1332,11 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
             class="button primary"
             href="https://www.nuget.org/packages/Tedd.Voxtree"
             >Open on NuGet <span aria-hidden="true">↗</span></a
+          >
+          <a
+            class="button secondary"
+            href="docs.html"
+            >Read the documentation</a
           >
           <a
             class="button secondary"
@@ -1346,9 +1356,10 @@ world.UnloadChunk(-<span class="num">1</span>, <span class="num">0</span>, <span
           alt=""
         /><span>TEDD/VOXTREE</span></a
       >
-      <p>Explicit voxel-octree storage for .NET.</p>
+      <p>Explicit voxel-octree and GPU Tree64 storage for .NET.</p>
       <div>
-        <a href="https://www.nuget.org/packages/Tedd.Voxtree">NuGet</a
+        <a href="docs.html">Documentation</a
+        ><a href="https://www.nuget.org/packages/Tedd.Voxtree">NuGet</a
         ><a href="https://github.com/tedd/Tedd.Voxtree">Source</a
         ><a href="https://github.com/tedd/Tedd.Voxtree/blob/main/LICENSE"
           >Apache-2.0</a

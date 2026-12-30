@@ -12,8 +12,9 @@ chunks into signed 64-bit global coordinates for effectively unbounded worlds.
 `OctreeWorld` remains the bounded sparse-region representation when unloaded and
 known-air extents must be distinguished. Linear and Morton-ordered dense blocks
 can be extracted, edited, rebuilt, saved, and reloaded. See the
-[bulk editing and streaming guide](docs/BULK_STREAMING.md) for implementation
-notes and extended examples.
+[online documentation](https://tedd.no/Tedd.Voxtree/docs.html) and the
+[bulk editing and streaming guide](docs/BULK_STREAMING.md) for full API
+references, architecture notes, and extended examples.
 
 Caller-buffer builds and `OctreeSpan` lookups allocate no managed memory on valid
 inputs. Owned builds retain one final `byte[]` per tree. Nonuniform Morton-ordered
@@ -33,10 +34,10 @@ performance must be measured on the deployment hardware.
 dotnet add package Tedd.Voxtree
 ```
 
-To reference version 3.5.0, add this entry to your project.
+To reference version 3.6.0, add this entry to your project.
 
 ```xml
-<PackageReference Include="Tedd.Voxtree" Version="3.5.0" />
+<PackageReference Include="Tedd.Voxtree" Version="3.6.0" />
 ```
 
 ## Supported capabilities
@@ -45,7 +46,7 @@ To reference version 3.5.0, add this entry to your project.
 | --- | --- |
 | Dense buffers | Six linear axis orders, Morton order, and brick-native `Brick4x4x4` order, checked and typed indexing, conversion, channel-major views, and aligned or rectangular extraction |
 | Single channel | Owned `Octree`/`Octree<T>` and zero-copy `OctreeSpan`/`OctreeSpan<T>`; owned, caller-buffer, and dense builds; validation and versioned serialization |
-| GPU ray-tracing (`Tree64`) | Word-aligned Format v1 and full-parity cache-line-aligned Format v2 (32 B internal + 16 B leaf) 64-trees (`Tree64`/`Tree64<T>`, `Tree64Span`/`Tree64Span<T>`), trusted zero-copy wrappers (`CreateTrusted`, `FromTrustedBuffer`/`FromTrustedMemory`), parallel top-down & `ITree64FastSampler<T>` builders, SIMD batched queries (`GetBatch`, `CopyRegion`, AVX2 `RaycastBatch` AoS/SoA), O(depth) direct-splice `WithVoxel`/`WithBrick4x4x4`, dirty-brick `MutableTree64<T>` with zero-copy `TryFlushInPlace`, zero-alloc `TryToOctree`, reusable `Tree64ConverterScratch<T>`, and outer-parallel `ConvertBatch` full/shell converters |
+| GPU ray-tracing (`Tree64`) | Word-aligned Format v1 and full-parity cache-line-aligned Format v2 (32 B internal + 16 B leaf) 64-trees (`Tree64`/`Tree64<T>`, `Tree64Span`/`Tree64Span<T>`), zero-dependency GLSL 4.60 compute shaders (`Tree64GpuShaders` for Format v2 decode, 3-pass dense/procedural `64³` build, and bit-mirrored DDA raycast), trusted zero-copy wrappers (`CreateTrusted`, `FromTrustedBuffer`/`FromTrustedMemory`), parallel top-down, `ITree64FastSampler<T>`, and SIMD leaf-brick `ITree64BatchSampler<T>` builders, SIMD batched queries (`GetBatch`, `CopyRegion`, AVX2 `RaycastBatch` AoS/SoA), O(depth) direct-splice `WithVoxel`/`WithBrick4x4x4`, dirty-brick `MutableTree64<T>` with zero-copy `TryFlushInPlace`, zero-alloc `TryToOctree`, reusable `Tree64ConverterScratch<T>`, and outer-parallel `ConvertBatch` full/shell converters |
 | Spatial queries | Point lookup, filters, `Any`, match counts, bounded hit enumeration, rectangular decode, aligned block decode, and nearest-match search |
 | Multi-channel chunks | Immutable `OctreeChunk`/`OctreeChunk<T>` snapshots, selective channel rebuilds, full chunk packets, and borrowed channel encodings |
 | Intensive editing | `HotOctreeChunk`/`HotOctreeChunk<T>` retain channel-major dense Morton data and re-encode once on commit |
@@ -862,16 +863,36 @@ Span<byte> octreeBuf = new byte[Octree<uint>.GetMaximumSize(levels)];
 tree64.TryToOctree(octreeBuf, out int octreeBytes);
 ```
 
-### Parallel top-down builders & `ITree64FastSampler<T>`
+### Parallel top-down builders, `ITree64FastSampler<T>` & `ITree64BatchSampler<T>`
 
 For procedural terrain or signed-distance fields without materializing a dense
-buffer, use `BuildTopDownParallel` (which copies value samplers per worker) or
+buffer, use `BuildTopDownParallel` (which copies value samplers per worker),
 implement `ITree64FastSampler<T>` to prune uniform/empty subcubes in O(1) and
-emit pre-compacted leaf values:
+emit pre-compacted leaf values, or implement `ITree64BatchSampler<T>` to
+evaluate full `4×4×4` leaf bricks in straight-line SIMD directly into the
+codec's AVX2 leaf compressor with zero-BFS parallel Format v2 emission:
 
 ```csharp
-var terrain = Tree64<ushort>.BuildTopDownFastParallel(levels: 6, new MyFastTerrainSampler());
+var terrain = new Tree64<ushort>(levels: 6);
+terrain.BuildTopDownFastParallel(new MyFastTerrainSampler());
+
+var procedural = new Tree64(levels: 6);
+procedural.BuildTopDownBatchParallel(new MySimdBatchSampler(), Tree64BuildOptions.FormatV2);
 ```
+
+### Zero-dependency GLSL 4.60 GPU compute shaders (`Tree64GpuShaders`)
+
+`Tree64GpuShaders` exports eight self-contained GLSL 4.60 `std430` compute
+shaders (Vulkan / OpenGL / WebGPU) operating directly on Binary Format v2
+`uint` `Tree64` storage buffers with 100% CPU parity (verified on RTX 4090):
+
+- **Decode:** `DecodeV2ToDenseLinearGlsl` and `DecodeV2ToBrick4x4x4Glsl`
+- **3-pass dense `64³` build:** `BuildV2Dense64Pass1BricksGlsl` → `BuildV2FromBricks64Pass2PackGlsl` → `BuildV2Dense64Pass3ScatterValuesGlsl`
+- **3-pass procedural `64³` build (zero dense VRAM):** `BuildV2ProceduralSphere64Pass1Glsl` → `BuildV2FromBricks64Pass2PackGlsl` → `BuildV2ProceduralSphere64Pass3ScatterValuesGlsl`
+- **Batched hierarchical DDA raycast:** `RaycastV2BatchGlsl` (32 B `Tree64GpuHit` outputs)
+- **SSBO layout constants & helpers:** `FormatV2HeaderWordCount`, `Build64BrickMetaBytesPerChunk`, `Build64BrickValOffsetBytesPerChunk`, `RayRecordByteSize`, `RayHitRecordByteSize`, `GetEncodedByteLengthV2UInt32`, and `GetEncodedWordCountV2UInt32`.
+
+See the [GPU Compute Shaders documentation](https://tedd.no/Tedd.Voxtree/docs.html#gpu-shaders) for bindings, push constants, and dispatch dimensions.
 
 ### Batched queries, trusted wrappers & `Brick4x4x4`
 
