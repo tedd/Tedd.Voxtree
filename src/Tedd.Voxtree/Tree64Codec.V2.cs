@@ -2368,6 +2368,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         public byte* LeafPtr;
         public T* ValBasePtr;
         public T* DstPtr;
+        public nuint SafeExpandEnd;
         public byte* RootKind;       // 0 = Empty, 1 = Uniform, 2 = Child
         public uint* RootChildIdx;
         public T* RootUniformVal;
@@ -2440,12 +2441,15 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             return;
         }
 
+        nuint totalValElems = (nuint)((data.Length - (int)valuesOffset) / ValueSize);
+        nuint safeExpandEnd = totalValElems > 70 ? totalValElems - 70 : 0;
+
         if (levels == 2)
         {
             if (layout == DenseVoxelLayout.Brick4x4x4 || layout == DenseVoxelLayout.Linear)
                 ExpandLeaf4Brick4x4x4V2(ref leafBase, ref valBase, 0u, ref dstRef, 0);
             else if (layout == DenseVoxelLayout.Morton)
-                ExpandLeaf4MortonV2(ref leafBase, ref valBase, 0u, ref dstRef, 0);
+                ExpandLeaf4MortonV2(ref leafBase, ref valBase, 0u, ref dstRef, 0, safeExpandEnd);
             else
             {
                 var st2 = new LinearStrides(layout, 4);
@@ -2463,7 +2467,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             var profile = levels == 6 ? VoxelWorkProfile.CoherenceSensitive : VoxelWorkProfile.BandwidthBound;
             if (VoxelWorkScheduler.ComputeTargetConcurrency(taskCount, profile) > 1)
             {
-                CopyToParallelV2(data, dst, levels, leafNodesOffset, valuesOffset, layout, taskCount, profile);
+                CopyToParallelV2(data, dst, levels, leafNodesOffset, valuesOffset, safeExpandEnd, layout, taskCount, profile);
                 return;
             }
         }
@@ -2477,7 +2481,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 0, 0, 0, brickSide, brickSide * brickSide, rootShift, rootMask);
         }
         else if (layout == DenseVoxelLayout.Morton)
-            ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, 0u, ref dstRef, 0, rootShift, rootMask);
+            ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, 0u, ref dstRef, 0, rootShift, rootMask, safeExpandEnd);
         else
         {
             var strides = new LinearStrides(layout, side);
@@ -2495,6 +2499,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
         int levels,
         uint leafNodesOffset,
         uint valuesOffset,
+        nuint safeExpandEnd,
         DenseVoxelLayout layout,
         int taskCount,
         VoxelWorkProfile profile)
@@ -2540,6 +2545,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 LeafPtr = dPtr + leafNodesOffset,
                 ValBasePtr = (T*)(dPtr + valuesOffset),
                 DstPtr = dstPtr,
+                SafeExpandEnd = safeExpandEnd,
                 RootKind = rootKind,
                 RootChildIdx = rootChildIdx,
                 RootUniformVal = rootUniformVal,
@@ -2643,9 +2649,9 @@ internal static partial class Tree64Codec<T> where T : unmanaged
                 else if (k == 1)
                     MemoryMarshal.CreateSpan(ref Unsafe.Add(ref dstRef, slotMorton), subCount).Fill(s.RootUniformVal[b]);
                 else if (nextShift == 0)
-                    ExpandLeaf4MortonV2(ref leafBase, ref valBase, s.RootChildIdx[b], ref dstRef, slotMorton);
+                    ExpandLeaf4MortonV2(ref leafBase, ref valBase, s.RootChildIdx[b], ref dstRef, slotMorton, s.SafeExpandEnd);
                 else
-                    ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, s.RootChildIdx[b], ref dstRef, slotMorton, nextShift, Tree64Codec.FullActiveMask);
+                    ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, s.RootChildIdx[b], ref dstRef, slotMorton, nextShift, Tree64Codec.FullActiveMask, s.SafeExpandEnd);
             }
             return;
         }
@@ -2878,7 +2884,7 @@ internal static partial class Tree64Codec<T> where T : unmanaged
 
     private static void ExpandNodeMortonV2(
         ref byte dataRef, ref byte leafBase, ref T valBase, uint nodeIdx, ref T dstRef,
-        nuint mortonBase, int shift, ulong activeMask)
+        nuint mortonBase, int shift, ulong activeMask, nuint safeExpandEnd)
     {
         ref byte nr = ref Unsafe.Add(ref dataRef, (nuint)Tree64Codec.HeaderSizeV2 + ((nuint)nodeIdx << 5));
         ulong childMask = Unsafe.ReadUnaligned<ulong>(ref nr) & activeMask;
@@ -2913,21 +2919,30 @@ internal static partial class Tree64Codec<T> where T : unmanaged
             int b = Tree64BitOps.TrailingZeroCount(childMask);
             nuint off = mortonBase + ((nuint)Unsafe.Add(ref t2mRef, (nuint)(uint)b) << subVoxelShift);
             if (nextShift == 0)
-                ExpandLeaf4MortonV2(ref leafBase, ref valBase, childCursor++, ref dstRef, off);
+                ExpandLeaf4MortonV2(ref leafBase, ref valBase, childCursor++, ref dstRef, off, safeExpandEnd);
             else
-                ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, childCursor++, ref dstRef, off, nextShift, Tree64Codec.FullActiveMask);
+                ExpandNodeMortonV2(ref dataRef, ref leafBase, ref valBase, childCursor++, ref dstRef, off, nextShift, Tree64Codec.FullActiveMask, safeExpandEnd);
             childMask &= childMask - 1UL;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ExpandLeaf4MortonV2(
-        ref byte leafBase, ref T valBase, uint leafIdx, ref T dstRef, nuint mortonBase)
+        ref byte leafBase, ref T valBase, uint leafIdx, ref T dstRef, nuint mortonBase, nuint safeExpandEnd)
     {
         ref byte lr = ref Unsafe.Add(ref leafBase, (nuint)leafIdx << 4);
         ulong leafMask = Unsafe.ReadUnaligned<ulong>(ref lr);
         nuint vc = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref lr, 8));
         ref T blockRef = ref Unsafe.Add(ref dstRef, mortonBase);
+
+#if NET10_0_OR_GREATER
+        if (Unsafe.SizeOf<T>() == 4 && Avx2.IsSupported)
+        {
+            ExpandLeaf4MortonUInt32Avx2(leafMask, ref Unsafe.As<T, uint>(ref valBase), vc, safeExpandEnd,
+                ref Unsafe.As<T, uint>(ref blockRef));
+            return;
+        }
+#endif
 
         if (leafMask != ulong.MaxValue)
             MemoryMarshal.CreateSpan(ref blockRef, 64).Clear();

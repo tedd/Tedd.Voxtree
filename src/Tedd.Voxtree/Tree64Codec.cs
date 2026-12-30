@@ -74,6 +74,11 @@ internal static class Tree64SimdTables
     // Drives VPMOVZXBD+VPERMD (uint), VPSHUFB (byte), and UnpackLow+VPSHUFB (ushort) with one 2 KiB table!
     internal static readonly ulong[] CompressPerm8 = CreateCompressPerm8();
 
+    // 2 KiB L1D-resident SIMD-12 inverse expansion table (ALG-08/SIMD-12):
+    // ExpandPerm8[m] maps each output lane 0..7 to its packed source lane 0..popcnt(m)-1 when bit is set,
+    // or 0x80 (-128 as sbyte) when bit is clear (automatically zeroes lanes via VPSHUFB or VPMOVSXBD+VPSRAD+VPANDN).
+    internal static readonly ulong[] ExpandPerm8 = CreateExpandPerm8();
+
     private static ulong[] CreateCompressPerm8()
     {
         var table = new ulong[256];
@@ -88,6 +93,23 @@ internal static class Tree64SimdTables
                     packed |= (ulong)(uint)bit << (outLane << 3);
                     outLane++;
                 }
+            }
+            table[m] = packed;
+        }
+        return table;
+    }
+
+    private static ulong[] CreateExpandPerm8()
+    {
+        var table = new ulong[256];
+        for (int m = 0; m < 256; m++)
+        {
+            ulong packed = 0UL;
+            int srcLane = 0;
+            for (int bit = 0; bit < 8; bit++)
+            {
+                byte ctrl = (m & (1 << bit)) != 0 ? (byte)srcLane++ : (byte)0x80;
+                packed |= (ulong)ctrl << (bit << 3);
             }
             table[m] = packed;
         }
